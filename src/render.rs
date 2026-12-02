@@ -515,6 +515,8 @@ pub enum Style {
 pub struct Renderer {
     splat: Texture2D,
     speckle: Texture2D,
+    /// Long streaks that wood stamps along its grain.
+    grain: Texture2D,
     splat_mat: Shader,
     detail_mat: Shader,
     water_mat: Shader,
@@ -615,6 +617,46 @@ fn speckle_texture() -> Texture2D {
     t
 }
 
+/// Wood grain: a soft-edged strip of long streaks (red = tone, mostly mid with dark and light
+/// lines running its length, green = 1 for the stamp's tint, alpha = coverage).
+fn grain_texture() -> Texture2D {
+    const W: u16 = 24;
+    const H: u16 = 10;
+    let mut img = Image::gen_image_color(W, H, Color::new(0.0, 0.0, 0.0, 0.0));
+    let mut rng: u32 = 0x85EB_CA6B;
+    let mut rand = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng as f32 / u32::MAX as f32
+    };
+    // One tone per row (a line of grain), varying gently along it.
+    let rows: Vec<f32> = (0..H)
+        .map(|_| {
+            let r = rand();
+            if r < 0.25 {
+                0.2
+            } else if r > 0.85 {
+                0.85
+            } else {
+                0.45 + 0.2 * rand()
+            }
+        })
+        .collect();
+    for y in 0..H {
+        for x in 0..W {
+            let u = (x as f32 + 0.5) / W as f32 * 2.0 - 1.0;
+            let v = (y as f32 + 0.5) / H as f32 * 2.0 - 1.0;
+            let cover = ((1.0 - u * u).max(0.0) * (1.0 - v * v).max(0.0)).sqrt();
+            let tone = (rows[y as usize] + (rand() - 0.5) * 0.08).clamp(0.0, 1.0);
+            img.set_pixel(x as u32, y as u32, Color::new(tone, 1.0, 1.0, cover));
+        }
+    }
+    let t = Texture2D::from_image(&img);
+    t.set_filter(FilterMode::Linear);
+    t
+}
+
 fn material(
     fragment: &str,
     blend: PipelineParams,
@@ -677,6 +719,7 @@ impl Renderer {
         Self {
             splat: blob_texture(),
             speckle: speckle_texture(),
+            grain: grain_texture(),
             splat_mat: material(SPLAT_FRAG, additive, vec![], &[]),
             detail_mat: material(DETAIL_FRAG, stamp, vec![], &[]),
             water_mat: material(&format!("{COMMON}{WATER_FRAG}"), over, uniforms(), &[]),
@@ -887,9 +930,24 @@ impl Renderer {
         clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
         gl_use_material(&self.detail_mat);
         let ds = DETAIL_SIZE * DIAMETER;
+        // Wood stamps long streaks along its grain instead, so the grain shows and turns with it.
+        let grain = if world.mat.contains(&Material::Wood) { world.grain_dirs() } else { Vec::new() };
         for i in 0..world.len() {
+            if world.mat[i] == Material::Wood {
+                let p = world.pos[i];
+                let t = world.tint[i];
+                let g = grain.get(i).copied().unwrap_or(Vec2::ZERO);
+                let angle = if g == Vec2::ZERO { 0.0 } else { g.y.atan2(g.x) };
+                let (gw, gh) = (ds * 2.2, ds * 0.9);
+                draw_texture_ex(&self.grain, p.x - gw * 0.5, p.y - gh * 0.5, Color::new(1.0, 0.15 + 0.85 * t, 1.0, 1.0), DrawTextureParams {
+                    dest_size: Some(vec2(gw, gh)),
+                    rotation: angle,
+                    ..Default::default()
+                });
+                continue;
+            }
             let sandy = world.mat[i] == Material::Glass && world.wear(i) > 0.0;
-            if !matches!(world.mat[i], Material::Sand | Material::Stone | Material::Wood | Material::Ash) && !snow[i] && !sandy {
+            if !matches!(world.mat[i], Material::Sand | Material::Stone | Material::Ash) && !snow[i] && !sandy {
                 continue;
             }
             let p = world.pos[i];
@@ -975,6 +1033,7 @@ fn draw_cracks(world: &World, ox: f32, oy: f32, scale: f32) {
         let color = match m {
             Material::Stone => Color::new(0.08, 0.08, 0.09, 0.8),
             Material::Glass => Color::new(0.95, 1.0, 0.98, 0.9),
+            Material::Wood => Color::new(0.12, 0.07, 0.03, 0.85),
             _ => Color::new(0.90, 0.96, 1.0, 0.85),
         };
         draw_line(ox + a.x * scale, oy + a.y * scale, ox + b.x * scale, oy + b.y * scale, width, color);

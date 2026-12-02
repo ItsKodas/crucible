@@ -29,9 +29,11 @@ The sidebar on the left has clickable buttons for everything: the material palet
 | T | Heat view (everything coloured by temperature) |
 | S | Stress view (every bond in ice, stone and glass: red = tension, blue = compression, brighter = nearer breaking) |
 
-Start in a test scene with `--scene smash|steam|beam|snow|stone|glass|erosion|fire`.
+Start in a test scene with `--scene smash|steam|beam|snow|stone|glass|erosion|fire|wood`.
 
-**Fire.** Wood and oil burn where they touch air once they are hot enough (oil catches more easily). Burning, they heat themselves, use up their fuel and throw off flames: wood chars, weakens and crumbles to ash, oil burns away to smoke. Flames are hot, light gas that rise, light what they touch and fade into smoke within about half a second; smoke drifts up and thins out. Fire eats into wood from the outside, and buried or underwater fuel can't burn. Water puts fires out: boiling soaks up a lot of heat, so it cools the fuel below its ignition point. Wood floats, and oil floats on water as a slick. Flames are drawn as one swaying body with a hot-to-cool colour ramp, a warm glow and embers.
+**Fire.** Wood and oil burn where they touch air once they are hot enough (oil catches more easily). Burning, they heat themselves, use up their fuel and feed flame and heat into the air on their open side: wood chars, weakens and crumbles to ash, oil burns away. The flames are a real flame simulation: the air over the world is a grid fluid (`src/flame.rs`) carrying heat, flame and a little smoke, where hot air rises and swirls (vorticity confinement), stays incompressible (a pressure solve) and flows around solids and liquids. Hot air heats what it flows over, so fire climbs; lava sends up heat without flames. Fire eats into wood from the outside, buried fuel only smoulders, and water puts fires out (boiling soaks up a lot of heat, and wet wood can't burn). Wood floats, and oil floats on water as a slick.
+
+**Wood grain.** Wood has a grain along its longest axis when placed (a plank's runs its length). Bonds along the grain are strong fibres and bonds across it are weak and also give way when the layers slide past each other, so wood splits lengthwise and splinters instead of cracking into chunks like stone. The grain is drawn as streaks that turn with the wood.
 
 **Erosion.** Water flowing past stone wears it, by how fast it moves (still water does nothing). Worn surface stone breaks off as rubble, and rubble tumbling in the flow wears into sand that the water carries away, so a stream slowly carves channels and undercuts rock until it falls.
 

@@ -101,7 +101,7 @@ fn draw_outline(area: &Area, view: &View, color: Color) {
 
 /// A starting scene: its button label and how to build it.
 type Scene = (&'static str, fn(&mut World));
-const SCENES: [Scene; 10] = [
+const SCENES: [Scene; 11] = [
     ("Demo", scene::demo),
     ("Empty", World::clear),
     ("Ice smash", scene::ice_smash),
@@ -112,6 +112,7 @@ const SCENES: [Scene; 10] = [
     ("Glass", scene::glass),
     ("Erosion", scene::erosion),
     ("Fire", scene::fire),
+    ("Wood", scene::wood),
 ];
 
 /// Everything the sidebar can change.
@@ -333,6 +334,7 @@ pub async fn run() {
             Some("glass") => "Glass",
             Some("erosion") => "Erosion",
             Some("fire") => "Fire",
+            Some("wood") => "Wood",
             _ => "Demo",
         };
         c.scene = SCENES.iter().position(|s| s.0 == name).unwrap_or(0);

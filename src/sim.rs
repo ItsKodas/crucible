@@ -233,6 +233,9 @@ pub struct MaterialProps {
     /// liquid's density (water poured on a fire reaches the fuel through the flames), but it
     /// still heats what it touches.
     pub ghost: bool,
+    /// A grained solid (wood): bonds along the grain are this many times stronger, bonds
+    /// across it this many times (along, across). See rigid.rs.
+    pub grain: Option<(f32, f32)>,
 }
 
 const BASE: MaterialProps = MaterialProps {
@@ -250,6 +253,7 @@ const BASE: MaterialProps = MaterialProps {
     air: 1.0,
     jitter: 1.0,
     ghost: false,
+    grain: None,
 };
 
 const fn phase(to: Material, at: f32) -> Option<Phase> {
@@ -350,6 +354,7 @@ const PROPS: [MaterialProps; 14] = [
         loose_mu: (0.6, 0.45),
         loose_sleep: 2.0,
         burn: Some(Burn { ignite: 300.0, heat: 950.0, seconds: 4.0, into: Some(Material::Ash), flames: 0.25 }),
+        grain: Some((3.0, 0.3)),
         ..BASE
     },
     // Oil: a light liquid that floats on water, catches easily and burns away fast.
@@ -2224,5 +2229,70 @@ mod tests {
             let bad = (0..w.len()).find(|&i| !w.temp[i].is_finite() || !w.pos[i].is_finite());
             assert!(bad.is_none(), "frame {frame}: particle {bad:?} went non-finite");
         }
+    }
+
+    #[test]
+    fn wood_has_a_grain_strong_along_it_and_weak_across() {
+        let mut w = World::new(100.0, 60.0);
+        w.fill_rect(Vec2::new(10.0, 30.0), Vec2::new(70.0, 36.0), Material::Wood);
+        let (mut along, mut across) = (Vec::new(), Vec::new());
+        for b in &w.bonds {
+            let d = (w.pos[b.b as usize] - w.pos[b.a as usize]).normalize();
+            if b.along {
+                along.push((d.x.abs(), b.strength));
+            } else {
+                across.push(b.strength);
+            }
+        }
+        assert!(!along.is_empty() && !across.is_empty());
+        assert!(along.iter().all(|&(dx, _)| dx > 0.8), "fibres run along the plank");
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+        let a = mean(&along.iter().map(|x| x.1).collect::<Vec<_>>());
+        assert!(a > 4.0 * mean(&across), "much stronger along the grain ({a} vs {})", mean(&across));
+        // Stone has no grain.
+        let mut s = World::new(100.0, 60.0);
+        s.fill_rect(Vec2::new(10.0, 30.0), Vec2::new(70.0, 36.0), Material::Stone);
+        assert!(s.bonds.iter().all(|b| !b.along));
+    }
+
+    /// Drop a long plank of `m` flat onto a sharp stone ridge so it breaks, and return the
+    /// mean length-to-thickness ratio of the pieces (by their spread along and across the
+    /// plank's length, which stays roughly horizontal).
+    fn broken_plank_aspect(m: Material) -> (usize, f32) {
+        let mut w = World::new(160.0, 100.0);
+        w.add_segment(Vec2::new(80.0, 80.0), Vec2::new(80.0, 100.0), 4.0, Material::Wall);
+        w.fill_rect(Vec2::new(20.0, 10.0), Vec2::new(140.0, 18.0), m);
+        run(&mut w, 240);
+        let mut pieces = Vec::new();
+        for &(s, e) in &w.bodies.ranges {
+            if e - s < 6 {
+                continue;
+            }
+            let ps: Vec<Vec2> = w.bodies.members[s as usize..e as usize].iter().map(|&i| w.pos[i as usize]).collect();
+            let c = ps.iter().fold(Vec2::ZERO, |a, b| a + *b) / ps.len() as f32;
+            let (mut xx, mut yy, mut xy) = (0.0f32, 0.0f32, 0.0f32);
+            for p in &ps {
+                let d = *p - c;
+                xx += d.x * d.x;
+                yy += d.y * d.y;
+                xy += d.x * d.y;
+            }
+            // Principal spreads of the piece (eigenvalues of its covariance).
+            let (tr, det) = (xx + yy, xx * yy - xy * xy);
+            let disc = (tr * tr / 4.0 - det).max(0.0).sqrt();
+            let (big, small) = (tr / 2.0 + disc, (tr / 2.0 - disc).max(1e-3));
+            pieces.push((big / small).sqrt());
+        }
+        let n = pieces.len();
+        (n, pieces.iter().sum::<f32>() / n.max(1) as f32)
+    }
+
+    #[test]
+    fn wood_splinters_into_long_pieces_where_stone_breaks_into_chunks() {
+        let (wn, wood) = broken_plank_aspect(Material::Wood);
+        let (sn, stone) = broken_plank_aspect(Material::Stone);
+        eprintln!("wood: {wn} pieces, aspect {wood:.1}; stone: {sn} pieces, aspect {stone:.1}");
+        assert!(wn >= 3, "the wooden plank broke ({wn} pieces)");
+        assert!(wood > stone * 1.5, "wood pieces are long splinters ({wood:.1}) next to stone's chunks ({stone:.1})");
     }
 }

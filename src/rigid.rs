@@ -60,6 +60,31 @@ const WEAR_JITTER: f32 = 3.0;
 const ERODE_TRICKLE: f32 = 6.0;
 const ERODE_REACH: f32 = 1.5;
 
+/// A bond within about 30 degrees of the grain counts as running along it (a fibre).
+const GRAIN_COS: f32 = 0.86;
+
+/// The long axis of a set of points (the main direction of their spread), or `None` if they
+/// are not clearly longer one way than the other.
+fn long_axis(pts: &[Vec2]) -> Option<Vec2> {
+    let c = pts.iter().fold(Vec2::ZERO, |a, b| a + *b) / pts.len() as f32;
+    let (mut xx, mut yy, mut xy) = (0.0f32, 0.0f32, 0.0f32);
+    for p in pts {
+        let d = *p - c;
+        xx += d.x * d.x;
+        yy += d.y * d.y;
+        xy += d.x * d.y;
+    }
+    let (tr, det) = (xx + yy, xx * yy - xy * xy);
+    let disc = (tr * tr / 4.0 - det).max(0.0).sqrt();
+    let (big, small) = (tr / 2.0 + disc, tr / 2.0 - disc);
+    if big < 1e-6 || big < 2.0 * small.max(0.0) {
+        return None;
+    }
+    // Eigenvector of the larger eigenvalue.
+    let v = if xy.abs() > 1e-6 { Vec2::new(big - yy, xy) } else if xx >= yy { Vec2::X } else { Vec2::Y };
+    Some(v.normalize_or(Vec2::X))
+}
+
 /// Ice particles closer than this (in diameters) count as touching, for cracks.
 const CRACK_TOUCH: f32 = 1.15;
 
@@ -81,6 +106,8 @@ pub struct Bond {
     pub strength: f32,
     /// Load as a fraction of what breaks it: positive = tension, negative = compression.
     pub stress: f32,
+    /// In a grained material (wood), whether this bond runs along the grain (a fibre).
+    pub along: bool,
 }
 
 impl Bond {
@@ -91,7 +118,7 @@ impl Bond {
         h = h.wrapping_mul(0x2C1B_3C6D);
         h ^= h >> 12;
         let r = (h & 0xFFFF) as f32 / 65535.0;
-        Bond { a: a as u32, b: b as u32, rest: rest.max(0.5 * DIAMETER), strength: 0.7 + 0.6 * r, stress: 0.0 }
+        Bond { a: a as u32, b: b as u32, rest: rest.max(0.5 * DIAMETER), strength: 0.7 + 0.6 * r, stress: 0.0, along: false }
     }
 }
 
@@ -192,8 +219,33 @@ impl World {
             });
             self.rebase.push(i as u32);
         }
+        self.apply_grain(first, &mut fresh);
         self.bonds.extend(fresh);
         self.bodies_dirty = true;
+    }
+
+    /// Grain: for a grained material (wood, see `MaterialProps::grain`), the freshly added
+    /// particles' long axis is the grain (a plank's runs its length; a roughly round blob gets
+    /// a level grain, like a plank). Bonds running along it are fibres, strong; bonds across
+    /// it are weak, so cracks open between the fibres and run along the grain: wood splits and
+    /// splinters into long pieces instead of cracking into chunks like stone.
+    fn apply_grain(&self, first: usize, fresh: &mut [Bond]) {
+        for m in Material::ALL {
+            let Some((along, across)) = m.props().grain else { continue };
+            let pts: Vec<Vec2> = (first..self.len()).filter(|&i| self.mat[i] == m).map(|i| self.pos[i]).collect();
+            if pts.is_empty() {
+                continue;
+            }
+            let axis = long_axis(&pts).unwrap_or(Vec2::X);
+            for b in fresh.iter_mut() {
+                if self.mat[b.a as usize] != m {
+                    continue;
+                }
+                let d = (self.pos[b.b as usize] - self.pos[b.a as usize]).normalize_or_zero();
+                b.along = d.dot(axis).abs() > GRAIN_COS;
+                b.strength *= if b.along { along } else { across };
+            }
+        }
     }
 
     /// Bond particles that just set into a bondable solid (water freezing to ice, lava to
@@ -983,6 +1035,7 @@ impl World {
                 let (tensile, compressive) = (limits.tensile * strength_scale, limits.compressive * strength_scale);
                 let soft_above = props.soft_above;
                 let burns = props.burn.is_some();
+                let grained = props.grain.is_some();
 
                 // 1. Outside force on every particle, and the rigid motion they produce.
                 let mut force = Vec::with_capacity(count);
@@ -1153,7 +1206,17 @@ impl World {
                     // Charring weakens a burning material (fuel used, in `progress`, down to 20%).
                     let char = if burns { 1.0 - 0.8 * progress[bond.a as usize].max(progress[bond.b as usize]).min(1.0) } else { 1.0 };
                     let strength = bond.strength * char;
-                    let ratio = if t > 0.0 { t / (tensile * strength) } else { t / (compressive * strength) };
+                    let mut ratio = if t > 0.0 { t / (tensile * strength) } else { t / (compressive * strength) };
+                    // Between the fibres of a grained material the layers also give way when
+                    // they slide past each other (shear across the bond's plane), which is how
+                    // wood splits lengthwise and splinters.
+                    if grained && !bond.along {
+                        let shear = (s.2 - s.0) * e.x * e.y + s.1 * (e.x * e.x - e.y * e.y);
+                        let slip = shear.abs() / (tensile * strength);
+                        if slip > ratio.abs() {
+                            ratio = slip;
+                        }
+                    }
                     bond.stress = ratio;
                     unsafe { bonds.set(bi as usize, bond) };
                     // Stress concentrates at the tip of a crack.
@@ -1334,6 +1397,27 @@ impl World {
                 }
                 out.into_iter()
             })
+            .collect()
+    }
+
+    /// For drawing: each particle's grain direction (from its fibre bonds, averaged as an
+    /// orientation, since a fibre has no front or back), or zero if it has no grain.
+    pub fn grain_dirs(&self) -> Vec<Vec2> {
+        let n = self.len();
+        let mut acc = vec![Vec2::ZERO; n];
+        for b in self.bonds.iter().filter(|b| b.along) {
+            let (a, c) = (b.a as usize, b.b as usize);
+            if a >= n || c >= n {
+                continue;
+            }
+            let d = (self.pos[c] - self.pos[a]).normalize_or_zero();
+            // Doubled angle: d and -d count as the same direction.
+            let o = Vec2::new(d.x * d.x - d.y * d.y, 2.0 * d.x * d.y);
+            acc[a] += o;
+            acc[c] += o;
+        }
+        acc.into_iter()
+            .map(|o| if o.length_squared() < 1e-8 { Vec2::ZERO } else { Vec2::from_angle(o.y.atan2(o.x) * 0.5) })
             .collect()
     }
 

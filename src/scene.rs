@@ -106,6 +106,15 @@ pub fn fire(w: &mut World) {
     w.fill_rect(Vec2::new(240.0, WORLD_H - 31.0), Vec2::new(310.0, WORLD_H - 26.0), Material::Oil);
 }
 
+/// Wood: a long plank dropped onto a stone ridge (it splits and splinters along its grain),
+/// and a thick post standing on the floor to knock over or load.
+pub fn wood(w: &mut World) {
+    w.clear();
+    w.add_segment(Vec2::new(110.0, WORLD_H - 30.0), Vec2::new(110.0, WORLD_H), 5.0, Material::Wall);
+    w.fill_rect(Vec2::new(40.0, 20.0), Vec2::new(180.0, 30.0), Material::Wood);
+    w.fill_rect(Vec2::new(240.0, WORLD_H - 70.0), Vec2::new(252.0, WORLD_H), Material::Wood);
+}
+
 /// A long ice bar resting on two stone pillars, with a block of sand about to drop onto it.
 pub fn ice_beam(w: &mut World) {
     w.clear();
