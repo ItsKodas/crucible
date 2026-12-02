@@ -6,6 +6,7 @@ mod rigid;
 mod scene;
 mod sim;
 mod thermal;
+mod ui;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

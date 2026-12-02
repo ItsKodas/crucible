@@ -10,13 +10,15 @@ material has a temperature and a molten or frozen form.
 cargo run --release
 ```
 
+The sidebar on the left has clickable buttons for everything: the material palette, tools (heat, freeze, erase, fling), brush size, play/pause/step, reset/clear, quality, view mode and the test scenes. Every button also has a key:
+
 | Input | Action |
 |---|---|
 | Left mouse | Use the selected tool |
 | Right mouse | Erase |
 | Shift + left drag, or middle drag | Fling particles with the mouse's velocity |
 | 1-9 | Paint sand / water / wall / ice / steam / lava / stone / glass / molten glass |
-| H / F | Heat brush / freeze (cool) brush |
+| H / F / E / G | Heat / freeze / erase / fling tool |
 | Mouse wheel | Brush size |
 | Up / Down | Substeps (quality vs speed) |
 | Space | Pause (`.` steps one frame while paused) |
@@ -27,8 +29,9 @@ cargo run --release
 
 Start in a test scene with `--scene smash|steam|beam|snow|stone|glass`.
 
-The overlay shows FPS, timings, particle counts, ice bodies and bonds, and the material and
-temperature under the cursor.
+The bottom of the sidebar shows FPS, the particle count, and the material and temperature under
+the cursor. F3 (or Show stats) adds timings and per-material counts over the world. `--no-ui`
+hides the sidebar.
 
 ## How it works
 
