@@ -1,7 +1,7 @@
 # Particles
 
 A 2D physics sandbox prototype in Rust. Sand, water, ice, steam, lava, stone, glass, molten glass,
-wood, oil, fire, smoke and ash are position-based dynamics particles with real mass, momentum and temperature. Every
+wood, oil, fire, smoke, ash, gunpowder and TNT are position-based dynamics particles with real mass, momentum and temperature. Every
 material has a temperature and a molten or frozen form.
 
 ## Run
@@ -21,7 +21,7 @@ The sidebar on the left has clickable buttons for everything: the material palet
 | Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo the last stroke, scene load or clear (this also rewinds the simulation since) |
 | 1-9 | Paint sand / water / wall / ice / steam / lava / stone / glass / molten glass (wood, oil, fire, smoke and ash from the palette) |
 | H / F / E / G / D | Heat / freeze / erase / fling / drag tool (drag carries whatever is in the brush and holds it up) |
-| W / B | Wind tool (blows air along your stroke, and keeps blowing that way while held still) / blast tool (a burst of air outward on each click) |
+| W / B | Wind tool (blows air along your stroke, and keeps blowing that way while held still) / blast tool (a burst of pressure on each click, which spreads out as a blast wave) |
 | Mouse wheel | Brush size |
 | Up / Down | Substeps (quality vs speed) |
 | Space | Pause (`.` steps one frame while paused) |
@@ -29,13 +29,15 @@ The sidebar on the left has clickable buttons for everything: the material palet
 | V | Toggle smooth rendering / plain squares |
 | T | Heat view (everything coloured by temperature) |
 | S | Stress view (every bond in ice, stone and glass: red = tension, blue = compression, brighter = nearer breaking) |
-| A | Air view (the wind drawn as streaks, longer and brighter where it is faster) |
+| A | Air view (pressure tinted red above the open air's and blue below, and the wind as streaks, longer and brighter where it is faster) |
 
-Start in a test scene with `--scene smash|steam|beam|snow|stone|glass|erosion|fire|wood|wind` (add `--air` to start in the Air view).
+Start in a test scene with `--scene smash|steam|beam|snow|stone|glass|erosion|fire|wood|wind|pressure` (add `--air` to start in the Air view).
 
 **Fire.** Wood and oil burn where they touch air once they are hot enough (oil catches more easily). Burning, they heat themselves, use up their fuel and feed flame and heat into the air on their open side: wood chars, weakens and crumbles to ash, oil burns away. The flames are a real flame simulation: the air over the world is a grid fluid (`src/flame.rs`) carrying heat, flame and a little smoke, where hot air rises and swirls (vorticity confinement), stays incompressible (a pressure solve) and flows around solids and liquids. Hot air heats what it flows over, so fire climbs; lava sends up heat without flames. Fire eats into wood from the outside, buried fuel only smoulders, and water puts fires out (boiling soaks up a lot of heat, and wet wood can't burn). Wood floats, and oil floats on water as a slick.
 
 **Air.** There is air everywhere (`src/air.rs`): a coarse, always-on grid fluid over the whole world, two units to a cell. Particles and air push each other. Wherever particles fill a cell, that cell is an obstacle moving at their average speed, so a falling block shoves the air out of its way and draws it in behind, and the air flows around piles and walls. In return the air drags particles towards its own speed, each material by how much the wind catches it: smoke, steam and sparks go where the air goes, ash and snow drift, sand only moves in a strong wind, and water and rock hardly notice. Inside a solid piece the air moves with the piece, so only its surface feels the wind, and a block of ice isn't blown about like snow. A wind strong enough to matter keeps grains from falling asleep, so it can pick them up. Fire's heat lifts the air into a rising column that carries smoke and sparks, and the wind carries the flames in turn (the fine flame grid follows the coarse air where it holds heat, flame or smoke), so they lean in a breeze. When nothing moves and nothing is hot the air is skipped, so a scene at rest costs nothing extra.
+
+**Pressure.** The air also holds pressure (`src/air.rs`), which travels as waves at a slowed speed of sound. A blast sends a front outward that bounces off walls; a sealed space keeps its pressure, or its vacuum, for as long as it stays sealed, and air rushes out of (or into) any hole until it evens out. Out in the open, pressure soon spreads away. Pressure pushes on surfaces, so a wall with high pressure on one side is pushed across and cracks: a glass box with a **Pump** (a fixed block that pumps air in) sealed inside bursts, one with a **Vacuum** (which sucks air out) caves in. Gas made inside things pushes outward: water boiling in a sealed jar builds pressure until the jar bursts, and explosives give off a burst of gas. **Gunpowder** carries its own oxygen and burns through a pile (or along a trail laid as a fuse) in a fast rush from where it was lit, throwing what lies on it. **TNT** is a solid charge that goes off all at once when heated or hit by a strong enough blast, which also sets off TNT nearby. The Pressure scene has one of each to try. The pressure under the cursor shows at the bottom of the sidebar.
 
 **Wood grain.** Wood has a grain along its longest axis when placed (a plank's runs its length). Bonds along the grain are strong fibres and bonds across it are weak and also give way when the layers slide past each other, so wood splits lengthwise and splinters instead of cracking into chunks like stone. The grain is drawn as streaks that turn with the wood.
 
@@ -127,3 +129,5 @@ Environment variables override parameters for experiments: `P_SUB`, `P_ITERS`, `
 - Ice is lighter than real ice (0.8 instead of 0.92 of water's density), because buoyancy in this model is otherwise too weak to lift it.
 - Freezing doesn't release latent heat (only melting absorbs it).
 - The air grid is coarse (two units to a cell), so it can't resolve the thin squeeze of air under a block landing on dust: a landing pushes the air around it but doesn't puff dust off the floor. Rising steam and smoke follow the air but don't drive it (only heat does).
+- Moving solids push the wind but don't squeeze pressure: a piston pushed into a sealed box doesn't raise its pressure. Walls need to be about two cells (4 units) thick to seal reliably.
+- Stone is much stronger squeezed than stretched, so a blast tends to throw a stone wall whole rather than shatter it. Thin glass can't span much under its own weight.

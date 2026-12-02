@@ -48,10 +48,14 @@ pub enum Material {
     Fire = 11,
     Smoke = 12,
     Ash = 13,
+    Gunpowder = 14,
+    Tnt = 15,
+    Pump = 16,
+    Vacuum = 17,
 }
 
 impl Material {
-    pub const ALL: [Material; 14] = [
+    pub const ALL: [Material; 18] = [
         Material::Sand,
         Material::Water,
         Material::Wall,
@@ -66,6 +70,10 @@ impl Material {
         Material::Fire,
         Material::Smoke,
         Material::Ash,
+        Material::Gunpowder,
+        Material::Tnt,
+        Material::Pump,
+        Material::Vacuum,
     ];
 
     pub fn name(self) -> &'static str {
@@ -84,6 +92,10 @@ impl Material {
             Material::Fire => "Fire",
             Material::Smoke => "Smoke",
             Material::Ash => "Ash",
+            Material::Gunpowder => "Gunpowder",
+            Material::Tnt => "TNT",
+            Material::Pump => "Pump",
+            Material::Vacuum => "Vacuum",
         }
     }
 
@@ -162,6 +174,15 @@ pub struct Burn {
     /// Sparks (embers) thrown off per second while burning. The flames themselves are in the
     /// air field (see flame.rs).
     pub flames: f32,
+    /// Gas it gives off over its whole burn, as pressure put into the air (see air.rs): a
+    /// little for wood and oil, a blast for explosives.
+    pub gas: f32,
+    /// Carries its own oxygen (explosives): burns buried, packed, anywhere, not only where
+    /// it touches air.
+    pub own_air: bool,
+    /// Sets off when the air pressure around it reaches this, even cold (a detonation that
+    /// runs through a charge, and sets off charges nearby).
+    pub shock: f32,
 }
 
 /// Everything that makes a material what it is. Phase changes, viscosity and strength are
@@ -240,6 +261,9 @@ pub struct MaterialProps {
     /// use their `drag` instead, which slows them relative to the air rather than to the box.
     /// Inside a solid piece the air moves with the piece, so only its surface feels the wind.
     pub air_drag: f32,
+    /// A pump: holds the air around it at this pressure (positive pumps air in, negative
+    /// sucks it out). See air.rs.
+    pub pressure: Option<f32>,
 }
 
 const BASE: MaterialProps = MaterialProps {
@@ -259,6 +283,7 @@ const BASE: MaterialProps = MaterialProps {
     ghost: false,
     grain: None,
     air_drag: 0.05,
+    pressure: None,
 };
 
 const fn phase(to: Material, at: f32) -> Option<Phase> {
@@ -270,7 +295,7 @@ const fn phase(to: Material, at: f32) -> Option<Phase> {
 /// icebergs barely rise; at 0.8x they float up within a couple of seconds.) Thermal values are
 /// loosely based on the real materials, scaled for gameplay. Each phase change has a gap to
 /// its reverse (water boils at 100, steam condenses at 90), so nothing flickers back and forth.
-const PROPS: [MaterialProps; 14] = [
+const PROPS: [MaterialProps; 18] = [
     // Sand: melts into molten glass.
     MaterialProps {
         inv_mass: 1.0 / 2.6, mu_static: 0.75, mu_kinetic: 0.55, sleep_speed: 2.0,
@@ -363,7 +388,10 @@ const PROPS: [MaterialProps; 14] = [
         strength: Some(Strength { tensile: 6000.0, compressive: 30000.0, crack_speed: 1.0 }),
         loose_mu: (0.6, 0.45),
         loose_sleep: 2.0,
-        burn: Some(Burn { ignite: 300.0, heat: 950.0, seconds: 4.0, into: Some(Material::Ash), flames: 0.25 }),
+        burn: Some(Burn {
+            ignite: 300.0, heat: 950.0, seconds: 4.0, into: Some(Material::Ash), flames: 0.25,
+            gas: 40.0, own_air: false, shock: f32::INFINITY,
+        }),
         grain: Some((3.0, 0.3)),
         air_drag: 0.5,
         ..BASE
@@ -372,7 +400,10 @@ const PROPS: [MaterialProps; 14] = [
     MaterialProps {
         inv_mass: 1.0 / 0.85, conductivity: 0.15, heat_capacity: 2.0,
         liquid: Some(Viscosity { set: -50.0, hot: 400.0, thick: 0.35, thin: 0.15, curve: 1.0 }),
-        burn: Some(Burn { ignite: 220.0, heat: 900.0, seconds: 3.0, into: None, flames: 0.4 }),
+        burn: Some(Burn {
+            ignite: 220.0, heat: 900.0, seconds: 3.0, into: None, flames: 0.4,
+            gas: 60.0, own_air: false, shock: f32::INFINITY,
+        }),
         air_drag: 0.15,
         ..BASE
     },
@@ -404,6 +435,43 @@ const PROPS: [MaterialProps; 14] = [
         melt: phase(Material::MoltenGlass, 1500.0),
         porous: true,
         air_drag: 8.0,
+        ..BASE
+    },
+    // Gunpowder: a dark powder that carries its own oxygen. Lit, a pile burns through in a
+    // fast fizzing rush from where it was lit, with a burst of gas that throws what is around it.
+    MaterialProps {
+        inv_mass: 1.0 / 1.7, mu_static: 0.7, mu_kinetic: 0.5, sleep_speed: 2.0, conductivity: 0.8, heat_capacity: 1.0,
+        burn: Some(Burn {
+            ignite: 220.0, heat: 1800.0, seconds: 0.12, into: None, flames: 4.0,
+            gas: 8000.0, own_air: true, shock: f32::INFINITY,
+        }),
+        air_drag: 1.0,
+        ..BASE
+    },
+    // TNT: a solid block of high explosive. Heat or a strong enough blast sets it off, and the
+    // detonation runs through the whole charge in a moment (and sets off TNT nearby).
+    MaterialProps {
+        inv_mass: 1.0 / 1.6, mu_static: 0.6, mu_kinetic: 0.45, conductivity: 0.3, heat_capacity: 1.5,
+        strength: Some(Strength { tensile: 3000.0, compressive: 30000.0, crack_speed: 1.0 }),
+        loose_mu: (0.6, 0.45),
+        loose_sleep: 2.0,
+        burn: Some(Burn {
+            ignite: 400.0, heat: 3000.0, seconds: 0.02, into: None, flames: 8.0,
+            gas: 40000.0, own_air: true, shock: 4000.0,
+        }),
+        air_drag: 0.3,
+        ..BASE
+    },
+    // Pump: a fixed block that pumps air into the space around it.
+    MaterialProps {
+        inv_mass: 0.0, mu_static: 0.6, mu_kinetic: 0.45, conductivity: 1.5,
+        pressure: Some(8000.0),
+        ..BASE
+    },
+    // Vacuum: a fixed block that sucks the air out of the space around it.
+    MaterialProps {
+        inv_mass: 0.0, mu_static: 0.6, mu_kinetic: 0.45, conductivity: 1.5,
+        pressure: Some(-8000.0),
         ..BASE
     },
 ];
@@ -662,7 +730,7 @@ pub struct World {
     /// The wind: a coarse grid of air over the whole world (see air.rs), and per particle the
     /// air velocity it feels this frame and how hard it is pulled along.
     pub air: crate::air::Air,
-    pub(crate) wind: Vec<(Vec2, f32)>,
+    pub(crate) wind: Vec<crate::air::Wind>,
     /// Fixed-size neighbour lists, `MAX_NEIGHBORS` slots per particle.
     pub(crate) neighbors: Vec<u32>,
     pub(crate) neighbor_count: Vec<u8>,
@@ -1374,9 +1442,10 @@ impl World {
                 if props.inv_mass == 0.0 {
                     *v = Vec2::ZERO;
                 } else {
-                    // Drag pulls towards the air's velocity (still air: towards rest).
-                    let (air, k) = wind.get(i).copied().unwrap_or((Vec2::ZERO, props.drag));
-                    *v = air + (*v + g * (props.gravity_scale * h) - air) / (1.0 + k * h);
+                    // Drag pulls towards the air's velocity (still air: towards rest), and the
+                    // air's pressure pushes.
+                    let w = wind.get(i).copied().unwrap_or(crate::air::Wind { k: props.drag, ..Default::default() });
+                    *v = w.air + (*v + (g * props.gravity_scale + w.push) * h - w.air) / (1.0 + w.k * h);
                     if m.is_gas() {
                         // Thermal motion: a small random kick each substep keeps a gas
                         // churning and spreading instead of settling into a lattice.
@@ -1899,8 +1968,8 @@ impl World {
             .for_each(|(i, (v, still, p, prev, predicted))| {
                 // A grain in a wind that pulls on it with a good share of gravity's strength
                 // stays awake, so the wind can pick it up (friction still holds it if it can).
-                if let Some(&(air, k)) = wind.get(i) {
-                    if ((air - *v) * k).length_squared() > gusty2 {
+                if let Some(w) = wind.get(i) {
+                    if ((w.air - *v) * w.k + w.push).length_squared() > gusty2 {
                         *still = 0;
                         return;
                     }
@@ -1970,8 +2039,8 @@ mod tests {
     fn every_material_but_wall_has_a_molten_or_frozen_form() {
         for m in Material::ALL {
             let p = m.props();
-            if m == Material::Wall {
-                assert!(p.melt.is_none() && p.freeze.is_none(), "walls stay put");
+            if p.inv_mass == 0.0 {
+                assert!(p.melt.is_none() && p.freeze.is_none(), "walls and pumps stay put");
             } else {
                 assert!(p.melt.is_some() || p.freeze.is_some() || p.burn.is_some() || p.fades.is_some(), "{} has no phase change", m.name());
             }
@@ -2254,9 +2323,19 @@ mod tests {
         let water_y = (0..w.len()).filter(|&i| w.mat[i] == Material::Water).map(|i| w.pos[i].y).fold(f32::MAX, f32::min);
         let oil_y = (0..w.len()).filter(|&i| w.mat[i] == Material::Oil).map(|i| w.pos[i].y).sum::<f32>() / oil.max(1) as f32;
         assert!(oil_y < water_y + 3.0, "oil floats on the water ({oil_y} vs surface {water_y})");
-        w.heat_in(&Area::Rect { a: Vec2::new(40.0, 0.0), b: Vec2::new(50.0, 80.0) }, 400.0);
-        run(&mut w, 900);
-        assert!(w.count(Material::Oil) < oil / 4, "the slick burnt ({oil} -> {})", w.count(Material::Oil));
+        // Hold a torch to the oil for half a second (the cold water under
+        // it soaks up a one-off dose of heat; and heating the water to 400 C too would flash it
+        // into steam, a steam explosion that throws the oil off the pond).
+        let oil_ys: Vec<f32> = (0..w.len()).filter(|&i| w.mat[i] == Material::Oil && (40.0..50.0).contains(&w.pos[i].x)).map(|i| w.pos[i].y).collect();
+        let (top, bottom) = (oil_ys.iter().cloned().fold(f32::MAX, f32::min), oil_ys.iter().cloned().fold(0.0, f32::max));
+        for _ in 0..30 {
+            w.heat_in(&Area::Rect { a: Vec2::new(40.0, top - 1.0), b: Vec2::new(50.0, bottom) }, 40.0);
+            w.step(1.0 / 60.0);
+        }
+        run(&mut w, 870);
+        // (Not all of it: the water boiling under the fire throws some of the oil about, as a
+        // burning slick on water does.)
+        assert!(w.count(Material::Oil) < oil / 2, "the slick burnt ({oil} -> {})", w.count(Material::Oil));
     }
 
     #[test]
@@ -2429,5 +2508,128 @@ mod tests {
         eprintln!("flames at x {calm_x:.1} calm, {windy_x:.1} in the wind; updraft {up:.1}");
         assert!(up < -8.0, "hot air rises over the fire ({up})");
         assert!(windy_x > calm_x + 3.0, "the wind bends the flames ({calm_x} -> {windy_x})");
+    }
+
+    /// A sealed glass box standing on the floor with a block of `m` inside (Pump, Vacuum, or
+    /// Wall for none). Returns the glass's bonds, its mean distance from the box's middle and
+    /// the roof's mean height (y, down), before and after.
+    fn pumped_glass_box(m: Material, frames: usize) -> ([f32; 3], [f32; 3]) {
+        let mut w = World::new(160.0, 100.0);
+        let (x0, x1, y0, y1) = (68.0, 92.0, 74.0, 100.0);
+        // (A thick roof: thin glass can't span even this much under its own weight.)
+        w.fill_rect(Vec2::new(x0, y0), Vec2::new(x1, y0 + 6.0), Material::Glass);
+        w.fill_rect(Vec2::new(x0, y0 + 6.0), Vec2::new(x0 + 4.0, y1), Material::Glass);
+        w.fill_rect(Vec2::new(x1 - 4.0, y0 + 6.0), Vec2::new(x1, y1), Material::Glass);
+        w.fill_rect(Vec2::new(78.0, 84.0), Vec2::new(82.0, 88.0), m);
+        let mid = Vec2::new(80.0, 85.0);
+        let roof: Vec<u32> = (0..w.len()).filter(|&i| w.mat[i] == Material::Glass && w.pos[i].y < y0 + 6.0).map(|i| w.ids[i]).collect();
+        let state = |w: &World| {
+            let g: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == Material::Glass).collect();
+            let d = g.iter().map(|&i| w.pos[i].distance(mid)).sum::<f32>() / g.len().max(1) as f32;
+            let r: Vec<f32> = g.iter().filter(|&&i| roof.contains(&w.ids[i])).map(|&i| w.pos[i].y).collect();
+            [w.bonds.len() as f32, d, r.iter().sum::<f32>() / r.len().max(1) as f32]
+        };
+        run(&mut w, 30);
+        let before = state(&w);
+        run(&mut w, frames);
+        (before, state(&w))
+    }
+
+    #[test]
+    fn a_sealed_glass_box_stands_on_its_own() {
+        let (a, b) = pumped_glass_box(Material::Wall, 300);
+        eprintln!("plain box: bonds {} -> {}, roof at {:.1} -> {:.1}", a[0], b[0], a[2], b[2]);
+        assert!(b[0] > a[0] * 0.95, "it holds ({} -> {} bonds)", a[0], b[0]);
+        assert!((b[2] - a[2]).abs() < 3.0, "the roof stays up (it only settles)");
+    }
+
+    #[test]
+    fn a_pump_sealed_in_a_glass_box_bursts_it() {
+        let (a, b) = pumped_glass_box(Material::Pump, 300);
+        eprintln!("pump: bonds {} -> {}, glass {:.1} -> {:.1} from the middle", a[0], b[0], a[1], b[1]);
+        assert!(b[0] < a[0] * 0.75, "the box cracked ({} -> {} bonds)", a[0], b[0]);
+        assert!(b[1] > a[1] + 3.0, "and burst outward ({} -> {})", a[1], b[1]);
+    }
+
+    #[test]
+    fn a_vacuum_sealed_in_a_glass_box_crushes_it() {
+        let (a, b) = pumped_glass_box(Material::Vacuum, 300);
+        eprintln!("vacuum: bonds {} -> {}, roof at {:.1} -> {:.1}", a[0], b[0], a[2], b[2]);
+        assert!(b[0] < a[0] * 0.75, "the box cracked ({} -> {} bonds)", a[0], b[0]);
+        assert!(b[2] > a[2] + 5.0, "and the roof caved in ({} -> {})", a[2], b[2]);
+    }
+
+    #[test]
+    fn gunpowder_burns_through_from_where_it_is_lit_and_throws_sand() {
+        let mut w = World::new(160.0, 100.0);
+        w.fill_rect(Vec2::new(50.0, 92.0), Vec2::new(110.0, 100.0), Material::Gunpowder);
+        w.fill_rect(Vec2::new(70.0, 86.0), Vec2::new(90.0, 92.0), Material::Sand);
+        run(&mut w, 30);
+        let powder = w.count(Material::Gunpowder);
+        w.heat_in(&Area::Rect { a: Vec2::new(48.0, 90.0), b: Vec2::new(53.0, 100.0) }, 400.0);
+        run(&mut w, 15);
+        let early = w.count(Material::Gunpowder);
+        let mut fastest = 0.0f32;
+        for _ in 0..120 {
+            w.step(1.0 / 60.0);
+            fastest = fastest.max((0..w.len()).filter(|&i| w.mat[i] == Material::Sand).map(|i| -w.vel[i].y).fold(0.0, f32::max));
+        }
+        let left = w.count(Material::Gunpowder);
+        eprintln!("gunpowder {powder} -> {early} after 0.25 s -> {left}; sand thrown up at {fastest:.0}");
+        assert!(early > powder / 3, "it burns as a front, not all at once ({powder} -> {early})");
+        assert!(left < powder / 10, "it all burns ({powder} -> {left})");
+        assert!(fastest > 40.0, "and throws the sand on it ({fastest})");
+    }
+
+    #[test]
+    fn tnt_detonates_at_once_throws_a_stone_wall_and_sets_off_tnt_nearby() {
+        let mut w = World::new(200.0, 100.0);
+        w.fill_rect(Vec2::new(60.0, 88.0), Vec2::new(70.0, 100.0), Material::Tnt);
+        // A thin stone wall beside it.
+        w.fill_rect(Vec2::new(76.0, 66.0), Vec2::new(80.0, 100.0), Material::Stone);
+        w.fill_rect(Vec2::new(40.0, 92.0), Vec2::new(46.0, 100.0), Material::Tnt);
+        run(&mut w, 30);
+        let stone_x = |w: &World| {
+            let xs: Vec<f32> = (0..w.len()).filter(|&i| w.mat[i] == Material::Stone).map(|i| w.pos[i].x).collect();
+            xs.iter().sum::<f32>() / xs.len() as f32
+        };
+        let (tnt, stone_bonds, x0) = (w.count(Material::Tnt), w.bonds.iter().filter(|b| w.mat[b.a as usize] == Material::Stone).count(), stone_x(&w));
+        w.heat_in(&Area::Rect { a: Vec2::new(68.0, 86.0), b: Vec2::new(71.0, 90.0) }, 600.0);
+        run(&mut w, 10);
+        let soon = w.count(Material::Tnt);
+        let x10 = stone_x(&w);
+        run(&mut w, 60);
+        let stone_after = w.bonds.iter().filter(|b| w.mat[b.a as usize] == Material::Stone).count();
+        eprintln!(
+            "tnt {tnt} -> {soon} after 10 frames -> {}; stone wall thrown {:.1} in 10 frames, bonds {stone_bonds} -> {stone_after}",
+            w.count(Material::Tnt),
+            x10 - x0
+        );
+        assert_eq!(w.count(Material::Tnt), 0, "both charges went off");
+        assert!(soon < tnt / 3, "the first went off at once ({tnt} -> {soon})");
+        // Stone is stiff: a blast this size throws a wall bodily rather than shattering it.
+        assert!(x10 - x0 > 5.0, "the blast threw the wall ({x0} -> {x10})");
+    }
+
+    #[test]
+    fn water_boiling_in_a_sealed_glass_jar_bursts_it() {
+        let mut w = World::new(160.0, 100.0);
+        let (x0, x1, y0, y1) = (68.0, 92.0, 74.0, 100.0);
+        w.fill_rect(Vec2::new(x0, y0), Vec2::new(x1, y0 + 6.0), Material::Glass);
+        w.fill_rect(Vec2::new(x0, y0 + 6.0), Vec2::new(x0 + 4.0, y1), Material::Glass);
+        w.fill_rect(Vec2::new(x1 - 4.0, y0 + 6.0), Vec2::new(x1, y1), Material::Glass);
+        w.fill_rect(Vec2::new(x0 + 4.5, 92.0), Vec2::new(x1 - 4.5, 100.0), Material::Water);
+        run(&mut w, 30);
+        let bonds = w.bonds.len();
+        let mut peak = 0.0f32;
+        for _ in 0..600 {
+            // A stove under the jar: keep the water boiling.
+            w.heat_in(&Area::Rect { a: Vec2::new(x0 + 5.0, 95.0), b: Vec2::new(x1 - 5.0, 100.0) }, 400.0 / 60.0);
+            w.step(1.0 / 60.0);
+            peak = peak.max(w.air.pressure_at(Vec2::new(80.0, 85.0)));
+        }
+        eprintln!("jar: bonds {bonds} -> {}, peak pressure {peak:.0}", w.bonds.len());
+        assert!(peak > 800.0, "the steam built up pressure ({peak})");
+        assert!(w.bonds.len() < bonds * 3 / 4, "until the jar burst ({bonds} -> {})", w.bonds.len());
     }
 }

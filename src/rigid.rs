@@ -741,6 +741,7 @@ impl World {
     pub(crate) fn commit_outside_push(&mut self, h: f32) {
         let gravity = self.params.gravity;
         let (members, vel, v_start, mat) = (&self.bodies.members, &self.vel, &self.v_start, &self.mat);
+        let wind = &self.wind;
         let push = &self.sub_push;
         let outside = SharedSlice::new(&mut self.outside);
         self.bodies.ranges.par_iter().for_each(|&(s, e)| {
@@ -750,14 +751,16 @@ impl World {
             }
             // A body is all one material (bonds only join equals).
             let g = gravity * mat[m[0] as usize].props().gravity_scale;
-            let (mut dv, mut raw) = (Vec2::ZERO, Vec2::ZERO);
+            let (mut dv, mut raw, mut air) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO);
             for &i in m {
                 let i = i as usize;
                 dv += vel[i] - v_start[i];
                 raw += push[i];
+                air += wind.get(i).map_or(Vec2::ZERO, |w| w.push);
             }
-            // Total outside displacement the momentum change calls for, in push units.
-            let wanted = dv * h - g * (h * h * m.len() as f32);
+            // Total outside displacement the momentum change calls for, in push units (less
+            // gravity and the air's pressure, which are counted as forces of their own).
+            let wanted = dv * h - (g * m.len() as f32 + air) * (h * h);
             let r2 = raw.length_squared();
             let scale = if r2 > 1e-12 { (wanted.dot(raw) / r2).clamp(0.0, 1.0) } else { 0.0 };
             for &i in m {
@@ -996,6 +999,7 @@ impl World {
         // Where the cracks are, and how many bonds every particle has left.
         let contacts = self.crack_contacts(&self.bonded_pairs());
         let (pos, mat, load, temp) = (&self.pos, &self.mat, &self.load, &self.temp);
+        let wind = &self.wind;
         let progress = &self.progress;
         let bodies = &self.bodies;
         let bonds = SharedSlice::new(&mut self.bonds);
@@ -1046,7 +1050,9 @@ impl World {
                     let i = i as usize;
                     let props = mat[i].props();
                     let mi = 1.0 / props.inv_mass;
-                    let f = mi * (g * props.gravity_scale + load[i]);
+                    // Gravity, what touches it, and the air's pressure on its surface.
+                    let air = wind.get(i).map_or(Vec2::ZERO, |w| w.push);
+                    let f = mi * (g * props.gravity_scale + load[i] + air);
                     force.push(f);
                     mass.push(mi);
                     c += (pos[i] - o) * mi;

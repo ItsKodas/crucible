@@ -47,6 +47,10 @@ fn felt(m: Material, t: f32) -> f32 {
 
 /// A neighbour this close counts as touching, for nucleating ice.
 const TOUCH: f32 = 1.3 * DIAMETER;
+/// Pressure one particle of liquid makes when it boils into gas (and takes away when the gas
+/// condenses back): steam takes up far more room than the water it came from, so water
+/// boiling in a sealed space builds up pressure until something gives.
+const BOIL_GAS: f32 = 1500.0;
 
 impl World {
     pub(crate) fn conduct_heat(&mut self, dt: f32) {
@@ -148,6 +152,10 @@ impl World {
             if next.is_bondable() {
                 set.push(i);
             }
+            if next.is_gas() != m.is_gas() {
+                let gas = if next.is_gas() { BOIL_GAS } else { -BOIL_GAS };
+                self.air.add_pressure(self.pos[i], gas);
+            }
             self.mat[i] = next;
             self.still[i] = 0;
             if let Some(p) = self.progress.get_mut(i) {
@@ -197,6 +205,10 @@ impl World {
         let mut burnt = Vec::new();
         for i in 0..n {
             let Some(b) = self.mat[i].props().burn else { continue };
+            // A blast strong enough sets off a charge, cold or not.
+            if b.shock.is_finite() && self.air.peak_pressure_near(self.pos[i]) >= b.shock {
+                self.temp[i] = self.temp[i].max(b.ignite);
+            }
             if self.temp[i] < b.ignite {
                 continue;
             }
@@ -227,16 +239,26 @@ impl World {
                 self.temp[i] = self.temp[i].min(95.0);
                 continue;
             }
-            if near >= AIR_NEIGHBOURS && !room_above {
+            if near >= AIR_NEIGHBOURS && !room_above && !b.own_air {
                 continue; // no air: it only smoulders, heated by what burns around it
             }
+            // The gas it gives off as it burns goes into the air as pressure.
+            let before = self.progress[i];
             self.progress[i] += dt / b.seconds;
-            self.temp[i] += (b.heat - self.temp[i]).max(0.0) * warm;
+            self.air.add_pressure(self.pos[i], b.gas * (self.progress[i].min(1.0) - before.min(1.0)));
+            if b.own_air {
+                // An explosive burns at full heat at once, so the burning runs on through it.
+                self.temp[i] = self.temp[i].max(b.heat);
+            } else {
+                self.temp[i] += (b.heat - self.temp[i]).max(0.0) * warm;
+            }
             {
                 // Flame and heat into the air on its open side (the air field carries them up
                 // as flames, and a little soot as smoke), and now and then a spark.
                 let open = if room_above { Vec2::new(0.0, -1.0) } else { away.normalize_or(Vec2::new(0.0, -1.0)) };
-                self.flame.feed(self.pos[i] + open * DIAMETER, 1.2 * DIAMETER, 1.0, b.heat - AMBIENT_TEMP, SOOT * dt);
+                // (The more gas it gives off, the bigger the fireball.)
+                let r = 1.2 * DIAMETER * (1.0 + b.gas / 5000.0);
+                self.flame.feed(self.pos[i] + open * DIAMETER, r, 1.0, b.heat - AMBIENT_TEMP, SOOT * dt);
                 if room_above && self.rand() < b.flames * dt {
                     let jitter = Vec2::new(self.rand() - 0.5, self.rand() - 0.5) * (0.4 * DIAMETER);
                     sparks.push(up + jitter);

@@ -128,6 +128,42 @@ pub fn wind(w: &mut World) {
     w.heat_in(&crate::brush::Area::Rect { a: Vec2::new(228.0, WORLD_H - 14.0), b: Vec2::new(264.0, WORLD_H) }, 450.0);
 }
 
+/// A glass box standing on the floor, its walls 4 thick and its roof 6 (thin glass can't
+/// span much under its own weight), with a block of `inside` in the middle.
+fn glass_box(w: &mut World, x0: f32, x1: f32, y0: f32, inside: Material) {
+    let y1 = WORLD_H;
+    w.fill_rect(Vec2::new(x0, y0), Vec2::new(x1, y0 + 6.0), Material::Glass);
+    w.fill_rect(Vec2::new(x0, y0 + 6.0), Vec2::new(x0 + 4.0, y1), Material::Glass);
+    w.fill_rect(Vec2::new(x1 - 4.0, y0 + 6.0), Vec2::new(x1, y1), Material::Glass);
+    let c = Vec2::new((x0 + x1) * 0.5, (y0 + y1) * 0.5 + 3.0);
+    w.fill_rect(c - Vec2::splat(2.0), c + Vec2::splat(2.0), inside);
+}
+
+/// Pressure: a pump sealed in a glass box (it bursts), a vacuum sealed in another (it caves
+/// in), a stone chamber with a pump inside venting through a small hole (smoke shows the jet),
+/// and a gunpowder fuse running to TNT stacked against a stone wall (light the fuse's end
+/// with Heat, or set the TNT off with Blast).
+pub fn pressure(w: &mut World) {
+    w.clear();
+    glass_box(w, 14.0, 40.0, WORLD_H - 26.0, Material::Pump);
+    glass_box(w, 56.0, 82.0, WORLD_H - 26.0, Material::Vacuum);
+    // The stone chamber, with a vent on its right side near the top.
+    let (x0, x1, y0) = (100.0, 150.0, WORLD_H - 40.0);
+    w.fill_rect(Vec2::new(x0, y0), Vec2::new(x1, y0 + 6.0), Material::Wall);
+    w.fill_rect(Vec2::new(x0, y0 + 6.0), Vec2::new(x0 + 6.0, WORLD_H), Material::Wall);
+    w.fill_rect(Vec2::new(x1 - 6.0, y0 + 6.0), Vec2::new(x1, y0 + 10.0), Material::Wall);
+    w.fill_rect(Vec2::new(x1 - 6.0, y0 + 16.0), Vec2::new(x1, WORLD_H), Material::Wall);
+    w.fill_rect(Vec2::new(118.0, WORLD_H - 12.0), Vec2::new(124.0, WORLD_H - 6.0), Material::Pump);
+    w.fill_rect(Vec2::new(108.0, y0 + 8.0), Vec2::new(140.0, y0 + 20.0), Material::Smoke);
+    w.fill_rect(Vec2::new(156.0, WORLD_H - 4.0), Vec2::new(186.0, WORLD_H), Material::Ash);
+    // The fuse, the charge and the wall.
+    w.fill_rect(Vec2::new(200.0, WORLD_H - 2.0), Vec2::new(250.0, WORLD_H), Material::Gunpowder);
+    w.fill_rect(Vec2::new(250.0, WORLD_H - 12.0), Vec2::new(262.0, WORLD_H), Material::Tnt);
+    w.fill_rect(Vec2::new(266.0, WORLD_H - 50.0), Vec2::new(272.0, WORLD_H), Material::Stone);
+    w.fill_rect(Vec2::new(276.0, WORLD_H - 20.0), Vec2::new(300.0, WORLD_H), Material::Stone);
+    w.fill_rect(Vec2::new(280.0, WORLD_H - 34.0), Vec2::new(296.0, WORLD_H - 20.0), Material::Sand);
+}
+
 /// A long ice bar resting on two stone pillars, with a block of sand about to drop onto it.
 pub fn ice_beam(w: &mut World) {
     w.clear();
@@ -256,5 +292,16 @@ pub fn color(m: Material, tint: f32, speed: f32, temp: f32) -> [f32; 3] {
             let glow = ((temp - 1400.0) / 600.0).clamp(0.0, 1.0);
             [0.85 + 0.15 * glow, 0.40 + 0.50 * glow, 0.10 + 0.40 * glow * glow]
         }
+        Material::Gunpowder => {
+            let k = 0.75 + 0.25 * tint;
+            [0.20 * k, 0.19 * k, 0.18 * k]
+        }
+        Material::Tnt => {
+            let k = 0.9 + 0.1 * tint;
+            [0.78 * k, 0.16 * k, 0.12 * k]
+        }
+        // Machines: wall-grey with a coloured face (red pumps air in, blue sucks it out).
+        Material::Pump => [0.72, 0.30, 0.26],
+        Material::Vacuum => [0.26, 0.42, 0.75],
     }
 }

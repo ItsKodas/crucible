@@ -105,7 +105,7 @@ fn draw_outline(area: &Area, view: &View, color: Color) {
 
 /// A starting scene: its button label and how to build it.
 type Scene = (&'static str, fn(&mut World));
-const SCENES: [Scene; 12] = [
+const SCENES: [Scene; 13] = [
     ("Demo", scene::demo),
     ("Empty", World::clear),
     ("Smash", scene::ice_smash),
@@ -118,6 +118,7 @@ const SCENES: [Scene; 12] = [
     ("Fire", scene::fire),
     ("Wood", scene::wood),
     ("Wind", scene::wind),
+    ("Pressure", scene::pressure),
 ];
 
 /// Everything the sidebar can change.
@@ -356,6 +357,7 @@ pub async fn run() {
             Some("fire") => "Fire",
             Some("wood") => "Wood",
             Some("wind") => "Wind",
+            Some("pressure") => "Pressure",
             _ => "Demo",
         };
         c.scene = SCENES.iter().position(|s| s.0 == name).unwrap_or(0);
@@ -498,9 +500,10 @@ pub async fn run() {
                             world.air.blow(mouse, c.brush.max(3.0), wind_dir);
                         }
                     }
+                    // A burst of pressure on each click: it spreads out as a blast wave.
                     Tool::Blast => {
                         if pressed[k] {
-                            world.air.blast(mouse, c.brush.max(3.0) * 1.5 + 4.0, 220.0);
+                            world.air.blast(mouse, c.brush.max(3.0), 40000.0);
                         }
                     }
                     // Grab what is under the brush when the button goes down, then carry it.
@@ -541,6 +544,15 @@ pub async fn run() {
             .filter(|&i| world.pos[i].distance(mouse) < 2.0)
             .map(|i| format!("{} {:.0} C", world.mat[i].name(), world.temp[i]))
             .unwrap_or_default();
+        // The air pressure under the cursor, when it is off the open air's.
+        let pressure = world.air.pressure_at(mouse);
+        let probe = if over_ui || pressure.abs() < 20.0 {
+            probe
+        } else if probe.is_empty() {
+            format!("air pressure {pressure:+.0}")
+        } else {
+            format!("{probe}   air {pressure:+.0}")
+        };
         let info = [
             format!("{} fps   {} particles", get_fps(), world.len()),
             if probe.is_empty() { "point at something".to_owned() } else { probe },

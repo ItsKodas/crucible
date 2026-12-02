@@ -409,6 +409,60 @@ void main() {
 }
 "#;
 
+/// Gunpowder, TNT and the pumps. Sixth field: red = gunpowder, green = TNT, blue = pump or
+/// vacuum, alpha = how much of that is a pump (the rest is a vacuum).
+const BLAST_FRAG: &str = r#"
+uniform sampler2D Detail;
+
+vec2 grad(int c) {
+    vec4 gx = texture2D(Texture, uv + vec2(texel.x, 0.0)) - texture2D(Texture, uv - vec2(texel.x, 0.0));
+    vec4 gy = texture2D(Texture, uv + vec2(0.0, texel.y)) - texture2D(Texture, uv - vec2(0.0, texel.y));
+    if (c == 0) return vec2(gx.r, -up * gy.r);
+    if (c == 1) return vec2(gx.g, -up * gy.g);
+    return vec2(gx.b, -up * gy.b);
+}
+
+float lit(vec2 g) {
+    float gl = length(g);
+    return gl > 1e-5 ? dot(-g / gl, normalize(vec2(-1.0, -1.0))) : 0.0;
+}
+
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    vec2 wp = world_pos();
+    // Pick whichever is strongest here.
+    float k = max(f.r, max(f.g, f.b));
+    float body = smoothstep(T - 0.04, T + 0.04, k);
+    if (body <= 0.001) discard;
+    float edge = 1.0 - smoothstep(T, T + 0.45, k);
+    vec3 col;
+    if (f.r >= f.g && f.r >= f.b) {
+        // Gunpowder: near-black grit with a faint grey sparkle.
+        vec4 d = texture2D(Detail, uv);
+        float grain = d.a > 0.02 ? clamp(d.r / d.a, 0.0, 1.0) : 0.5;
+        col = vec3(0.16, 0.155, 0.15) * mix(0.7, 1.45, grain);
+        col *= 1.0 + 0.25 * lit(grad(0)) * edge;
+    } else if (f.g >= f.b) {
+        // TNT: a red block with a pale bevel and a darker band of wrapping.
+        float n = vnoise(wp * 1.5) * 0.15;
+        col = vec3(0.72, 0.13, 0.10) * (0.92 + n);
+        float band = smoothstep(0.42, 0.5, abs(fract(wp.y * 0.18) - 0.5));
+        col = mix(col, vec3(0.86, 0.80, 0.62), band * 0.35);
+        col *= 1.0 + 0.45 * lit(grad(1)) * edge;
+    } else {
+        // Pump / vacuum: metal with a moving hatch, red flowing out or blue flowing in.
+        float pump = clamp(f.a / max(f.b, 1e-3), 0.0, 1.0);
+        vec3 tint = mix(vec3(0.25, 0.45, 0.85), vec3(0.85, 0.32, 0.25), pump);
+        float dir = pump > 0.5 ? 1.0 : -1.0;
+        float hatch = smoothstep(0.35, 0.5, abs(fract((wp.x + wp.y) * 0.25 - dir * time * 1.5) - 0.5));
+        float inner = smoothstep(T + 0.1, T + 0.4, k);
+        col = mix(vec3(0.42, 0.44, 0.48), tint, inner * (0.55 + 0.45 * hatch));
+        col *= 1.0 + 0.4 * lit(grad(2)) * edge;
+    }
+    gl_FragColor = vec4(min(col, vec3(1.0)), body);
+}
+"#;
+
 /// Fire, from the air field (see flame.rs): red = flame, green = smoke, blue = air heat. The
 /// field is already one continuous, swirling flame; this adds fine flicker that rises through
 /// it and colours it by how much flame there is: a white-yellow core, yellow, orange, then a
@@ -532,6 +586,7 @@ pub struct Renderer {
     wood_mat: Shader,
     oil_mat: Shader,
     ash_mat: Shader,
+    blast_mat: Shader,
     fire_mat: Shader,
     air_smoke_mat: Shader,
     smoke_mat: Shader,
@@ -546,6 +601,8 @@ pub struct Renderer {
     field4: Option<(RenderTarget, u32, u32)>,
     /// Fifth field: red = wood, green = oil, blue = ash, alpha = how charred the wood is.
     field5: Option<(RenderTarget, u32, u32)>,
+    /// Sixth field: red = gunpowder, green = TNT, blue = pumps, alpha = pump (not vacuum).
+    field6: Option<(RenderTarget, u32, u32)>,
     /// Fire field: red = flame, green = flame weighted by its heat.
     /// The air field uploaded as a texture each frame (red flame, green smoke, blue heat).
     air_tex: Option<(Texture2D, Image)>,
@@ -735,6 +792,7 @@ impl Renderer {
             wood_mat: material(&format!("{COMMON}{WOOD_FRAG}"), over, uniforms(), &["Detail"]),
             oil_mat: material(&format!("{COMMON}{OIL_FRAG}"), over, uniforms(), &[]),
             ash_mat: material(&format!("{COMMON}{ASH_FRAG}"), over, uniforms(), &["Detail"]),
+            blast_mat: material(&format!("{COMMON}{BLAST_FRAG}"), over, uniforms(), &["Detail"]),
             fire_mat: material(&format!("{COMMON}{FLAME_FRAG}"), glow_blend, uniforms(), &[]),
             air_smoke_mat: material(&format!("{COMMON}{AIR_SMOKE_FRAG}"), over, uniforms(), &[]),
             smoke_mat: material(&format!("{COMMON}{SMOKE_FRAG}"), over, uniforms(), &[]),
@@ -745,6 +803,7 @@ impl Renderer {
             field3: None,
             field4: None,
             field5: None,
+            field6: None,
             air_tex: None,
             detail: None,
             style: Style::Smooth,
@@ -930,6 +989,22 @@ impl Renderer {
         }
         gl_use_default_material();
 
+        let rt6 = ensure_target(&mut self.field6, fw, fh);
+        set_camera(&world_cam(&rt6));
+        clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+        gl_use_material(&self.splat_mat);
+        for i in 0..world.len() {
+            let p = vec2(world.pos[i].x, world.pos[i].y);
+            match world.mat[i] {
+                Material::Gunpowder => stamp(ASH_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
+                Material::Tnt => stamp(WALL_SPLAT, Color::new(0.0, k, 0.0, 0.0), p),
+                Material::Pump => stamp(WALL_SPLAT, Color::new(0.0, 0.0, k, k), p),
+                Material::Vacuum => stamp(WALL_SPLAT, Color::new(0.0, 0.0, k, 0.0), p),
+                _ => {}
+            }
+        }
+        gl_use_default_material();
+
         // 2. Every sand grain and snow particle stamps its own randomly rotated speckle into the
         //    detail buffer, tinted by its tone, so the texture travels with the grains.
         set_camera(&world_cam(&detail));
@@ -953,7 +1028,7 @@ impl Renderer {
                 continue;
             }
             let sandy = world.mat[i] == Material::Glass && world.wear(i) > 0.0;
-            if !matches!(world.mat[i], Material::Sand | Material::Stone | Material::Ash) && !snow[i] && !sandy {
+            if !matches!(world.mat[i], Material::Sand | Material::Stone | Material::Ash | Material::Gunpowder) && !snow[i] && !sandy {
                 continue;
             }
             let p = world.pos[i];
@@ -995,6 +1070,8 @@ impl Renderer {
         composite(&self.ash_mat, &rt5);
         self.wood_mat.set_texture("Detail", detail.texture.clone());
         composite(&self.wood_mat, &rt5);
+        self.blast_mat.set_texture("Detail", detail.texture.clone());
+        composite(&self.blast_mat, &rt6);
         self.snow_mat.set_texture("Detail", detail.texture.clone());
         composite(&self.snow_mat, &rt3);
         composite(&self.ice_mat, &rt2);
@@ -1090,11 +1167,35 @@ fn draw_squares(world: &World, ox: f32, oy: f32, scale: f32, include: impl Fn(Ma
     }
 }
 
-/// The wind as streaks: one per air cell (every other cell when they are small on screen),
+/// The air: pressure as a tint over each cell (red above the open air's, blue below), then
+/// the wind as streaks, one per air cell (every other cell when they are small on screen),
 /// pointing downwind, longer and brighter the faster the air there.
 fn draw_wind(world: &World, ox: f32, oy: f32, scale: f32) {
     let a = &world.air;
     let cell = crate::air::CELL;
+    // Pressure as one smooth image, a pixel per cell. Logarithmic, so a gentle pump and a
+    // blast both show.
+    let (w, h) = (a.nx as u16, a.ny as u16);
+    let mut img = Image::gen_image_color(w, h, Color::new(0.0, 0.0, 0.0, 0.0));
+    for (i, px) in img.bytes.chunks_exact_mut(4).enumerate() {
+        let p = a.p[i];
+        if a.solid[i] || p.abs() < 30.0 {
+            continue;
+        }
+        let t = ((p.abs() / 30.0).ln() / (50000.0f32 / 30.0).ln()).clamp(0.0, 1.0);
+        let c = if p > 0.0 { [1.0, 0.25 + 0.55 * t * t, 0.15] } else { [0.25, 0.5, 1.0] };
+        let alpha = 0.1 + 0.5 * t;
+        for k in 0..3 {
+            px[k] = (c[k] * 255.0) as u8;
+        }
+        px[3] = (alpha * 255.0) as u8;
+    }
+    let tex = Texture2D::from_image(&img);
+    tex.set_filter(FilterMode::Linear);
+    draw_texture_ex(&tex, ox, oy, WHITE, DrawTextureParams {
+        dest_size: Some(vec2(a.nx as f32 * cell * scale, a.ny as f32 * cell * scale)),
+        ..Default::default()
+    });
     let every = if cell * scale < 12.0 { 2 } else { 1 };
     let reach = cell * every as f32 * 0.9;
     for y in (0..a.ny).step_by(every) {
@@ -1103,7 +1204,7 @@ fn draw_wind(world: &World, ox: f32, oy: f32, scale: f32) {
             if a.solid[i] {
                 continue;
             }
-            let v = Vec2::new(a.vx[i], a.vy[i]);
+            let v = a.cell_velocity(i);
             let speed = v.length();
             if speed < 1.5 {
                 continue;
