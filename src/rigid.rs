@@ -1,4 +1,5 @@
-//! Ice as breakable rigid bodies, with internal stress.
+//! Ice, stone and glass as breakable rigid bodies, with internal stress. (The notes below
+//! talk about ice; stone and glass work the same way, with their own strengths.)
 //!
 //! Ice particles are tied to touching ice particles by bonds. Every connected group of
 //! bonded particles is one rigid body, held in shape by shape matching (Müller et al. 2005,
@@ -311,7 +312,8 @@ impl World {
             *packed = if speed > 0.0 { (*packed + rate * speed).min(1.0) } else { (*packed - rate).max(0.0) };
         });
 
-        let ready: Vec<usize> = (0..n).filter(|&i| self.progress[i] >= 1.0).collect();
+        // Only snow: other materials keep their own progress here (glass grit's wear).
+        let ready: Vec<usize> = (0..n).filter(|&i| self.mat[i] == Material::Ice && self.progress[i] >= 1.0).collect();
         if ready.is_empty() {
             return;
         }
@@ -563,6 +565,7 @@ impl World {
         }
         self.rebase.clear();
         self.bodies = Bodies { members, ranges, body_of, local, bond_order, bond_ranges };
+        self.bond_pairs = self.sort_bond_pairs();
         self.bodies_dirty = false;
     }
 
@@ -765,7 +768,7 @@ impl World {
             // the solve, so a body never picks up a neighbour's solver-made speed (which
             // would itself be the kind of artificial push this pass removes).
             let body = body_of[m[0] as usize];
-            // Contacts carry the inverse mass of what is touched: 0 for the box and stone,
+            // Contacts carry the inverse mass of what is touched: 0 for the box and walls,
             // a grain's own for loose particles, and a whole body's for other ice. Treating a
             // small chunk as immovable made a body take on the chunk's solver-made speed, the
             // chunk then took on the body's, and the pair ratcheted each other up to
@@ -1169,8 +1172,19 @@ impl World {
             .collect()
     }
 
-    /// Every bonded pair as (lower index, higher index), sorted, for `is_bonded`.
-    fn bonded_pairs(&self) -> Vec<(u32, u32)> {
+    /// Every bonded pair as (lower index, higher index), sorted for binary search. Reuses the
+    /// list made at the last body rebuild when no bond has changed since (`bodies_dirty` is
+    /// set by every change to the bonds); the stress rounds, welding, sintering and crack
+    /// drawing each needed it, and sorting tens of thousands of bonds each time added up.
+    fn bonded_pairs(&self) -> std::borrow::Cow<'_, [(u32, u32)]> {
+        if !self.bodies_dirty && self.bond_pairs.len() == self.bonds.len() {
+            std::borrow::Cow::Borrowed(&self.bond_pairs)
+        } else {
+            std::borrow::Cow::Owned(self.sort_bond_pairs())
+        }
+    }
+
+    fn sort_bond_pairs(&self) -> Vec<(u32, u32)> {
         let mut pairs: Vec<(u32, u32)> = self.bonds.iter().map(|b| (b.a.min(b.b), b.a.max(b.b))).collect();
         pairs.par_sort_unstable();
         pairs

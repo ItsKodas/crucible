@@ -92,18 +92,12 @@ impl Material {
     /// Gases spread out under a soft pressure instead of stacking up in hard contact.
     #[inline]
     pub fn is_gas(self) -> bool {
-        self == Material::Steam
+        self.props().gas
     }
 
     /// Temperature (deg C) a freshly painted particle starts at.
     pub fn spawn_temp(self) -> f32 {
-        match self {
-            Material::Ice => -20.0,
-            Material::Steam => 150.0,
-            Material::Lava => 1900.0,
-            Material::MoltenGlass => 2000.0,
-            _ => AMBIENT_TEMP,
-        }
+        self.props().spawn_temp
     }
 }
 
@@ -157,6 +151,11 @@ pub struct MaterialProps {
     /// Multiplier on gravity (negative rises) and velocity damping per second.
     pub gravity_scale: f32,
     pub drag: f32,
+    /// A gas: spreads out under a soft pressure instead of stacking up in hard contact.
+    pub gas: bool,
+    /// Temperature (deg C) a freshly painted particle starts at. A molten material must start
+    /// above its freezing point, or it would set the moment it is painted.
+    pub spawn_temp: f32,
     /// Becomes another material above (`melt`) or below (`freeze`) a temperature.
     pub melt: Option<Phase>,
     pub freeze: Option<Phase>,
@@ -183,6 +182,7 @@ pub struct MaterialProps {
 const BASE: MaterialProps = MaterialProps {
     inv_mass: 1.0, mu_static: 0.0, mu_kinetic: 0.0, sleep_speed: 0.0,
     conductivity: 1.0, heat_capacity: 2.0, gravity_scale: 1.0, drag: 0.0,
+    gas: false, spawn_temp: AMBIENT_TEMP,
     melt: None, freeze: None, latent: 0.0, seeded: false,
     liquid: None, strength: None, loose_to: None, loose_mu: (0.0, 0.0), loose_sleep: 0.0,
     soft_above: f32::INFINITY,
@@ -220,6 +220,7 @@ const PROPS: [MaterialProps; 9] = [
     // and it can settle, so it piles up instead of sliding about like the solid it came from.
     MaterialProps {
         inv_mass: 1.0 / 0.8, mu_static: 0.3, mu_kinetic: 0.15, conductivity: 2.2, heat_capacity: 2.1,
+        spawn_temp: -20.0,
         melt: phase(Material::Water, 0.0),
         latent: 60.0,
         strength: Some(Strength { tensile: 4000.0, compressive: 60000.0, crack_speed: 1.0 }),
@@ -230,12 +231,15 @@ const PROPS: [MaterialProps; 9] = [
     // Steam: a light, frictionless gas that rises and is slowed by the air.
     MaterialProps {
         inv_mass: 1.0 / 0.05, conductivity: 0.05, heat_capacity: 0.3, gravity_scale: -0.3, drag: 3.0,
+        gas: true,
+        spawn_temp: 150.0,
         freeze: phase(Material::Water, 90.0),
         ..BASE
     },
     // Lava: heavy; runny when hot, a slow crawl just before it sets into stone.
     MaterialProps {
         inv_mass: 1.0 / 2.6, conductivity: 1.0, heat_capacity: 2.5,
+        spawn_temp: 1900.0,
         freeze: phase(Material::Stone, 1100.0),
         liquid: Some(Viscosity { set: 1100.0, hot: 1900.0, thick: 0.97, thin: 0.35, curve: 1.5 }),
         ..BASE
@@ -264,6 +268,7 @@ const PROPS: [MaterialProps; 9] = [
     // Molten glass: thick and stringy over a wide range, setting into glass.
     MaterialProps {
         inv_mass: 1.0 / 2.4, conductivity: 1.0, heat_capacity: 2.2,
+        spawn_temp: 2000.0,
         freeze: phase(Material::Glass, 1400.0),
         liquid: Some(Viscosity { set: 1400.0, hot: 2000.0, thick: 0.98, thin: 0.5, curve: 0.6 }),
         ..BASE
@@ -273,6 +278,8 @@ const PROPS: [MaterialProps; 9] = [
 /// A liquid's XSPH viscosity coefficient at temperature `t` (deg C); 0 for non-liquids.
 pub(crate) fn liquid_viscosity(m: Material, t: f32) -> f32 {
     let Some(v) = m.props().liquid else { return 0.0 };
+    // A broken temperature (NaN) reads as just setting: thick, but finite.
+    let t = if t.is_nan() { v.set } else { t };
     let s = if v.hot > v.set { ((v.hot - t) / (v.hot - v.set)).clamp(0.0, 1.0) } else { 0.0 };
     (v.thin + (v.thick - v.thin) * s.powf(v.curve)).clamp(0.0, 0.98)
 }
@@ -453,6 +460,8 @@ pub struct World {
     /// Per-particle progress (0..1) of a slow change: snow towards sintering back into ice,
     /// glass grit towards wearing down into sand.
     pub(crate) progress: Vec<f32>,
+    /// Sorted bonded pairs as of the last body rebuild (see `bonded_pairs`).
+    pub(crate) bond_pairs: Vec<(u32, u32)>,
     /// Fixed-size neighbour lists, `MAX_NEIGHBORS` slots per particle.
     pub(crate) neighbors: Vec<u32>,
     pub(crate) neighbor_count: Vec<u8>,
@@ -601,6 +610,7 @@ impl World {
             predicted: Vec::new(),
             still: Vec::new(),
             progress: Vec::new(),
+            bond_pairs: Vec::new(),
             neighbors: Vec::new(),
             neighbor_count: Vec::new(),
             pair_push: Vec::new(),
@@ -1632,5 +1642,54 @@ mod tests {
         assert!(Material::Sand.props().strength.is_none());
         assert_eq!(Material::Glass.props().loose_to, Some(Material::Sand));
         assert_eq!(Material::Stone.props().loose_to, None);
+    }
+
+    #[test]
+    fn spawn_temperature_and_gas_come_from_the_table() {
+        for m in Material::ALL {
+            assert_eq!(m.spawn_temp(), m.props().spawn_temp, "{}", m.name());
+            assert_eq!(m.is_gas(), m.props().gas, "{}", m.name());
+        }
+        assert!(Material::MoltenGlass.spawn_temp() > 1400.0, "molten glass must not spawn frozen");
+        assert!(Material::Lava.spawn_temp() > 1100.0, "lava must not spawn frozen");
+        assert!(Material::Steam.is_gas() && !Material::Water.is_gas());
+    }
+
+    #[test]
+    fn viscosity_and_friction_survive_bad_temperatures() {
+        for m in Material::ALL {
+            for t in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let v = liquid_viscosity(m, t);
+                assert!(v.is_finite() && (0.0..=0.98).contains(&v), "{} at {t}: {v}", m.name());
+                let (s, k) = friction_of(m, false, t);
+                assert!(s.is_finite() && k.is_finite(), "{} friction at {t}", m.name());
+            }
+        }
+    }
+
+    #[test]
+    fn snow_sintering_never_bonds_other_materials() {
+        let mut w = World::new(40.0, 40.0);
+        // A small solid ice block on the floor with a loose glass bit resting against it.
+        w.fill_rect(Vec2::new(10.0, 30.0), Vec2::new(20.0, 40.0), Material::Ice);
+        // Exactly one diameter from the block's bottom-right particle (20.0, 39.47).
+        w.add(Vec2::new(21.0, 39.47), Material::Glass, Vec2::ZERO);
+        w.step(1.0 / 60.0);
+        let glass = (0..w.len()).find(|&i| w.mat[i] == Material::Glass).unwrap();
+        // Put it right against its nearest ice neighbour (still in its neighbour list).
+        let list = &w.neighbors[glass * MAX_NEIGHBORS..glass * MAX_NEIGHBORS + w.neighbor_count[glass] as usize];
+        let ice = list
+            .iter()
+            .map(|&j| j as usize)
+            .filter(|&j| w.mat[j] == Material::Ice)
+            .min_by(|&a, &b| w.pos[a].distance(w.pos[glass]).total_cmp(&w.pos[b].distance(w.pos[glass])))
+            .unwrap_or_else(|| panic!("glass at {:?}, {} neighbours, ice count {}, nearest ice {:?}", w.pos[glass], w.neighbor_count[glass], w.count(Material::Ice), (0..w.len()).filter(|&j| w.mat[j] == Material::Ice).map(|j| w.pos[j].distance(w.pos[glass])).fold(f32::MAX, f32::min)));
+        let dir = (w.pos[glass] - w.pos[ice]).normalize_or(Vec2::X);
+        w.pos[glass] = w.pos[ice] + dir * DIAMETER;
+        w.progress[glass] = 1.0;
+        w.sinter_snow(1.0 / 60.0);
+        for b in &w.bonds {
+            assert_eq!(w.mat[b.a as usize], w.mat[b.b as usize], "bond between different materials");
+        }
     }
 }

@@ -63,7 +63,7 @@ impl Tool {
         match self {
             Tool::Paint(m) => m.name(),
             Tool::Heat => "Heat",
-            Tool::Cool => "Cool",
+            Tool::Cool => "Freeze",
         }
     }
 }
@@ -253,15 +253,18 @@ pub async fn run() {
                 s.grid_ms, s.neighbors_ms, s.density_ms, s.solve_ms, s.integrate_ms, s.heat_ms
             ),
             format!(
-                "Particles {}  (sand {}, water {}, ice {} in {} bodies / {} bonds, steam {}, lava {}){}",
+                "Particles {}  (sand {}, water {}, ice {}, steam {}, lava {}, stone {}, glass {}, molten glass {})  solid pieces {} / {} bonds{}",
                 world.len(),
                 world.count(Material::Sand),
                 world.count(Material::Water),
                 world.count(Material::Ice),
-                bodies,
-                bonds,
                 world.count(Material::Steam),
                 world.count(Material::Lava),
+                world.count(Material::Stone),
+                world.count(Material::Glass),
+                world.count(Material::MoltenGlass),
+                bodies,
+                bonds,
                 probe
             ),
             format!(
@@ -274,7 +277,7 @@ pub async fn run() {
             "1 sand  2 water  3 wall  4 ice  5 steam  6 lava  7 stone  8 glass  9 molten glass  H heat  F freeze".to_owned(),
             "LMB use tool   RMB erase   Shift+LMB / MMB fling   Space pause   R reset   C clear   V look   T heat   S stress".to_owned(),
         ];
-        draw_rectangle(8.0, 8.0, 860.0, 22.0 * lines.len() as f32 + 10.0, Color::new(0.0, 0.0, 0.0, 0.55));
+        draw_rectangle(8.0, 8.0, 1060.0, 22.0 * lines.len() as f32 + 10.0, Color::new(0.0, 0.0, 0.0, 0.55));
         for (k, line) in lines.iter().enumerate() {
             draw_text(line, 16.0, 30.0 + 22.0 * k as f32, 20.0, Color::new(0.9, 0.92, 0.95, 1.0));
         }

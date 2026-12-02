@@ -373,16 +373,13 @@ void main() {
 }
 "#;
 
-/// Splat sizes for the second field (multiples of the diameter).
+/// Splat sizes for the second, third and fourth fields (multiples of the diameter).
 const ICE_SPLAT: f32 = 2.6;
-/// Fourth field: stone and glass.
-const ROCK_SPLAT: f32 = 2.7;
-const GLASS_SPLAT: f32 = 2.6;
 const SNOW_SPLAT: f32 = 2.4;
 const LAVA_SPLAT: f32 = 2.8;
-/// Fourth field: stone and glass.
-
 const STEAM_SPLAT: f32 = 5.5;
+const ROCK_SPLAT: f32 = 2.7;
+const GLASS_SPLAT: f32 = 2.6;
 /// The glow halo is much wider than the particle.
 const GLOW_SPLAT: f32 = 5.0;
 
