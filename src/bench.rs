@@ -52,6 +52,19 @@ fn apply_env_overrides(w: &mut World) {
     if let Some(v) = get("P_WET") {
         w.params.wet_contact = v;
     }
+    if let Some(v) = get("P_SHIFT") {
+        w.params.box_fit_rounds = v as u32;
+    }
+    if let Some(v) = get("P_MAXSEP") {
+        w.params.max_separation_speed = v;
+    }
+    if let Some(v) = get("P_STRIT") {
+        w.params.stress_iterations = v as u32;
+    }
+    if let Some(v) = get("P_TENSILE") {
+        w.params.ice_tensile = v;
+        w.params.ice_compressive = std::env::var("P_COMP").ok().and_then(|s| s.parse().ok()).unwrap_or(60000.0);
+    }
     if let Some(v) = get("P_ICESTIFF") {
         w.params.ice_stiffness = v;
     }
@@ -218,13 +231,30 @@ pub fn thermal_tests() {
     /// Runs every frame before the step (e.g. a heater that stays on).
     type Hook = fn(&mut World);
     let none: Hook = |_| {};
-    let cases: [(&str, Setup, Hook); 9] = [
+    let cases: [(&str, Setup, Hook); 12] = [
+        (
+            "ice-on-snow: big ice block dropped onto deep snow",
+            |w| {
+                w.fill_snow(Vec2::new(0.0, WORLD_H - 40.0), Vec2::new(WORLD_W, WORLD_H));
+                w.fill_rect(Vec2::new(110.0, 40.0), Vec2::new(200.0, 80.0), Material::Ice);
+            },
+            |_| {},
+        ),
+        (
+            "ice-pile: three ice blocks dropped onto each other",
+            |w| {
+                w.fill_rect(Vec2::new(120.0, 140.0), Vec2::new(170.0, 160.0), Material::Ice);
+                w.fill_rect(Vec2::new(140.0, 90.0), Vec2::new(180.0, 110.0), Material::Ice);
+                w.fill_rect(Vec2::new(125.0, 30.0), Vec2::new(160.0, 55.0), Material::Ice);
+            },
+            |_| {},
+        ),
         (
             "beam-short: ice bar on two pillars 34 apart, should hold",
             |w| {
                 w.fill_rect(Vec2::new(138.0, 140.0), Vec2::new(144.0, WORLD_H), Material::Wall);
                 w.fill_rect(Vec2::new(176.0, 140.0), Vec2::new(182.0, WORLD_H), Material::Wall);
-                w.fill_rect(Vec2::new(136.0, 134.5), Vec2::new(184.0, 139.0), Material::Ice);
+                w.fill_rect(Vec2::new(136.0, 135.4), Vec2::new(184.0, 140.0), Material::Ice);
             },
             |_| {},
         ),
@@ -233,7 +263,7 @@ pub fn thermal_tests() {
             |w| {
                 w.fill_rect(Vec2::new(58.0, 140.0), Vec2::new(64.0, WORLD_H), Material::Wall);
                 w.fill_rect(Vec2::new(256.0, 140.0), Vec2::new(262.0, WORLD_H), Material::Wall);
-                w.fill_rect(Vec2::new(56.0, 134.5), Vec2::new(264.0, 139.0), Material::Ice);
+                w.fill_rect(Vec2::new(56.0, 135.4), Vec2::new(264.0, 140.0), Material::Ice);
             },
             |_| {},
         ),
@@ -285,6 +315,16 @@ pub fn thermal_tests() {
             |w| w.heat_circle(Vec2::new(160.0, WORLD_H), 25.0, 60.0),
         ),
         (
+            "boil-deep: deep pool of near-boiling water heated from below",
+            |w| {
+                w.fill_rect(Vec2::new(110.0, WORLD_H - 110.0), Vec2::new(210.0, WORLD_H), Material::Water);
+                for t in w.temp.iter_mut() {
+                    *t = 98.0;
+                }
+            },
+            |w| w.heat_circle(Vec2::new(160.0, WORLD_H), 12.0, 60.0),
+        ),
+        (
             "melt: sand pile heated from below",
             |w| w.fill_rect(Vec2::new(130.0, WORLD_H - 25.0), Vec2::new(190.0, WORLD_H), Material::Sand),
             |w| w.heat_circle(Vec2::new(160.0, WORLD_H), 20.0, 120.0),
@@ -316,6 +356,15 @@ pub fn thermal_tests() {
                     "    frame {frame:3}: bodies {bodies:3} bonds {bonds:5}  max load {:5.2}  mean v ({:7.1},{:7.1})  max |v| {vmax:6.1}  lowest y {low:6.2}",
                     w.max_bond_load(), vmean.x, vmean.y
                 );
+                // The fastest ice particle: is it in a body, and how big is that body?
+                if let Some(&i) = ice.iter().max_by(|&&a, &&b| w.vel[a].length().total_cmp(&w.vel[b].length())) {
+                    let b = w.bodies.body_of.get(i).copied().unwrap_or(u32::MAX);
+                    let size = if b == u32::MAX { 0 } else { let (s, e) = w.bodies.ranges[b as usize]; e - s };
+                    println!(
+                        "               fastest {i}: vel ({:.1},{:.1}) body size {size} still {} pos ({:.1},{:.1})",
+                        w.vel[i].x, w.vel[i].y, w.still[i], w.pos[i].x, w.pos[i].y
+                    );
+                }
                 if let Some(&i) = ice.first() {
                     println!(
                         "               particle {i}: pos ({:.3},{:.3}) free ({:.3},{:.3}) vel ({:.2},{:.2}) still {}",
@@ -331,10 +380,15 @@ pub fn thermal_tests() {
                 let ice: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == Material::Ice).collect();
                 let ice_y = ice.iter().map(|&i| WORLD_H - w.pos[i].y).sum::<f32>() / ice.len().max(1) as f32;
                 let ice_v = ice.iter().map(|&i| w.vel[i].length()).fold(0.0f32, f32::max);
+                let body_v = ice
+                    .iter()
+                    .filter(|&&i| w.is_solid_ice(i))
+                    .map(|&i| w.vel[i].length())
+                    .fold(0.0f32, f32::max);
                 let t_max = w.temp.iter().copied().fold(f32::MIN, f32::max);
                 let t_min = w.temp.iter().copied().fold(f32::MAX, f32::min);
                 println!(
-                    "  {:4.1}s  water {:5} ice {:5} ({} bodies, {} bonds, max load {:4.2}, mean height {:5.1}, max speed {:5.1})  steam {:4} sand {:4} lava {:4}  temp {:.0}..{:.0} C",
+                    "  {:4.1}s  water {:5} ice {:5} ({} bodies, {} bonds, max load {:4.2}, mean height {:5.1}, max speed {:5.1}, solid {:5.1})  steam {:4} sand {:4} lava {:4}  temp {:.0}..{:.0} C",
                     frame as f32 / 60.0,
                     count(Material::Water),
                     count(Material::Ice),
@@ -343,15 +397,28 @@ pub fn thermal_tests() {
                     w.max_bond_load(),
                     ice_y,
                     ice_v,
+                    body_v,
                     count(Material::Steam),
                     count(Material::Sand),
                     count(Material::Lava),
                     t_min,
                     t_max
                 );
+                // Steam under water: how fast is it rising, by depth?
+                let steam: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == Material::Steam).collect();
+                if !steam.is_empty() {
+                    let band = |lo: f32, hi: f32| {
+                        let s: Vec<f32> = steam.iter().filter(|&&i| { let d = WORLD_H - w.pos[i].y; d >= lo && d < hi }).map(|&i| -w.vel[i].y).collect();
+                        if s.is_empty() { "    -".to_string() } else { format!("{:5.1}", s.iter().sum::<f32>() / s.len() as f32) }
+                    };
+                    println!(
+                        "         steam rise speed by height: 0-30 {}  30-60 {}  60-90 {}  90-120 {}  120+ {}",
+                        band(0.0, 30.0), band(30.0, 60.0), band(60.0, 90.0), band(90.0, 120.0), band(120.0, 1e9)
+                    );
+                }
             }
         }
-        println!("  {:.1} ms/frame", total_ms / 600.0);
+        println!("  {:.1} ms/frame, {} crack faces", total_ms / 600.0, w.crack_faces().len());
         let slug = name.split(':').next().unwrap();
         write_png(&w, Path::new(&format!("target/snapshots/thermal_{slug}.png")), 4);
     }

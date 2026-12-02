@@ -101,6 +101,7 @@ pub async fn run() {
             Some("smash") => scene::ice_smash(&mut world),
             Some("steam") => scene::steam_ramp(&mut world),
             Some("beam") => scene::ice_beam(&mut world),
+            Some("snow") => scene::ice_on_snow(&mut world),
             _ => {}
         }
     }

@@ -564,8 +564,7 @@ impl Renderer {
         gl_use_default_material();
 
         // Loose ice (single particles and tiny chunks) is drawn as snow, solid bodies as ice.
-        let snow: Vec<bool> =
-            (0..world.len()).map(|i| world.mat[i] == Material::Ice && !world.is_solid_ice(i)).collect();
+        let snow = world.snow_mask();
 
         let rt2 = ensure_target(&mut self.field2, fw, fh);
         set_camera(&world_cam(&rt2));
@@ -649,12 +648,23 @@ impl Renderer {
         self.snow_mat.set_texture("Detail", detail.texture.clone());
         composite(&self.snow_mat, &rt3);
         composite(&self.ice_mat, &rt2);
+        draw_cracks(world, ox, oy, scale);
         self.lava_mat.set_texture("Extra", rt3.texture.clone());
         composite(&self.lava_mat, &rt2);
         composite(&self.water_mat, &rt);
         self.steam_mat.set_texture("Extra", rt3.texture.clone());
         composite(&self.steam_mat, &rt2);
         composite(&self.glow_mat, &rt2);
+    }
+}
+
+/// Cracks in solid ice as thin pale lines (fractured ice scatters light, so a crack shows
+/// whiter than the clear ice around it).
+fn draw_cracks(world: &World, ox: f32, oy: f32, scale: f32) {
+    let width = (0.14 * DIAMETER * scale).max(1.0);
+    let color = Color::new(0.90, 0.96, 1.0, 0.85);
+    for (a, b) in world.crack_faces() {
+        draw_line(ox + a.x * scale, oy + a.y * scale, ox + b.x * scale, oy + b.y * scale, width, color);
     }
 }
 

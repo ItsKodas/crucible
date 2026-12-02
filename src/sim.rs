@@ -219,6 +219,11 @@ pub struct Params {
     /// The solver stops bodies dead in one frame (nothing flexes), which would turn every
     /// gentle landing into a huge force; real ice and supports give a little and spread it.
     pub load_smoothing: f32,
+    /// Most separation speed (world units/s) the solver's corrections may add to a particle
+    /// in one substep (see `update_velocities`).
+    pub max_separation_speed: f32,
+    /// Rounds of rigid fit and box push-back per substep for ice bodies (see `match_shapes`).
+    pub box_fit_rounds: u32,
     pub gas_jitter: f32,
 }
 
@@ -243,12 +248,14 @@ impl Default for Params {
             ice_strength: 0.35,
             ice_stiffness: 1.0,
             gas_pressure: 0.12,
-            ice_tensile: 12000.0,
+            ice_tensile: 4000.0,
             ice_compressive: 60000.0,
             stress_iterations: 60,
             crack_rate: 0.02,
             crack_rounds: 4,
             load_smoothing: 0.08,
+            max_separation_speed: 40.0,
+            box_fit_rounds: 3,
             gas_jitter: 400.0,
         }
     }
@@ -293,6 +300,10 @@ pub struct World {
     /// displacements (the warm start for the stress solve).
     pub(crate) free: Vec<Vec2>,
     pub(crate) outside: Vec<Vec2>,
+    /// This substep's outside pushes on body particles (before scaling, see`
+    /// `commit_outside_push`), and every particle's velocity at the start of the substep.
+    pub(crate) sub_push: Vec<Vec2>,
+    pub(crate) v_start: Vec<Vec2>,
     pub(crate) stress_u: Vec<Vec2>,
     /// Outside force per unit mass on each body particle, smoothed over `Params::load_smoothing`
     /// seconds (see `smooth_loads`).
@@ -308,6 +319,8 @@ pub struct World {
     /// How many substeps in a row each particle has been slow and supported. It sleeps (its
     /// position is held) once this reaches the delay in `Params::sleep_delay`.
     pub(crate) still: Vec<u16>,
+    /// How far each snow particle is towards sintering back into ice (0..1).
+    pub(crate) packed: Vec<f32>,
     /// Fixed-size neighbour lists, `MAX_NEIGHBORS` slots per particle.
     pub(crate) neighbors: Vec<u32>,
     pub(crate) neighbor_count: Vec<u8>,
@@ -317,7 +330,7 @@ pub struct World {
     pair_push: Vec<f32>,
     /// How far each particle was pushed back by the box walls this substep (x: side walls,
     /// y: floor/ceiling), for wall friction.
-    wall_push: Vec<Vec2>,
+    pub(crate) wall_push: Vec<Vec2>,
     pub(crate) grid: Grid,
     pub(crate) grid_valid: bool,
 
@@ -447,12 +460,15 @@ impl World {
             bodies_dirty: false,
             free: Vec::new(),
             outside: Vec::new(),
+            sub_push: Vec::new(),
+            v_start: Vec::new(),
             stress_u: Vec::new(),
             load: Vec::new(),
             delta: Vec::new(),
             lambda: Vec::new(),
             predicted: Vec::new(),
             still: Vec::new(),
+            packed: Vec::new(),
             neighbors: Vec::new(),
             neighbor_count: Vec::new(),
             pair_push: Vec::new(),
@@ -484,6 +500,7 @@ impl World {
         self.temp.clear();
         self.rest.clear();
         self.still.clear();
+        self.packed.clear();
         self.stress_u.clear();
         self.load.clear();
         self.bonds.clear();
@@ -510,6 +527,7 @@ impl World {
         self.temp.push(m.spawn_temp());
         self.rest.push(p);
         self.still.push(0);
+        self.packed.push(0.0);
         self.stress_u.push(Vec2::ZERO);
         self.load.push(Vec2::ZERO);
         self.grid_valid = false;
@@ -547,6 +565,16 @@ impl World {
         }
         if m == Material::Ice {
             self.bond_new_ice(first);
+        }
+    }
+
+    /// Fill a rectangle with loose (unbonded) ice, i.e. snow.
+    pub fn fill_snow(&mut self, min: Vec2, max: Vec2) {
+        for p in Self::lattice_points(min, max).collect::<Vec<_>>() {
+            if self.in_bounds(p) {
+                let jitter = Vec2::new(self.rand() - 0.5, self.rand() - 0.5) * (0.1 * DIAMETER);
+                self.add(p + jitter, Material::Ice, Vec2::ZERO);
+            }
         }
     }
 
@@ -613,6 +641,11 @@ impl World {
         retain(&mut self.temp, &keep);
         retain(&mut self.rest, &keep);
         retain(&mut self.still, &keep);
+        if self.packed.len() == keep.len() {
+            retain(&mut self.packed, &keep);
+        } else {
+            self.packed.clear();
+        }
         retain(&mut self.stress_u, &keep);
         retain(&mut self.load, &keep);
         // Bonds follow their particles to the new indices; bonds to erased particles go.
@@ -664,6 +697,8 @@ impl World {
         permute(&mut self.mat, &order);
         permute(&mut self.tint, &order);
         permute(&mut self.still, &order);
+        self.packed.resize(order.len(), 0.0);
+        permute(&mut self.packed, &order);
         permute(&mut self.temp, &order);
         permute(&mut self.rest, &order);
         permute(&mut self.stress_u, &order);
@@ -730,6 +765,7 @@ impl World {
         self.wall_push.resize(n, Vec2::ZERO);
         self.predicted.resize(n, Vec2::ZERO);
         self.still.resize(n, 0);
+        self.packed.resize(n, 0.0);
         self.stress_u.resize(n, Vec2::ZERO);
         self.load.resize(n, Vec2::ZERO);
         self.free.resize(n, Vec2::ZERO);
@@ -747,6 +783,11 @@ impl World {
         let h = dt / substeps as f32;
         for _ in 0..substeps {
             let t = Instant::now();
+            if !self.bonds.is_empty() {
+                self.v_start.clone_from(&self.vel);
+                self.sub_push.clear();
+                self.sub_push.resize(n, Vec2::ZERO);
+            }
             self.integrate(h);
             self.stats.integrate_ms += ms(t);
 
@@ -786,6 +827,7 @@ impl World {
             self.update_velocities(h);
             if !self.bonds.is_empty() {
                 self.rigidify_velocities(h);
+                self.commit_outside_push(h);
             }
             self.apply_friction(h);
             self.settle(h);
@@ -808,6 +850,7 @@ impl World {
         let t = Instant::now();
         self.conduct_heat(dt);
         self.change_phases();
+        self.sinter_snow(dt);
         self.stats.heat_ms = ms(t);
 
         self.grid_valid = true;
@@ -873,6 +916,18 @@ impl World {
 
     /// PBF: lambda_i = -C_i / (sum_k w_k |grad_k C_i|^2 + eps), with C_i = rho_i/rho0 - 1.
     /// The constraint only pushes (C clamped at zero), so free surfaces don't clump.
+    /// Inverse mass of a particle in the liquid's density solve and in its contacts with a
+    /// liquid. Steam counts as heavy as water there. At its real weight (20 times lighter) it
+    /// soaked up nearly all of every density correction around it, so a bubble deep down,
+    /// where the water is most compressed and corrections are largest, was shoved about at
+    /// random (often downwards) instead of rising. At water's weight, the pressure that holds
+    /// the water up lifts the bubble the same way, and the steam's own lift makes it rise:
+    /// buoyancy.
+    #[inline]
+    fn liquid_inv_mass(m: Material) -> f32 {
+        if m.is_gas() { Material::Water.props().inv_mass } else { m.props().inv_mass }
+    }
+
     fn compute_lambda(&mut self) {
         let (pos, mat) = (&self.pos, &self.mat);
         let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
@@ -905,7 +960,7 @@ impl World {
                     let n = if dist > 1e-6 { r / dist } else { fallback_normal(i, j) };
                     let g = n * (spiky_grad(dist) * inv_rho0);
                     grad_i += g;
-                    grad_sq += mat[j].props().inv_mass * g.length_squared();
+                    grad_sq += Self::liquid_inv_mass(mat[j]) * g.length_squared();
                 }
                 let c = rho * inv_rho0 - 1.0;
                 if c > 0.0 {
@@ -929,7 +984,7 @@ impl World {
             .for_each(|(i, out)| {
                 *out = Vec2::ZERO;
                 let mi = mat[i];
-                let wi = mi.props().inv_mass;
+                let wi = Self::liquid_inv_mass(mi);
                 if wi == 0.0 {
                     return;
                 }
@@ -1057,6 +1112,12 @@ impl World {
                         if !forward_pair(grid, cx, cy, i, j) {
                             continue;
                         }
+                        // Steam against liquid uses its liquid weight (see `liquid_inv_mass`).
+                        let (wi, wj) = if i_water || j_water {
+                            (Self::liquid_inv_mass(mi), Self::liquid_inv_mass(mj))
+                        } else {
+                            (wi, wj)
+                        };
                         // SAFETY: i and j are both inside this cell's write footprint, and no
                         // other cell of the current colour reads or writes particles there.
                         // `i`'s neighbour slots are only touched while `i`'s cell is processed.
@@ -1115,10 +1176,30 @@ impl World {
         let inv_h = 1.0 / h;
         let vmax = self.params.max_step * DIAMETER * inv_h;
         let scale = self.params.viscosity_scale;
-        let (pos, prev, mat) = (&self.pos, &self.prev, &self.mat);
+        let (pos, prev, mat, free) = (&self.pos, &self.prev, &self.mat, &self.free);
         let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
         let h2 = WATER_H * WATER_H;
-        let vel = |k: usize| ((pos[k] - prev[k]) * inv_h).clamp_length_max(vmax);
+        let max_push = self.params.max_separation_speed;
+        // v = dx / h, except that the solver's corrections this substep may stop a particle
+        // and then add at most `max_separation_speed` in the direction they pushed. Pushing a
+        // deep overlap apart (after a fast impact) still moves the particles, but no longer
+        // launches them: without this, colliding ice bodies flew apart at hundreds of
+        // units/s.
+        let vel = |k: usize| {
+            let before = (free[k] - prev[k]) * inv_h;
+            let mut v = (pos[k] - prev[k]) * inv_h;
+            let push = v - before;
+            let len = push.length();
+            if len > 1e-6 {
+                let d = push / len;
+                let allowed = before.dot(d).max(0.0) + max_push;
+                let along = v.dot(d);
+                if along > allowed {
+                    v -= d * (along - allowed);
+                }
+            }
+            v.clamp_length_max(vmax)
+        };
         self.delta
             .par_iter_mut()
             .enumerate()

@@ -28,12 +28,19 @@ pub fn ice_smash(w: &mut World) {
     w.fill_rect(Vec2::new(120.0, 10.0), Vec2::new(200.0, 45.0), Material::Ice);
 }
 
+/// A big block of ice dropped onto a deep layer of snow.
+pub fn ice_on_snow(w: &mut World) {
+    w.clear();
+    w.fill_snow(Vec2::new(0.0, WORLD_H - 40.0), Vec2::new(WORLD_W, WORLD_H));
+    w.fill_rect(Vec2::new(110.0, 40.0), Vec2::new(200.0, 80.0), Material::Ice);
+}
+
 /// A long ice bar resting on two stone pillars, with a block of sand about to drop onto it.
 pub fn ice_beam(w: &mut World) {
     w.clear();
     w.fill_rect(Vec2::new(60.0, 120.0), Vec2::new(68.0, WORLD_H), Material::Wall);
     w.fill_rect(Vec2::new(252.0, 120.0), Vec2::new(260.0, WORLD_H), Material::Wall);
-    w.fill_rect(Vec2::new(56.0, 113.0), Vec2::new(264.0, 119.0), Material::Ice);
+    w.fill_rect(Vec2::new(56.0, 114.0), Vec2::new(264.0, 119.5), Material::Ice);
     w.fill_rect(Vec2::new(170.0, 40.0), Vec2::new(195.0, 70.0), Material::Sand);
 }
 

@@ -33,7 +33,7 @@ temperature under the cursor.
 
 Each 60 Hz frame is split into substeps (12 by default). Every substep:
 
-1. **Integrate**: apply gravity (steam has negative gravity and drag, so it rises) and predict positions.
+1. **Integrate**: apply gravity (steam has negative gravity and drag, so it rises) and predict positions. Under water, steam counts as heavy as water in the liquid solve, so the pressure that holds the water up lifts bubbles at any depth.
 2. **Neighbours**: rebuild the spatial grid and a per-particle neighbour list that every later pass reuses.
 3. **Liquids** (water, lava): Position Based Fluids (Macklin & Müller 2013). Each liquid particle has a density constraint. Solids count towards it, so liquids push on solids and solids push back.
 4. **Contacts**: non-penetration for any pair that involves a solid, solved Gauss-Seidel style so piles support themselves. Grid cells are coloured 3×2 so cells of one colour can run in parallel.
@@ -60,11 +60,13 @@ Once per frame, heat flows between touching particles based on each material's c
 Water that freezes, and ice you paint, bonds to the ice it touches. Each connected group of bonds is one rigid body that floats, tumbles and can be flung. Loose ice and tiny chunks behave and look like snow.
 
 **Stress.** Once per frame, each body works out the force in every bond, the way a truss is analysed:
-1. Measure the outside forces on each particle (gravity, contacts, water, floor), smoothed over 0.08 s so a gentle landing isn't an infinite force.
+1. Measure the outside forces on each particle (gravity, contacts, water, floor), smoothed over 0.08 s so a gentle landing isn't an infinite force. The pushes say where force acts; their total is scaled each substep to the body's actual change in momentum, because contact pushes alone over-count badly where shape matching fights them.
 2. The body moves as one rigid piece, so whatever force a particle needs beyond its own outside force must come through its bonds.
-3. Solve the spring network for each bond's tension or compression (conjugate gradients, warm-started each frame).
+3. Solve the spring network for each bond's tension or compression (conjugate gradients, warm-started each frame, with more steps for bigger bodies; a solve that hasn't converged never snaps anything).. Average the bond forces around each particle into a stress tensor, and judge each bond by the normal stress across the plane square to it. (Single bond forces mislead: squashing a triangle of bonds stretches its base, so a block that was only pressed down used to crack everywhere.)
 
-Bonds past their limit snap. Ice is 5× weaker in tension than in compression, and each bond's strength varies ±30%. The worst bonds snap first and the stress is re-solved, so cracks run through the ice. A long bar sags and cracks in the middle, a heavy load breaks it where it lands, and a hard landing splits a block into a few big chunks.
+Bonds past their limit snap. Ice is 15× weaker in tension than in compression, and each bond's strength varies ±30%. New cracks start in only one or two places per round; everything else that snaps must be at the tip of an existing crack, where stress concentrates. So breaks grow into running cracks, drawn as thin pale lines, instead of scattering. A long bar sags and cracks in the middle, a heavy load breaks it where it lands, and a hard landing sends cracks up from the impact and splits a block into a few big chunks. Loose bits sealed inside solid ice are drawn as ice and soon sinter back in.
+
+**Sintering.** Snow that is below freezing, nearly still, packed tight and pressed by enough weight above it slowly turns back into ice, faster the deeper it is buried: deep snow, or snow under a block of ice, refreezes over some seconds, while the loose surface stays powder.
 
 When bodies hit the floor, walls or each other, any rebound the position solve creates is cancelled with an impulse on the whole body (as in Müller et al. 2020's XPBD rigid bodies), so ice lands and pivots instead of bouncing.
 
