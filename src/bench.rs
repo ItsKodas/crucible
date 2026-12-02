@@ -407,11 +407,13 @@ pub fn thermal_tests() {
         setup(&mut w);
         println!("--- {name}");
         let mut total_ms = 0.0;
+        let mut air_ms = 0.0;
         let trace = std::env::var("P_TRACE").is_ok();
         for frame in 1..=600 {
             hook(&mut w);
             w.step(DT);
             total_ms += w.stats.total_ms;
+            air_ms += w.stats.air_ms;
             let from: usize = std::env::var("P_TRACE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
             if trace && frame >= from && frame < from + 60 {
                 let (bodies, bonds) = w.ice_stats();
@@ -494,7 +496,7 @@ pub fn thermal_tests() {
                 }
             }
         }
-        println!("  {:.1} ms/frame, {} crack faces", total_ms / 600.0, w.crack_faces().len());
+        println!("  {:.1} ms/frame (air {:.2}), {} crack faces", total_ms / 600.0, air_ms / 600.0, w.crack_faces().len());
         let slug = name.split(':').next().unwrap();
         write_png(&w, Path::new(&format!("target/snapshots/thermal_{slug}.png")), 4);
     }

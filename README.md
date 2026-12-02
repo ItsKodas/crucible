@@ -10,7 +10,7 @@ material has a temperature and a molten or frozen form.
 cargo run --release
 ```
 
-The sidebar on the left has clickable buttons for everything: the material palette, tools (heat, freeze, erase, fling, drag), brush shape and size, undo/redo, play/pause/step, reset/clear, quality, view mode and the test scenes. Each mouse button has its own tool, as in Powder Toy: click a material or tool with the left, right or middle button to put it on that button. Their outlines and the line at the top show which is which (left red, right blue, middle green; by default sand, erase and fling). Every button also has a key (keys set the left button's tool):
+The sidebar on the left has clickable buttons for everything: the material palette, tools (heat, freeze, erase, fling, drag, wind, blast), brush shape and size, undo/redo, play/pause/step, reset/clear, quality, view mode and the test scenes. Each mouse button has its own tool, as in Powder Toy: click a material or tool with the left, right or middle button to put it on that button. Their outlines and the line at the top show which is which (left red, right blue, middle green; by default sand, erase and fling). Every button also has a key (keys set the left button's tool):
 
 | Input | Action |
 |---|---|
@@ -21,6 +21,7 @@ The sidebar on the left has clickable buttons for everything: the material palet
 | Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo the last stroke, scene load or clear (this also rewinds the simulation since) |
 | 1-9 | Paint sand / water / wall / ice / steam / lava / stone / glass / molten glass (wood, oil, fire, smoke and ash from the palette) |
 | H / F / E / G / D | Heat / freeze / erase / fling / drag tool (drag carries whatever is in the brush and holds it up) |
+| W / B | Wind tool (blows air along your stroke, and keeps blowing that way while held still) / blast tool (a burst of air outward on each click) |
 | Mouse wheel | Brush size |
 | Up / Down | Substeps (quality vs speed) |
 | Space | Pause (`.` steps one frame while paused) |
@@ -28,10 +29,13 @@ The sidebar on the left has clickable buttons for everything: the material palet
 | V | Toggle smooth rendering / plain squares |
 | T | Heat view (everything coloured by temperature) |
 | S | Stress view (every bond in ice, stone and glass: red = tension, blue = compression, brighter = nearer breaking) |
+| A | Air view (the wind drawn as streaks, longer and brighter where it is faster) |
 
-Start in a test scene with `--scene smash|steam|beam|snow|stone|glass|erosion|fire|wood`.
+Start in a test scene with `--scene smash|steam|beam|snow|stone|glass|erosion|fire|wood|wind` (add `--air` to start in the Air view).
 
 **Fire.** Wood and oil burn where they touch air once they are hot enough (oil catches more easily). Burning, they heat themselves, use up their fuel and feed flame and heat into the air on their open side: wood chars, weakens and crumbles to ash, oil burns away. The flames are a real flame simulation: the air over the world is a grid fluid (`src/flame.rs`) carrying heat, flame and a little smoke, where hot air rises and swirls (vorticity confinement), stays incompressible (a pressure solve) and flows around solids and liquids. Hot air heats what it flows over, so fire climbs; lava sends up heat without flames. Fire eats into wood from the outside, buried fuel only smoulders, and water puts fires out (boiling soaks up a lot of heat, and wet wood can't burn). Wood floats, and oil floats on water as a slick.
+
+**Air.** There is air everywhere (`src/air.rs`): a coarse, always-on grid fluid over the whole world, two units to a cell. Particles and air push each other. Wherever particles fill a cell, that cell is an obstacle moving at their average speed, so a falling block shoves the air out of its way and draws it in behind, and the air flows around piles and walls. In return the air drags particles towards its own speed, each material by how much the wind catches it: smoke, steam and sparks go where the air goes, ash and snow drift, sand only moves in a strong wind, and water and rock hardly notice. Inside a solid piece the air moves with the piece, so only its surface feels the wind, and a block of ice isn't blown about like snow. A wind strong enough to matter keeps grains from falling asleep, so it can pick them up. Fire's heat lifts the air into a rising column that carries smoke and sparks, and the wind carries the flames in turn (the fine flame grid follows the coarse air where it holds heat, flame or smoke), so they lean in a breeze. When nothing moves and nothing is hot the air is skipped, so a scene at rest costs nothing extra.
 
 **Wood grain.** Wood has a grain along its longest axis when placed (a plank's runs its length). Bonds along the grain are strong fibres and bonds across it are weak and also give way when the layers slide past each other, so wood splits lengthwise and splinters instead of cracking into chunks like stone. The grain is drawn as streaks that turn with the wood.
 
@@ -47,7 +51,7 @@ hides the sidebar.
 
 Each 60 Hz frame is split into substeps (12 by default). Every substep:
 
-1. **Integrate**: apply gravity (steam has negative gravity and drag, so it rises) and predict positions. Under water, steam counts as heavy as water in the liquid solve, so the pressure that holds the water up lifts bubbles at any depth.
+1. **Integrate**: apply gravity (steam has negative gravity and drag, so it rises) and the pull of the wind (air drag is towards the air's velocity, worked out once per frame) and predict positions. Under water, steam counts as heavy as water in the liquid solve, so the pressure that holds the water up lifts bubbles at any depth.
 2. **Neighbours**: rebuild the spatial grid and a per-particle neighbour list that every later pass reuses.
 3. **Liquids** (water, lava, molten glass): Position Based Fluids (Macklin & Müller 2013). Each liquid particle has a density constraint. Solids count towards it, so liquids push on solids and solids push back.
 4. **Contacts**: non-penetration for any pair that involves a solid, solved Gauss-Seidel style so piles support themselves. Grid cells are coloured 3×2 so cells of one colour can run in parallel.
@@ -122,3 +126,4 @@ Environment variables override parameters for experiments: `P_SUB`, `P_ITERS`, `
 - A tightly packed slab of sand can float on water as a raft. Grains and water particles are the same size, so water can't seep up through it.
 - Ice is lighter than real ice (0.8 instead of 0.92 of water's density), because buoyancy in this model is otherwise too weak to lift it.
 - Freezing doesn't release latent heat (only melting absorbs it).
+- The air grid is coarse (two units to a cell), so it can't resolve the thin squeeze of air under a block landing on dust: a landing pushes the air around it but doesn't puff dust off the floor. Rising steam and smoke follow the air but don't drive it (only heat does).

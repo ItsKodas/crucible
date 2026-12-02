@@ -510,6 +510,8 @@ pub enum Style {
     Heat,
     /// The normal look with every ice bond drawn on top, coloured by its load.
     Stress,
+    /// The normal look with the wind drawn over it as streaks (see air.rs).
+    Air,
 }
 
 pub struct Renderer {
@@ -759,6 +761,10 @@ impl Renderer {
                 draw_stress(world, ox, oy, scale);
             }
             Style::Smooth => self.draw_smooth(world, ox, oy, scale),
+            Style::Air => {
+                self.draw_smooth(world, ox, oy, scale);
+                draw_wind(world, ox, oy, scale);
+            }
         }
     }
 
@@ -1081,5 +1087,40 @@ fn draw_squares(world: &World, ox: f32, oy: f32, scale: f32, include: impl Fn(Ma
             size,
             Color::new(r, g, b, 1.0),
         );
+    }
+}
+
+/// The wind as streaks: one per air cell (every other cell when they are small on screen),
+/// pointing downwind, longer and brighter the faster the air there.
+fn draw_wind(world: &World, ox: f32, oy: f32, scale: f32) {
+    let a = &world.air;
+    let cell = crate::air::CELL;
+    let every = if cell * scale < 12.0 { 2 } else { 1 };
+    let reach = cell * every as f32 * 0.9;
+    for y in (0..a.ny).step_by(every) {
+        for x in (0..a.nx).step_by(every) {
+            let i = y * a.nx + x;
+            if a.solid[i] {
+                continue;
+            }
+            let v = Vec2::new(a.vx[i], a.vy[i]);
+            let speed = v.length();
+            if speed < 1.5 {
+                continue;
+            }
+            let p = Vec2::new((x as f32 + 0.5) * cell, (y as f32 + 0.5) * cell);
+            if p.x > world.width || p.y > world.height {
+                continue;
+            }
+            // Length grows with speed but levels off, so a gale doesn't draw across the screen.
+            let len = reach * (speed / (speed + 15.0)) * 1.5;
+            let d = v / speed * len;
+            let t = (speed / 80.0).clamp(0.0, 1.0);
+            let col = Color::new(0.45 + 0.55 * t, 0.75 + 0.2 * t, 1.0, 0.35 + 0.6 * t);
+            let (x0, y0) = (ox + (p.x - d.x * 0.5) * scale, oy + (p.y - d.y * 0.5) * scale);
+            let (x1, y1) = (ox + (p.x + d.x * 0.5) * scale, oy + (p.y + d.y * 0.5) * scale);
+            draw_line(x0, y0, x1, y1, 1.5, col);
+            draw_circle(x1, y1, 1.5, col);
+        }
     }
 }

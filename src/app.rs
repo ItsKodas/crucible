@@ -67,6 +67,10 @@ enum Tool {
     Erase,
     Fling,
     Drag,
+    /// Blow air along the stroke (see air.rs).
+    Wind,
+    /// A burst of air outward from the cursor, on each click.
+    Blast,
 }
 
 /// A Shift (straight line) or Ctrl (rectangle) stroke.
@@ -86,7 +90,7 @@ fn apply_once(world: &mut World, tool: Tool, area: &Area) {
         Tool::Heat => world.heat_in(area, 300.0),
         Tool::Cool => world.heat_in(area, -100.0),
         Tool::Erase => world.erase_in(area),
-        Tool::Fling | Tool::Drag => {}
+        Tool::Fling | Tool::Drag | Tool::Wind | Tool::Blast => {}
     }
 }
 
@@ -101,11 +105,11 @@ fn draw_outline(area: &Area, view: &View, color: Color) {
 
 /// A starting scene: its button label and how to build it.
 type Scene = (&'static str, fn(&mut World));
-const SCENES: [Scene; 11] = [
+const SCENES: [Scene; 12] = [
     ("Demo", scene::demo),
     ("Empty", World::clear),
-    ("Ice smash", scene::ice_smash),
-    ("Ice on snow", scene::ice_on_snow),
+    ("Smash", scene::ice_smash),
+    ("On snow", scene::ice_on_snow),
     ("Ice beam", scene::ice_beam),
     ("Steam", scene::steam_ramp),
     ("Stone", scene::stone),
@@ -113,6 +117,7 @@ const SCENES: [Scene; 11] = [
     ("Erosion", scene::erosion),
     ("Fire", scene::fire),
     ("Wood", scene::wood),
+    ("Wind", scene::wind),
 ];
 
 /// Everything the sidebar can change.
@@ -144,6 +149,8 @@ fn tool_name(t: Tool) -> &'static str {
         Tool::Erase => "Erase",
         Tool::Fling => "Fling",
         Tool::Drag => "Drag",
+        Tool::Wind => "Wind",
+        Tool::Blast => "Blast",
     }
 }
 
@@ -188,17 +195,25 @@ fn sidebar(ui: &mut Ui, c: &mut Controls, style: &mut Style, substeps: &mut u32,
 
     // Tools.
     y += 8.0;
-    ui.heading(x, y + 12.0, "TOOLS   H  F  E  G  D");
+    ui.heading(x, y + 12.0, "TOOLS   H F E G D W B");
     y += 20.0;
     let third = (w - 2.0 * gap) / 3.0;
-    let tools = [(Tool::Heat, "Heat"), (Tool::Cool, "Freeze"), (Tool::Erase, "Erase"), (Tool::Fling, "Fling"), (Tool::Drag, "Drag")];
+    let tools = [
+        (Tool::Heat, "Heat"),
+        (Tool::Cool, "Freeze"),
+        (Tool::Erase, "Erase"),
+        (Tool::Fling, "Fling"),
+        (Tool::Drag, "Drag"),
+        (Tool::Wind, "Wind"),
+        (Tool::Blast, "Blast"),
+    ];
     for (k, (t, label)) in tools.iter().enumerate() {
         let r = Rect::new(x + (k % 3) as f32 * (third + gap), y + (k / 3) as f32 * (row + gap), third, row);
         if let Some(slot) = ui.tool_button(r, label, c.tools.map(|x| x == *t)) {
             c.tools[slot] = *t;
         }
     }
-    y += 2.0 * (row + gap);
+    y += (tools.len() as f32 / 3.0).ceil() * (row + gap);
 
     // Brush size.
     y += 8.0;
@@ -256,12 +271,12 @@ fn sidebar(ui: &mut Ui, c: &mut Controls, style: &mut Style, substeps: &mut u32,
     y += 8.0;
     ui.heading(x, y + 12.0, "VIEW");
     y += 20.0;
-    let quarter = (w - 3.0 * gap) / 4.0;
-    for (k, (s, label)) in [(Style::Smooth, "Look"), (Style::Squares, "Grid"), (Style::Heat, "Heat"), (Style::Stress, "Stress")]
+    let fifth = (w - 4.0 * gap) / 5.0;
+    for (k, (s, label)) in [(Style::Smooth, "Look"), (Style::Squares, "Grid"), (Style::Heat, "Heat"), (Style::Stress, "Stress"), (Style::Air, "Air")]
         .iter()
         .enumerate()
     {
-        if ui.button(Rect::new(x + k as f32 * (quarter + gap), y, quarter, row), label, *style == *s) {
+        if ui.button(Rect::new(x + k as f32 * (fifth + gap), y, fifth, row), label, *style == *s) {
             *style = *s;
         }
     }
@@ -272,12 +287,12 @@ fn sidebar(ui: &mut Ui, c: &mut Controls, style: &mut Style, substeps: &mut u32,
     ui.heading(x, y + 12.0, "SCENES");
     y += 20.0;
     for (k, (name, _)) in SCENES.iter().enumerate() {
-        let r = Rect::new(x + (k % 2) as f32 * (half + gap), y + (k / 2) as f32 * (row + gap), half, row);
+        let r = Rect::new(x + (k % 3) as f32 * (third + gap), y + (k / 3) as f32 * (row + gap), third, row);
         if ui.button(r, name, c.scene == k && k != 1) {
             act.load_scene = Some(k);
         }
     }
-    y += (SCENES.len() as f32 / 2.0).ceil() * (row + gap);
+    y += (SCENES.len() as f32 / 3.0).ceil() * (row + gap);
 
     // Readout, pinned to the bottom (or just below the scenes on a short window).
     let lines = info.len() as f32;
@@ -303,6 +318,8 @@ pub async fn run() {
     let mut history = History::new();
     let mut accumulator = 0.0;
     let mut last_mouse: Option<SimVec> = None;
+    // Which way the wind tool is blowing (it keeps blowing while held still).
+    let mut wind_dir = SimVec::ZERO;
     // A left-button stroke belongs to whatever it started on: the sidebar or the world.
     let mut in_world = [false; 3];
 
@@ -324,10 +341,13 @@ pub async fn run() {
     if args.iter().any(|a| a == "--squares") {
         renderer.style = Style::Squares;
     }
+    if args.iter().any(|a| a == "--air") {
+        renderer.style = Style::Air;
+    }
     if let Some(k) = args.iter().position(|a| a == "--scene") {
         let name = match args.get(k + 1).map(String::as_str) {
-            Some("smash") => "Ice smash",
-            Some("snow") => "Ice on snow",
+            Some("smash") => "Smash",
+            Some("snow") => "On snow",
             Some("beam") => "Ice beam",
             Some("steam") => "Steam",
             Some("stone") => "Stone",
@@ -335,6 +355,7 @@ pub async fn run() {
             Some("erosion") => "Erosion",
             Some("fire") => "Fire",
             Some("wood") => "Wood",
+            Some("wind") => "Wind",
             _ => "Demo",
         };
         c.scene = SCENES.iter().position(|s| s.0 == name).unwrap_or(0);
@@ -370,7 +391,7 @@ pub async fn run() {
         if hit(KeyCode::Tab) {
             c.shape = c.shape.next();
         }
-        for (key, tool) in [(KeyCode::H, Tool::Heat), (KeyCode::F, Tool::Cool), (KeyCode::E, Tool::Erase), (KeyCode::G, Tool::Fling), (KeyCode::D, Tool::Drag)] {
+        for (key, tool) in [(KeyCode::H, Tool::Heat), (KeyCode::F, Tool::Cool), (KeyCode::E, Tool::Erase), (KeyCode::G, Tool::Fling), (KeyCode::D, Tool::Drag), (KeyCode::W, Tool::Wind), (KeyCode::B, Tool::Blast)] {
             if hit(key) {
                 c.tools[0] = tool;
             }
@@ -399,6 +420,9 @@ pub async fn run() {
         }
         if hit(KeyCode::T) {
             renderer.style = if renderer.style == Style::Heat { Style::Smooth } else { Style::Heat };
+        }
+        if hit(KeyCode::A) {
+            renderer.style = if renderer.style == Style::Air { Style::Smooth } else { Style::Air };
         }
         if hit(KeyCode::F3) {
             c.debug = !c.debug;
@@ -462,6 +486,23 @@ pub async fn run() {
                     Tool::Erase => world.erase_in(&here),
                     // Fling particles with the mouse's velocity.
                     Tool::Fling => world.push_in(&here, mouse_v * 0.8),
+                    // Blow along the stroke; held still, keep blowing the way it last went.
+                    Tool::Wind => {
+                        if pressed[k] {
+                            wind_dir = SimVec::ZERO;
+                        }
+                        if mouse_v.length() > 5.0 {
+                            wind_dir = mouse_v.clamp_length(60.0, 250.0);
+                        }
+                        if wind_dir != SimVec::ZERO {
+                            world.air.blow(mouse, c.brush.max(3.0), wind_dir);
+                        }
+                    }
+                    Tool::Blast => {
+                        if pressed[k] {
+                            world.air.blast(mouse, c.brush.max(3.0) * 1.5 + 4.0, 220.0);
+                        }
+                    }
                     // Grab what is under the brush when the button goes down, then carry it.
                     Tool::Drag => {
                         dragging = true;
@@ -538,8 +579,8 @@ pub async fn run() {
                     render_ms.0
                 ),
                 format!(
-                    "sim: grid {:.2}  neighbours {:.2}  density {:.2}  solve {:.2}  velocity {:.2}  heat {:.2}",
-                    s.grid_ms, s.neighbors_ms, s.density_ms, s.solve_ms, s.integrate_ms, s.heat_ms
+                    "sim: grid {:.2}  neighbours {:.2}  density {:.2}  solve {:.2}  velocity {:.2}  heat {:.2}  air {:.2}",
+                    s.grid_ms, s.neighbors_ms, s.density_ms, s.solve_ms, s.integrate_ms, s.heat_ms, s.air_ms
                 ),
                 format!(
                     "sand {}  water {}  ice {}  steam {}  lava {}  stone {}  glass {}  molten glass {}   solid pieces {} / {} bonds",

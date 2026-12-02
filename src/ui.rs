@@ -62,7 +62,9 @@ impl Ui {
         if active {
             draw_rectangle(r.x, r.y, 3.0, r.h, ACCENT);
         }
-        let size = 18.0;
+        // Shrink the label to fit a narrow button.
+        let full = measure_text(label, None, 18, 1.0).width;
+        let size = (18.0 * ((r.w - 8.0) / full).min(1.0)).max(11.0).floor();
         let m = measure_text(label, None, size as u16, 1.0);
         draw_text(label, r.x + (r.w - m.width) * 0.5, r.y + (r.h + m.offset_y) * 0.5 - 1.0, size, TEXT);
         hot && self.pressed

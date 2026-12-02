@@ -115,6 +115,19 @@ pub fn wood(w: &mut World) {
     w.fill_rect(Vec2::new(240.0, WORLD_H - 70.0), Vec2::new(252.0, WORLD_H), Material::Wood);
 }
 
+/// Wind: things for the wind tool to blow about. A snow drift, a sand heap and a pile of ash,
+/// a stone windbreak, and a log fire whose hot air rises in a column (see it with the Air view).
+pub fn wind(w: &mut World) {
+    w.clear();
+    w.fill_snow(Vec2::new(0.0, WORLD_H - 12.0), Vec2::new(90.0, WORLD_H));
+    w.fill_rect(Vec2::new(105.0, WORLD_H - 14.0), Vec2::new(140.0, WORLD_H), Material::Sand);
+    w.fill_rect(Vec2::new(150.0, WORLD_H - 6.0), Vec2::new(175.0, WORLD_H), Material::Ash);
+    w.fill_rect(Vec2::new(185.0, WORLD_H - 30.0), Vec2::new(191.0, WORLD_H), Material::Wall);
+    w.fill_rect(Vec2::new(230.0, WORLD_H - 6.0), Vec2::new(262.0, WORLD_H), Material::Wood);
+    w.fill_rect(Vec2::new(236.0, WORLD_H - 12.0), Vec2::new(256.0, WORLD_H - 6.0), Material::Wood);
+    w.heat_in(&crate::brush::Area::Rect { a: Vec2::new(228.0, WORLD_H - 14.0), b: Vec2::new(264.0, WORLD_H) }, 450.0);
+}
+
 /// A long ice bar resting on two stone pillars, with a block of sand about to drop onto it.
 pub fn ice_beam(w: &mut World) {
     w.clear();

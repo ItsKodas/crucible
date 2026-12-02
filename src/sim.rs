@@ -236,6 +236,10 @@ pub struct MaterialProps {
     /// A grained solid (wood): bonds along the grain are this many times stronger, bonds
     /// across it this many times (along, across). See rigid.rs.
     pub grain: Option<(f32, f32)>,
+    /// How hard the wind (air.rs) pulls a solid or liquid particle along, per second. Gases
+    /// use their `drag` instead, which slows them relative to the air rather than to the box.
+    /// Inside a solid piece the air moves with the piece, so only its surface feels the wind.
+    pub air_drag: f32,
 }
 
 const BASE: MaterialProps = MaterialProps {
@@ -254,6 +258,7 @@ const BASE: MaterialProps = MaterialProps {
     jitter: 1.0,
     ghost: false,
     grain: None,
+    air_drag: 0.05,
 };
 
 const fn phase(to: Material, at: f32) -> Option<Phase> {
@@ -271,6 +276,7 @@ const PROPS: [MaterialProps; 14] = [
         inv_mass: 1.0 / 2.6, mu_static: 0.75, mu_kinetic: 0.55, sleep_speed: 2.0,
         conductivity: 0.25, heat_capacity: 2.0,
         melt: phase(Material::MoltenGlass, 1700.0),
+        air_drag: 0.8,
         ..BASE
     },
     // Water: freezes from a seed, boils into steam. Boiling takes a lot of heat (it holds at
@@ -282,6 +288,7 @@ const PROPS: [MaterialProps; 14] = [
         freeze: phase(Material::Ice, 0.0),
         seeded: true,
         liquid: Some(Viscosity { set: 0.0, hot: 100.0, thick: 0.1, thin: 0.1, curve: 1.0 }),
+        air_drag: 0.15,
         ..BASE
     },
     // Wall: the static building material; never moves, melts or breaks.
@@ -296,6 +303,7 @@ const PROPS: [MaterialProps; 14] = [
         strength: Some(Strength { tensile: 4000.0, compressive: 60000.0, crack_speed: 1.0 }),
         loose_mu: (0.8, 0.6),
         loose_sleep: 2.0,
+        air_drag: 3.0,
         ..BASE
     },
     // Steam: a light, frictionless gas that rises and is slowed by the air.
@@ -325,6 +333,7 @@ const PROPS: [MaterialProps; 14] = [
         soft_above: 900.0,
         erosion: 250.0,
         erodes_to: Some(Material::Sand),
+        air_drag: 0.3,
         ..BASE
     },
     // Glass: rigid and brittle; its smallest fragments are sand again.
@@ -336,6 +345,7 @@ const PROPS: [MaterialProps; 14] = [
         loose_mu: (0.75, 0.55),
         loose_sleep: 2.0,
         soft_above: 1100.0,
+        air_drag: 0.5,
         ..BASE
     },
     // Molten glass: thick and stringy over a wide range, setting into glass.
@@ -355,6 +365,7 @@ const PROPS: [MaterialProps; 14] = [
         loose_sleep: 2.0,
         burn: Some(Burn { ignite: 300.0, heat: 950.0, seconds: 4.0, into: Some(Material::Ash), flames: 0.25 }),
         grain: Some((3.0, 0.3)),
+        air_drag: 0.5,
         ..BASE
     },
     // Oil: a light liquid that floats on water, catches easily and burns away fast.
@@ -362,6 +373,7 @@ const PROPS: [MaterialProps; 14] = [
         inv_mass: 1.0 / 0.85, conductivity: 0.15, heat_capacity: 2.0,
         liquid: Some(Viscosity { set: -50.0, hot: 400.0, thick: 0.35, thin: 0.15, curve: 1.0 }),
         burn: Some(Burn { ignite: 220.0, heat: 900.0, seconds: 3.0, into: None, flames: 0.4 }),
+        air_drag: 0.15,
         ..BASE
     },
     // Fire: a spark, or fire painted by hand. A hot, light point that rises and is gone in about
@@ -391,6 +403,7 @@ const PROPS: [MaterialProps; 14] = [
         inv_mass: 1.0 / 0.9, mu_static: 0.7, mu_kinetic: 0.5, sleep_speed: 2.0, conductivity: 0.1, heat_capacity: 1.0,
         melt: phase(Material::MoltenGlass, 1500.0),
         porous: true,
+        air_drag: 8.0,
         ..BASE
     },
 ];
@@ -581,6 +594,8 @@ pub struct Stats {
     pub solve_ms: f32,
     pub integrate_ms: f32,
     pub heat_ms: f32,
+    /// The wind (air.rs), part of `heat_ms`.
+    pub air_ms: f32,
 }
 
 pub struct World {
@@ -644,6 +659,10 @@ pub struct World {
     pub drag: Option<(Grab, Vec2)>,
     /// The air: a grid fluid carrying heat, flame and smoke (see flame.rs).
     pub flame: crate::flame::Flame,
+    /// The wind: a coarse grid of air over the whole world (see air.rs), and per particle the
+    /// air velocity it feels this frame and how hard it is pulled along.
+    pub air: crate::air::Air,
+    pub(crate) wind: Vec<(Vec2, f32)>,
     /// Fixed-size neighbour lists, `MAX_NEIGHBORS` slots per particle.
     pub(crate) neighbors: Vec<u32>,
     pub(crate) neighbor_count: Vec<u8>,
@@ -797,6 +816,8 @@ impl World {
             next_id: 0,
             drag: None,
             flame: crate::flame::Flame::new(width, height),
+            air: crate::air::Air::new(width, height),
+            wind: Vec::new(),
             neighbors: Vec::new(),
             neighbor_count: Vec::new(),
             pair_push: Vec::new(),
@@ -832,6 +853,7 @@ impl World {
         self.ids.clear();
         self.drag = None;
         self.flame.clear();
+        self.air.clear();
         self.stress_u.clear();
         self.load.clear();
         self.bonds.clear();
@@ -876,6 +898,7 @@ impl World {
         self.next_id = self.next_id.max(s.ids.iter().copied().max().map_or(0, |m| m + 1));
         self.drag = None;
         self.flame.clear();
+        self.air.clear();
         self.rng = s.rng;
         self.still = vec![0; n];
         self.stress_u = vec![Vec2::ZERO; n];
@@ -1241,6 +1264,11 @@ impl World {
         self.rebuild_bodies();
         self.stats.grid_ms += ms(t);
 
+        // The wind for this frame (it changes slowly next to the substeps).
+        let t = Instant::now();
+        self.update_wind(dt);
+        self.stats.air_ms = ms(t);
+
         let substeps = self.params.substeps.max(1);
         let h = dt / substeps as f32;
         for _ in 0..substeps {
@@ -1335,6 +1363,7 @@ impl World {
         self.frame = self.frame.wrapping_add(1);
         let seed = self.frame;
         let jitter = self.params.gas_jitter * h;
+        let wind = &self.wind;
         (&mut self.pos, &mut self.prev, &mut self.vel, &self.mat, &mut self.predicted, &mut self.free)
             .into_par_iter()
             .enumerate()
@@ -1345,7 +1374,9 @@ impl World {
                 if props.inv_mass == 0.0 {
                     *v = Vec2::ZERO;
                 } else {
-                    *v = (*v + g * (props.gravity_scale * h)) / (1.0 + props.drag * h);
+                    // Drag pulls towards the air's velocity (still air: towards rest).
+                    let (air, k) = wind.get(i).copied().unwrap_or((Vec2::ZERO, props.drag));
+                    *v = air + (*v + g * (props.gravity_scale * h) - air) / (1.0 + k * h);
                     if m.is_gas() {
                         // Thermal motion: a small random kick each substep keeps a gas
                         // churning and spreading instead of settling into a lattice.
@@ -1845,6 +1876,8 @@ impl World {
     /// gets moving before it can be frozen in an unstable shape. Sleepers only wake above
     /// `wake_ratio` times the sleep speed, or when they lose support.
     fn settle(&mut self, h: f32) {
+        // How hard (relative to gravity) the wind must pull on a grain to keep it awake.
+        const WIND_WAKE: f32 = 0.3;
         let delay = ((self.params.sleep_delay / h).ceil() as u32).clamp(1, u16::MAX as u32 - 1) as u16;
         let sleep_scale = self.params.sleep_scale;
         let bodies = &self.bodies;
@@ -1857,11 +1890,21 @@ impl World {
         let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
         let wet2 = (1.5 * DIAMETER) * (1.5 * DIAMETER);
         let positions = self.pos.clone();
+        let wind = &self.wind;
+        let gusty2 = (WIND_WAKE * g_len).powi(2);
         (&mut self.vel, &mut self.still, &mut self.pos, &self.prev, &self.predicted)
             .into_par_iter()
             .enumerate()
             .with_min_len(CHEAP_CHUNK)
             .for_each(|(i, (v, still, p, prev, predicted))| {
+                // A grain in a wind that pulls on it with a good share of gravity's strength
+                // stays awake, so the wind can pick it up (friction still holds it if it can).
+                if let Some(&(air, k)) = wind.get(i) {
+                    if ((air - *v) * k).length_squared() > gusty2 {
+                        *still = 0;
+                        return;
+                    }
+                }
                 let speed = if bodies.is_loose(i, mat[i]) { mat[i].props().loose_sleep } else { mat[i].props().sleep_speed };
                 let sleep2 = (speed * sleep_scale).powi(2);
                 if sleep2 == 0.0 {
@@ -2255,44 +2298,136 @@ mod tests {
         assert!(s.bonds.iter().all(|b| !b.along));
     }
 
-    /// Drop a long plank of `m` flat onto a sharp stone ridge so it breaks, and return the
-    /// mean length-to-thickness ratio of the pieces (by their spread along and across the
-    /// plank's length, which stays roughly horizontal).
-    fn broken_plank_aspect(m: Material) -> (usize, f32) {
-        let mut w = World::new(160.0, 100.0);
-        w.add_segment(Vec2::new(80.0, 80.0), Vec2::new(80.0, 100.0), 4.0, Material::Wall);
-        w.fill_rect(Vec2::new(20.0, 10.0), Vec2::new(140.0, 18.0), m);
-        run(&mut w, 240);
-        let mut pieces = Vec::new();
-        for &(s, e) in &w.bodies.ranges {
-            if e - s < 6 {
-                continue;
+    /// Drop planks of `m` onto the ridge from a few heights, and return how many bonds broke
+    /// and what share of them lay along the plank (horizontal). A plank snapping straight across
+    /// breaks mostly bonds along it; splitting lengthwise (along the grain) breaks only the
+    /// slanted bonds between rows. One drop is chaotic (rounding alone can change the pieces),
+    /// so this sums over several.
+    fn broken_bonds_along(m: Material) -> (usize, f32) {
+        let (mut broken, mut along) = (0, 0);
+        for top in [6.0, 8.0, 10.0, 12.0, 14.0] {
+            let mut w = World::new(160.0, 100.0);
+            w.add_segment(Vec2::new(80.0, 80.0), Vec2::new(80.0, 100.0), 4.0, Material::Wall);
+            w.fill_rect(Vec2::new(20.0, top), Vec2::new(140.0, top + 8.0), m);
+            let key = |w: &World, a: u32, b: u32| {
+                let (x, y) = (w.ids[a as usize], w.ids[b as usize]);
+                (x.min(y), x.max(y))
+            };
+            let start: Vec<((u32, u32), bool)> = w
+                .bonds
+                .iter()
+                .map(|b| (key(&w, b.a, b.b), (w.pos[b.b as usize] - w.pos[b.a as usize]).normalize().x.abs() > 0.8))
+                .collect();
+            run(&mut w, 240);
+            let now: std::collections::HashSet<(u32, u32)> = w.bonds.iter().map(|b| key(&w, b.a, b.b)).collect();
+            for (k, horizontal) in start {
+                if !now.contains(&k) {
+                    broken += 1;
+                    along += horizontal as usize;
+                }
             }
-            let ps: Vec<Vec2> = w.bodies.members[s as usize..e as usize].iter().map(|&i| w.pos[i as usize]).collect();
-            let c = ps.iter().fold(Vec2::ZERO, |a, b| a + *b) / ps.len() as f32;
-            let (mut xx, mut yy, mut xy) = (0.0f32, 0.0f32, 0.0f32);
-            for p in &ps {
-                let d = *p - c;
-                xx += d.x * d.x;
-                yy += d.y * d.y;
-                xy += d.x * d.y;
-            }
-            // Principal spreads of the piece (eigenvalues of its covariance).
-            let (tr, det) = (xx + yy, xx * yy - xy * xy);
-            let disc = (tr * tr / 4.0 - det).max(0.0).sqrt();
-            let (big, small) = (tr / 2.0 + disc, (tr / 2.0 - disc).max(1e-3));
-            pieces.push((big / small).sqrt());
         }
-        let n = pieces.len();
-        (n, pieces.iter().sum::<f32>() / n.max(1) as f32)
+        (broken, along as f32 / broken.max(1) as f32)
     }
 
     #[test]
-    fn wood_splinters_into_long_pieces_where_stone_breaks_into_chunks() {
-        let (wn, wood) = broken_plank_aspect(Material::Wood);
-        let (sn, stone) = broken_plank_aspect(Material::Stone);
-        eprintln!("wood: {wn} pieces, aspect {wood:.1}; stone: {sn} pieces, aspect {stone:.1}");
-        assert!(wn >= 3, "the wooden plank broke ({wn} pieces)");
-        assert!(wood > stone * 1.5, "wood pieces are long splinters ({wood:.1}) next to stone's chunks ({stone:.1})");
+    fn wood_splits_along_its_grain_where_stone_breaks_any_way() {
+        let (wn, wood) = broken_bonds_along(Material::Wood);
+        let (sn, stone) = broken_bonds_along(Material::Stone);
+        eprintln!("wood: {wn} broken, {:.0}% along; stone: {sn} broken, {:.0}% along", wood * 100.0, stone * 100.0);
+        assert!(wn > 200, "the wooden planks broke ({wn} bonds)");
+        assert!(wood < stone * 0.6, "wood's cracks run along its fibres ({wood:.2} vs stone {stone:.2})");
+    }
+
+    fn mean_x(w: &World, m: Material) -> f32 {
+        let xs: Vec<f32> = (0..w.len()).filter(|&i| w.mat[i] == m).map(|i| w.pos[i].x).collect();
+        xs.iter().sum::<f32>() / xs.len().max(1) as f32
+    }
+
+    #[test]
+    fn wind_carries_smoke_and_ash_but_not_stone() {
+        let mut w = World::new(200.0, 80.0);
+        w.fill_rect(Vec2::new(20.0, 30.0), Vec2::new(35.0, 40.0), Material::Smoke);
+        // Stone upwind of the ash, so the blown ash has open floor ahead of it.
+        w.fill_rect(Vec2::new(25.0, 70.0), Vec2::new(37.0, 80.0), Material::Stone);
+        w.fill_rect(Vec2::new(55.0, 77.0), Vec2::new(85.0, 80.0), Material::Ash);
+        run(&mut w, 60);
+        let (smoke0, ash0, stone0) = (mean_x(&w, Material::Smoke), mean_x(&w, Material::Ash), mean_x(&w, Material::Stone));
+        for _ in 0..60 {
+            w.air.blow(Vec2::new(60.0, 50.0), 45.0, Vec2::new(120.0, 0.0));
+            w.step(1.0 / 60.0);
+        }
+        let (smoke, ash, stone) = (mean_x(&w, Material::Smoke) - smoke0, mean_x(&w, Material::Ash) - ash0, mean_x(&w, Material::Stone) - stone0);
+        eprintln!("drift: smoke {smoke:.1}, ash {ash:.1}, stone {stone:.2}");
+        assert!(smoke > 25.0, "smoke goes with the wind ({smoke})");
+        assert!(ash > 3.0, "ash is blown along ({ash})");
+        assert!(stone.abs() < 0.5, "a stone block stays put ({stone})");
+    }
+
+    #[test]
+    fn a_resting_sand_pile_stays_put_with_the_air_on() {
+        let mut w = World::new(100.0, 60.0);
+        w.fill_rect(Vec2::new(30.0, 40.0), Vec2::new(70.0, 60.0), Material::Sand);
+        run(&mut w, 300);
+        let before = w.pos.clone();
+        let ids = w.ids.clone();
+        run(&mut w, 300);
+        let at: std::collections::HashMap<u32, Vec2> = ids.iter().copied().zip(before).collect();
+        let moved = (0..w.len()).map(|i| (w.pos[i] - at[&w.ids[i]]).length()).fold(0.0, f32::max);
+        assert!(moved < 0.5, "the pile is still ({moved})");
+        let wind = w.air.vx.iter().chain(&w.air.vy).map(|v| v.abs()).fold(0.0, f32::max);
+        assert!(wind < 1.0, "and so is the air ({wind})");
+    }
+
+    #[test]
+    fn a_falling_block_pushes_the_air_ahead_of_it() {
+        let mut w = World::new(160.0, 100.0);
+        w.fill_rect(Vec2::new(70.0, 10.0), Vec2::new(90.0, 30.0), Material::Stone);
+        run(&mut w, 20);
+        let below = w.air.velocity_at(Vec2::new(80.0, 55.0));
+        let aside = w.air.velocity_at(Vec2::new(20.0, 55.0));
+        eprintln!("air below the block {below:?}, off to the side {aside:?}");
+        assert!(below.y > 10.0, "the air ahead is pushed down ({below})");
+        assert!(aside.length() < below.y * 0.3, "far less off to the side ({aside})");
+        // And it comes to rest once the block has landed.
+        run(&mut w, 600);
+        let left = w.air.vx.iter().chain(&w.air.vy).map(|v| v.abs()).fold(0.0, f32::max);
+        assert!(left < 2.0, "the air settles ({left})");
+    }
+
+    /// Burn a pool of oil for a while, with an optional sideways wind blown over it each
+    /// frame; returns the flame-weighted mean x of the flame field and the strongest updraft
+    /// in the column above the fire (most negative vertical air speed; y is down).
+    fn oil_fire(wind: f32) -> (f32, f32) {
+        let mut w = World::new(160.0, 100.0);
+        w.add_segment(Vec2::new(60.0, 90.0), Vec2::new(100.0, 90.0), 2.0, Material::Wall);
+        w.fill_rect(Vec2::new(62.0, 85.0), Vec2::new(98.0, 88.0), Material::Oil);
+        w.heat_in(&Area::Rect { a: Vec2::new(60.0, 80.0), b: Vec2::new(100.0, 90.0) }, 400.0);
+        for _ in 0..90 {
+            if wind != 0.0 {
+                w.air.blow(Vec2::new(80.0, 60.0), 40.0, Vec2::new(wind, 0.0));
+            }
+            w.step(1.0 / 60.0);
+        }
+        let f = &w.flame;
+        let (mut sx, mut sw) = (0.0, 0.0);
+        for y in 0..f.ny {
+            for x in 0..f.nx {
+                let v = f.flame[y * f.nx + x];
+                sx += v * (x as f32 + 0.5) * f.cell;
+                sw += v;
+            }
+        }
+        let up = (40..84).step_by(2).map(|y| w.air.velocity_at(Vec2::new(80.0, y as f32)).y).fold(0.0, f32::min);
+        (sx / sw.max(1e-6), up)
+    }
+
+    #[test]
+    fn a_fire_draws_air_up_and_wind_bends_its_flames() {
+        let (calm_x, up) = oil_fire(0.0);
+        let (windy_x, _) = oil_fire(60.0);
+        eprintln!("flames at x {calm_x:.1} calm, {windy_x:.1} in the wind; updraft {up:.1}");
+        assert!(up < -8.0, "hot air rises over the fire ({up})");
+        assert!(windy_x > calm_x + 3.0, "the wind bends the flames ({calm_x} -> {windy_x})");
     }
 }

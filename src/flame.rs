@@ -54,6 +54,8 @@ pub struct Flame {
     scratch: [Vec<f32>; 4],
     /// Whether anything is going on (a quiet field is skipped).
     pub active: bool,
+    /// The busy box of the last step (see `busy_box`).
+    last_box: Option<(usize, usize, usize, usize)>,
 }
 
 impl Flame {
@@ -73,6 +75,7 @@ impl Flame {
             solid: vec![false; n],
             scratch: std::array::from_fn(|_| vec![0.0; n]),
             active: false,
+            last_box: None,
         }
     }
 
@@ -81,6 +84,7 @@ impl Flame {
             v.iter_mut().for_each(|x| *x = 0.0);
         }
         self.active = false;
+        self.last_box = None;
     }
 
     #[inline]
@@ -129,6 +133,30 @@ impl Flame {
             self.heat[i] += (heat - self.heat[i]) * 0.25;
             self.active = true;
         }
+    }
+
+    /// Take up the wind (the coarse air, see air.rs) where the flames are: each cell holding
+    /// heat, flame or smoke moves share `k` of the way towards `wind` at its centre. (Only
+    /// those: nudging the empty air too would keep it moving, and the busy box would grow to
+    /// cover every breeze in the world.)
+    pub fn follow(&mut self, wind: impl Fn(Vec2) -> Vec2 + Sync, k: f32) {
+        let Some((x0, x1, y0, y1)) = self.last_box else { return };
+        let (nx, h) = (self.nx, self.cell);
+        let (solid, heat, flame, smoke) = (&self.solid, &self.heat, &self.flame, &self.smoke);
+        self.vx.par_chunks_mut(nx).zip(self.vy.par_chunks_mut(nx)).enumerate().for_each(|(y, (rx, ry))| {
+            if y <= y0 || y >= y1 {
+                return;
+            }
+            for x in x0 + 1..x1 {
+                let i = y * nx + x;
+                if solid[i] || (heat[i] < 1.0 && flame[i] < 0.005 && smoke[i] < 0.002) {
+                    continue;
+                }
+                let w = wind(Vec2::new((x as f32 + 0.5) * h, (y as f32 + 0.5) * h));
+                rx[x] += (w.x - rx[x]) * k;
+                ry[x] += (w.y - ry[x]) * k;
+            }
+        });
     }
 
     /// Air temperature above ambient at a world point (bilinear).
@@ -195,6 +223,7 @@ impl Flame {
             self.clear();
             return;
         };
+        self.last_box = Some(bx);
         let (x0, x1, y0, y1) = bx;
         let (nx, h) = (self.nx, self.cell);
         // Cells on the edge of the box (or the world) act as still walls.
