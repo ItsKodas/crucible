@@ -279,6 +279,7 @@ void main() {
 /// channel, where each lava particle stamped its own random tone, so they flow with the lava.
 const LAVA_FRAG: &str = r#"
 uniform sampler2D Extra;
+uniform sampler2D Glassy;
 
 void main() {
     vec4 f = texture2D(Texture, uv);
@@ -289,11 +290,62 @@ void main() {
     float flow = clamp(texture2D(Extra, uv).g / max(l, 0.001), 0.0, 1.0);
     flow = smoothstep(0.2, 0.8, flow);
     float rim = 1.0 - smoothstep(T, T + 0.3, l);
-    float heat = clamp(hot * (0.7 + 0.6 * flow) - rim * 0.35, 0.0, 1.0);
+    float heat = clamp(hot * (0.55 + 0.5 * flow) - rim * 0.35, 0.0, 1.0);
     vec3 col = mix(vec3(0.16, 0.05, 0.03), vec3(0.85, 0.20, 0.03), smoothstep(0.0, 0.45, heat));
     col = mix(col, vec3(1.0, 0.72, 0.22), smoothstep(0.45, 0.85, heat));
     col = mix(col, vec3(1.0, 0.97, 0.75), smoothstep(0.85, 1.0, heat));
-    gl_FragColor = vec4(col, body);
+    // Molten glass (fourth field, blue): brighter, more golden, and slightly see-through.
+    float glass = clamp(texture2D(Glassy, uv).b / max(l, 0.001), 0.0, 1.0);
+    vec3 gcol = mix(vec3(0.75, 0.32, 0.06), vec3(1.0, 0.80, 0.30), smoothstep(0.0, 0.6, heat));
+    gcol = mix(gcol, vec3(1.0, 0.97, 0.80), smoothstep(0.6, 1.0, heat));
+    col = mix(col, gcol, glass);
+    gl_FragColor = vec4(col, body * mix(1.0, 0.85, glass));
+}
+"#;
+
+/// Stone that moves (rock bodies and rubble): grey-brown rock whose grain comes from the
+/// detail buffer, so the texture travels with the stone, unlike the fixed pattern of walls.
+/// Fourth field: red = stone.
+const ROCK_FRAG: &str = r#"
+uniform sampler2D Detail;
+
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    float k = f.r;
+    float body = smoothstep(T - 0.04, T + 0.04, k);
+    if (body <= 0.001) discard;
+    vec4 d = texture2D(Detail, uv);
+    float grain = d.a > 0.02 ? clamp(d.r / d.a, 0.0, 1.0) : 0.5;
+    float broad = d.a > 0.02 ? clamp(d.g / d.a, 0.0, 1.0) : 0.5;
+    vec3 col = mix(vec3(0.30, 0.27, 0.25), vec3(0.52, 0.48, 0.44), 0.3 + 0.5 * broad);
+    col *= mix(0.75, 1.2, grain);
+    vec2 g = gradient(0);
+    float gl = length(g);
+    float edge = 1.0 - smoothstep(T, T + 0.45, k);
+    float lit = gl > 1e-5 ? dot(-g / gl, normalize(vec2(-1.0, -1.0))) : 0.0;
+    col *= 1.0 + 0.4 * lit * edge;
+    gl_FragColor = vec4(min(col, vec3(1.0)), body);
+}
+"#;
+
+/// Glass: clear with a faint green tint, bright edges and a soft sheen, so what is behind it
+/// shows through. Fourth field: green = glass.
+const GLASS_FRAG: &str = r#"
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    float k = f.g;
+    float body = smoothstep(T - 0.03, T + 0.03, k);
+    if (body <= 0.001) discard;
+    vec2 g = gradient(1);
+    float gl = length(g);
+    float rim = 1.0 - smoothstep(T, T + 0.3, k);
+    float lit = gl > 1e-5 ? dot(-g / gl, normalize(vec2(-0.5, -1.0))) : 0.0;
+    vec2 wp = world_pos();
+    float sheen = vnoise(wp * 0.15 + vec2(wp.y * 0.05, 0.0)) * 0.12;
+    vec3 col = vec3(0.62, 0.82, 0.78);
+    col += vec3(0.9, 1.0, 0.95) * (rim * (0.35 + 0.5 * max(lit, 0.0)) + sheen);
+    float alpha = mix(0.5, 0.92, rim) + sheen;
+    gl_FragColor = vec4(min(col, vec3(1.0)), clamp(alpha, 0.0, 1.0) * body);
 }
 "#;
 
@@ -323,15 +375,21 @@ void main() {
 
 /// Splat sizes for the second field (multiples of the diameter).
 const ICE_SPLAT: f32 = 2.6;
+/// Fourth field: stone and glass.
+const ROCK_SPLAT: f32 = 2.7;
+const GLASS_SPLAT: f32 = 2.6;
 const SNOW_SPLAT: f32 = 2.4;
 const LAVA_SPLAT: f32 = 2.8;
+/// Fourth field: stone and glass.
+
 const STEAM_SPLAT: f32 = 5.5;
 /// The glow halo is much wider than the particle.
 const GLOW_SPLAT: f32 = 5.0;
 
-/// How strongly a particle glows at temperature `t` (deg C): from dull red heat at ~450.
+/// How strongly a particle glows at temperature `t` (deg C): from dull red heat at ~500 to
+/// white heat at 2500, so lava about to set (1100-1300) is a deep orange.
 fn glow(t: f32) -> f32 {
-    ((t - 450.0) / 1500.0).clamp(0.0, 1.0)
+    ((t - 500.0) / 2000.0).clamp(0.0, 1.0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -355,6 +413,8 @@ pub struct Renderer {
     ice_mat: Shader,
     snow_mat: Shader,
     lava_mat: Shader,
+    rock_mat: Shader,
+    glass_mat: Shader,
     steam_mat: Shader,
     glow_mat: Shader,
     field: Option<(RenderTarget, u32, u32)>,
@@ -362,6 +422,8 @@ pub struct Renderer {
     field2: Option<(RenderTarget, u32, u32)>,
     /// Third field: red = snow, green/blue = lava/steam particle tones (weighted).
     field3: Option<(RenderTarget, u32, u32)>,
+    /// Fourth field: red = stone, green = glass, blue = molten glass (weighted like lava).
+    field4: Option<(RenderTarget, u32, u32)>,
     detail: Option<(RenderTarget, u32, u32)>,
     pub style: Style,
 }
@@ -501,12 +563,15 @@ impl Renderer {
             sand_mat: material(&format!("{COMMON}{SAND_FRAG}"), over, uniforms(), &["Detail"]),
             ice_mat: material(&format!("{COMMON}{ICE_FRAG}"), over, uniforms(), &[]),
             snow_mat: material(&format!("{COMMON}{SNOW_FRAG}"), over, uniforms(), &["Detail"]),
-            lava_mat: material(&format!("{COMMON}{LAVA_FRAG}"), over, uniforms(), &["Extra"]),
+            lava_mat: material(&format!("{COMMON}{LAVA_FRAG}"), over, uniforms(), &["Extra", "Glassy"]),
+            rock_mat: material(&format!("{COMMON}{ROCK_FRAG}"), over, uniforms(), &["Detail"]),
+            glass_mat: material(&format!("{COMMON}{GLASS_FRAG}"), over, uniforms(), &[]),
             steam_mat: material(&format!("{COMMON}{STEAM_FRAG}"), over, uniforms(), &["Extra"]),
             glow_mat: material(&format!("{COMMON}{GLOW_FRAG}"), glow_blend, uniforms(), &[]),
             field: None,
             field2: None,
             field3: None,
+            field4: None,
             detail: None,
             style: Style::Smooth,
         }
@@ -558,6 +623,13 @@ impl Renderer {
                 }
                 Material::Wall => stamp(WALL_SPLAT, Color::new(0.0, k, 0.0, 0.0), p),
                 Material::Sand => stamp(SAND_SPLAT, Color::new(0.0, 0.0, k, 0.0), p),
+                // Glass grit turns sandy as it wears (see `wear_loose`).
+                Material::Glass => {
+                    let w = world.wear(i);
+                    if w > 0.0 {
+                        stamp(SAND_SPLAT, Color::new(0.0, 0.0, k * w, 0.0), p);
+                    }
+                }
                 _ => {}
             }
         }
@@ -575,7 +647,7 @@ impl Renderer {
             let hot = glow(world.temp[i]);
             match world.mat[i] {
                 Material::Ice if !snow[i] => stamp(ICE_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
-                Material::Lava => stamp(LAVA_SPLAT, Color::new(0.0, k, 0.0, k * hot), p),
+                Material::Lava | Material::MoltenGlass => stamp(LAVA_SPLAT, Color::new(0.0, k, 0.0, k * hot), p),
                 Material::Steam => stamp(STEAM_SPLAT, Color::new(0.0, 0.0, 0.6 * k, 0.0), p),
                 _ => {}
             }
@@ -595,8 +667,23 @@ impl Renderer {
             match world.mat[i] {
                 _ if snow[i] => stamp(SNOW_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
                 // Each lava and steam particle's own tone, for textures that move with them.
-                Material::Lava => stamp(LAVA_SPLAT, Color::new(0.0, k * t, 0.0, 0.0), p),
+                Material::Lava | Material::MoltenGlass => stamp(LAVA_SPLAT, Color::new(0.0, k * t, 0.0, 0.0), p),
                 Material::Steam => stamp(STEAM_SPLAT, Color::new(0.0, 0.0, 0.6 * k * t, 0.0), p),
+                _ => {}
+            }
+        }
+        gl_use_default_material();
+
+        let rt4 = ensure_target(&mut self.field4, fw, fh);
+        set_camera(&world_cam(&rt4));
+        clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+        gl_use_material(&self.splat_mat);
+        for i in 0..world.len() {
+            let p = vec2(world.pos[i].x, world.pos[i].y);
+            match world.mat[i] {
+                Material::Stone => stamp(ROCK_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
+                Material::Glass => stamp(GLASS_SPLAT, Color::new(0.0, k * (1.0 - world.wear(i)), 0.0, 0.0), p),
+                Material::MoltenGlass => stamp(LAVA_SPLAT, Color::new(0.0, 0.0, k, 0.0), p),
                 _ => {}
             }
         }
@@ -609,7 +696,8 @@ impl Renderer {
         gl_use_material(&self.detail_mat);
         let ds = DETAIL_SIZE * DIAMETER;
         for i in 0..world.len() {
-            if world.mat[i] != Material::Sand && !snow[i] {
+            let sandy = world.mat[i] == Material::Glass && world.wear(i) > 0.0;
+            if !matches!(world.mat[i], Material::Sand | Material::Stone) && !snow[i] && !sandy {
                 continue;
             }
             let p = world.pos[i];
@@ -645,11 +733,15 @@ impl Renderer {
         composite(&self.stone_mat, &rt);
         self.sand_mat.set_texture("Detail", detail.texture.clone());
         composite(&self.sand_mat, &rt);
+        self.rock_mat.set_texture("Detail", detail.texture.clone());
+        composite(&self.rock_mat, &rt4);
         self.snow_mat.set_texture("Detail", detail.texture.clone());
         composite(&self.snow_mat, &rt3);
         composite(&self.ice_mat, &rt2);
+        composite(&self.glass_mat, &rt4);
         draw_cracks(world, ox, oy, scale);
         self.lava_mat.set_texture("Extra", rt3.texture.clone());
+        self.lava_mat.set_texture("Glassy", rt4.texture.clone());
         composite(&self.lava_mat, &rt2);
         composite(&self.water_mat, &rt);
         self.steam_mat.set_texture("Extra", rt3.texture.clone());
@@ -662,8 +754,13 @@ impl Renderer {
 /// whiter than the clear ice around it).
 fn draw_cracks(world: &World, ox: f32, oy: f32, scale: f32) {
     let width = (0.14 * DIAMETER * scale).max(1.0);
-    let color = Color::new(0.90, 0.96, 1.0, 0.85);
-    for (a, b) in world.crack_faces() {
+    for (a, b, m) in world.crack_faces() {
+        // Ice and glass crack white; a crack in stone is a dark seam.
+        let color = match m {
+            Material::Stone => Color::new(0.08, 0.08, 0.09, 0.8),
+            Material::Glass => Color::new(0.95, 1.0, 0.98, 0.9),
+            _ => Color::new(0.90, 0.96, 1.0, 0.85),
+        };
         draw_line(ox + a.x * scale, oy + a.y * scale, ox + b.x * scale, oy + b.y * scale, width, color);
     }
 }

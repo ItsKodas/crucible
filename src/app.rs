@@ -102,6 +102,8 @@ pub async fn run() {
             Some("steam") => scene::steam_ramp(&mut world),
             Some("beam") => scene::ice_beam(&mut world),
             Some("snow") => scene::ice_on_snow(&mut world),
+            Some("stone") => scene::stone(&mut world),
+            Some("glass") => scene::glass(&mut world),
             _ => {}
         }
     }
@@ -112,18 +114,21 @@ pub async fn run() {
         let view = View::fit(&world);
 
         // --- Input -------------------------------------------------------------------
+        // 1-9 paint each material in turn; H heats, F freezes (cools).
         let number_keys = [
-            KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4,
-            KeyCode::Key5, KeyCode::Key6, KeyCode::Key7, KeyCode::Key8,
+            KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5,
+            KeyCode::Key6, KeyCode::Key7, KeyCode::Key8, KeyCode::Key9,
         ];
         for (k, key) in number_keys.iter().enumerate() {
             if is_key_pressed(*key) {
-                tool = match k {
-                    6 => Tool::Heat,
-                    7 => Tool::Cool,
-                    _ => Tool::Paint(Material::ALL[k]),
-                };
+                tool = Tool::Paint(Material::ALL[k]);
             }
+        }
+        if is_key_pressed(KeyCode::H) {
+            tool = Tool::Heat;
+        }
+        if is_key_pressed(KeyCode::F) {
+            tool = Tool::Cool;
         }
         if is_key_pressed(KeyCode::Space) {
             paused = !paused;
@@ -266,7 +271,7 @@ pub async fn run() {
                 world.params.substeps,
                 if paused { "   PAUSED ('.' to step)" } else { "" }
             ),
-            "1 sand  2 water  3 wall  4 ice  5 steam  6 lava  7 heat  8 cool".to_owned(),
+            "1 sand  2 water  3 wall  4 ice  5 steam  6 lava  7 stone  8 glass  9 molten glass  H heat  F freeze".to_owned(),
             "LMB use tool   RMB erase   Shift+LMB / MMB fling   Space pause   R reset   C clear   V look   T heat   S stress".to_owned(),
         ];
         draw_rectangle(8.0, 8.0, 860.0, 22.0 * lines.len() as f32 + 10.0, Color::new(0.0, 0.0, 0.0, 0.55));

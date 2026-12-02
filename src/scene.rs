@@ -35,6 +35,45 @@ pub fn ice_on_snow(w: &mut World) {
     w.fill_rect(Vec2::new(110.0, 40.0), Vec2::new(200.0, 80.0), Material::Ice);
 }
 
+/// Stone: a pool of lava cooling into rock on the left, and a stone block dropped from high up
+/// on the right, to watch it break into chunks and rubble.
+pub fn stone(w: &mut World) {
+    w.clear();
+    let first = w.len();
+    w.fill_rect(Vec2::new(40.0, WORLD_H - 30.0), Vec2::new(130.0, WORLD_H), Material::Lava);
+    for t in &mut w.temp[first..] {
+        *t = 1300.0;
+    }
+    w.fill_rect(Vec2::new(200.0, 10.0), Vec2::new(240.0, 35.0), Material::Stone);
+}
+
+/// Glass: sand hot enough to melt into molten glass on the left (it sets into glass as it
+/// cools), and a glass pane dropped on the right.
+pub fn glass(w: &mut World) {
+    w.clear();
+    let first = w.len();
+    w.fill_rect(Vec2::new(40.0, WORLD_H - 25.0), Vec2::new(120.0, WORLD_H), Material::Sand);
+    for t in &mut w.temp[first..] {
+        *t = 1750.0;
+    }
+    tilted_pane(w, Vec2::new(225.0, 50.0), 70.0, 6.0, 0.35, Material::Glass);
+}
+
+/// A rectangle of `m`, `len` by `thick`, centred on `c` and tilted by `angle` radians, so a
+/// drop lands on a corner first. Bondable materials are bonded into one body.
+pub fn tilted_pane(w: &mut World, c: Vec2, len: f32, thick: f32, angle: f32, m: Material) {
+    let first = w.len();
+    let half = Vec2::new(len, thick) * 0.5;
+    let (s, k) = angle.sin_cos();
+    for p in World::lattice_points_pub(c - half, c + half) {
+        let d = p - c;
+        w.add(c + Vec2::new(k * d.x - s * d.y, s * d.x + k * d.y), m, Vec2::ZERO);
+    }
+    if m.is_bondable() {
+        w.bond_new(first);
+    }
+}
+
 /// A long ice bar resting on two stone pillars, with a block of sand about to drop onto it.
 pub fn ice_beam(w: &mut World) {
     w.clear();
@@ -132,6 +171,19 @@ pub fn color(m: Material, tint: f32, speed: f32, temp: f32) -> [f32; 3] {
         Material::Wall => {
             let k = 0.88 + 0.12 * tint;
             [0.46 * k, 0.48 * k, 0.52 * k]
+        }
+        Material::Stone => {
+            let k = 0.75 + 0.25 * tint;
+            [0.42 * k, 0.38 * k, 0.35 * k]
+        }
+        Material::Glass => {
+            let k = 0.92 + 0.08 * tint;
+            [0.70 * k, 0.90 * k, 0.85 * k]
+        }
+        Material::MoltenGlass => {
+            // Brighter and more yellow than lava at the same heat.
+            let glow = ((temp - 1400.0) / 600.0).clamp(0.0, 1.0);
+            [0.85 + 0.15 * glow, 0.40 + 0.50 * glow, 0.10 + 0.40 * glow * glow]
         }
     }
 }

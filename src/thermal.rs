@@ -7,15 +7,19 @@
 //! opposite, so heat is conserved apart from the slow exchange with the air at exposed
 //! surfaces.
 //!
-//! Phase changes (each with a small gap so they don't flicker back and forth):
-//!   water -> ice below 0 deg C, but only where ice can start: next to existing ice, a cold
-//!            solid or the box wall, or anywhere below -10 deg C. Ice therefore grows inward
-//!            from cold surfaces and seed crystals as a freezing front, and new ice bonds to
-//!            the ice it grew from (see rigid.rs).
+//! Phase changes come from each material's table entry (`MaterialProps::melt` / `freeze`):
+//! above its melting point a material becomes its molten (or gaseous) form, below its
+//! freezing point its solid (or liquid) form. Each pair has a gap so nothing flickers:
+//!   water -> ice below 0 deg C, but only where ice can start (`seeded`): next to a solid or
+//!            the box wall, or anywhere below -10 deg C. Ice therefore grows inward from cold
+//!            surfaces and seed crystals as a freezing front.
 //!   ice   -> water once it has absorbed its latent heat (it holds at 0 deg C meanwhile)
 //!   water -> steam above 100 deg C,   steam -> water below 90 deg C
-//!   sand  -> lava above 1700 deg C,   lava  -> sand below 1400 deg C
-
+//!   sand  -> molten glass above 1700, molten glass -> glass below 1400, glass -> molten
+//!            glass above 1500
+//!   lava  -> stone below 1100,        stone -> lava above 1200
+//! Anything that sets into a bondable solid (ice, stone, glass) bonds to the same solid it
+//! touches (see rigid.rs), and bonds go when a particle changes material.
 use crate::sim::{
     AMBIENT_TEMP, DIAMETER, MAX_NEIGHBORS, Material, NEIGHBOR_CHUNK, RADIUS, WATER_H, World,
 };
@@ -23,16 +27,21 @@ use rayon::prelude::*;
 
 /// Heat conduction is integrated in this many small steps per frame, for stability.
 const HEAT_STEPS: usize = 8;
-/// Latent heat of melting, in degrees of the ice's own heat capacity. While melting, ice
-/// stays at 0 deg C for heat flow, but the heat it takes in still raises its stored
-/// temperature; it only turns to water once that reaches this many degrees. So an iceberg
-/// in warm water or air lasts, instead of melting as soon as it touches 0 deg C.
-const ICE_LATENT: f32 = 60.0;
+/// A liquid that freezes from a seed (water) freezes anywhere once this far below its
+/// freezing point.
+const SEED_FREE_COLD: f32 = 10.0;
 
-/// The temperature a particle shows to its neighbours (melting ice holds at 0 deg C).
+/// The temperature a particle shows to its neighbours. A melting solid with latent heat
+/// (ice) holds at its melting point while it takes the heat in, though the heat it takes in
+/// still raises its stored temperature; it only melts once that reaches the latent heat. So an
+/// iceberg in warm water or air lasts, instead of melting as soon as it touches 0 deg C.
 #[inline]
 fn felt(m: Material, t: f32) -> f32 {
-    if m == Material::Ice { t.min(0.0) } else { t }
+    let p = m.props();
+    match p.melt {
+        Some(melt) if p.latent > 0.0 => t.min(melt.at),
+        _ => t,
+    }
 }
 
 /// A neighbour this close counts as touching, for nucleating ice.
@@ -90,49 +99,52 @@ impl World {
         let before = self.mat.clone();
         let (lo, hi) = (RADIUS + 0.6, (self.width - RADIUS - 0.6, self.height - RADIUS - 0.6));
         let touch2 = TOUCH * TOUCH;
-        let mut frozen = Vec::new();
-        let mut melted = false;
+        let mut set = Vec::new();
+        let mut unset = false;
         for i in 0..n {
             let t = self.temp[i];
-            let next = match before[i] {
-                Material::Water if t < 0.0 => {
-                    let p = self.pos[i];
-                    let at_box = p.x < lo || p.y < lo || p.x > hi.0 || p.y > hi.1;
+            let m = before[i];
+            let p = m.props();
+            let next = if let Some(melt) = p.melt.filter(|ph| t > ph.at + p.latent) {
+                // Any stored latent heat went into melting: it starts just above the point.
+                if p.latent > 0.0 {
+                    self.temp[i] = melt.at + 0.5;
+                }
+                melt.to
+            } else if let Some(freeze) = p.freeze.filter(|ph| t < ph.at) {
+                if p.seeded && t >= freeze.at - SEED_FREE_COLD {
+                    let x = self.pos[i];
+                    let at_box = x.x < lo || x.y < lo || x.x > hi.0 || x.y > hi.1;
                     let list = &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize];
-                    let seeded = list.iter().any(|&j| {
+                    let touches_solid = list.iter().any(|&j| {
                         let j = j as usize;
-                        matches!(before[j], Material::Ice | Material::Wall | Material::Sand)
-                            && self.pos[j].distance_squared(p) < touch2
+                        !before[j].is_fluid() && !before[j].is_gas() && self.pos[j].distance_squared(x) < touch2
                     });
-                    if t < -10.0 || at_box || seeded {
-                        Material::Ice
-                    } else {
+                    if !at_box && !touches_solid {
                         continue;
                     }
                 }
-                Material::Ice if t > ICE_LATENT => Material::Water,
-                Material::Water if t > 100.0 => Material::Steam,
-                Material::Steam if t < 90.0 => Material::Water,
-                Material::Sand if t > 1700.0 => Material::Lava,
-                Material::Lava if t < 1400.0 => Material::Sand,
-                _ => continue,
+                freeze.to
+            } else {
+                continue;
             };
-            if before[i] == Material::Ice {
-                melted = true;
-                // The stored latent heat went into melting; the new water is just above 0.
-                self.temp[i] = 0.5;
+            if m.is_bondable() {
+                unset = true;
             }
-            if next == Material::Ice {
-                frozen.push(i);
+            if next.is_bondable() {
+                set.push(i);
             }
             self.mat[i] = next;
             self.still[i] = 0;
+            if let Some(p) = self.progress.get_mut(i) {
+                *p = 0.0;
+            }
         }
-        if melted {
-            self.drop_melted_bonds();
+        if unset {
+            self.drop_stale_bonds();
         }
-        if !frozen.is_empty() {
-            self.bond_frozen(&frozen);
+        if !set.is_empty() {
+            self.bond_set(&set);
         }
     }
 }

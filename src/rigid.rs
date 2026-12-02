@@ -47,6 +47,9 @@ const SINTER_SPEED: f32 = 3.0;
 const SINTER_TOUCHING: u32 = 5;
 const SINTER_RANGE: f32 = 1.1;
 
+/// Glass grit is worn into sand after rubbing along this far (world units, ~diameters).
+const WEAR_TRAVEL: f32 = 60.0;
+
 /// Ice particles closer than this (in diameters) count as touching, for cracks.
 const CRACK_TOUCH: f32 = 1.15;
 
@@ -99,11 +102,11 @@ pub struct Bodies {
 }
 
 impl Bodies {
-    /// True if particle `i` (of material `m`) is loose ice: not in a body of at least
-    /// `MIN_SOLID` particles. Loose ice behaves and looks like snow.
+    /// True if particle `i` (of material `m`) is a loose bit of a bondable material: not in a
+    /// body of at least `MIN_SOLID` particles. Loose ice is snow, loose stone is rubble.
     #[inline]
-    pub fn is_snow(&self, i: usize, m: Material) -> bool {
-        if m != Material::Ice {
+    pub fn is_loose(&self, i: usize, m: Material) -> bool {
+        if !m.is_bondable() {
             return false;
         }
         match self.body_of.get(i) {
@@ -153,21 +156,23 @@ impl World {
         self.bodies_dirty = true;
     }
 
-    /// Bond freshly added ice particles (indices from `first` on) to every ice particle they
-    /// touch, old or new. Used when ice is painted.
-    pub(crate) fn bond_new_ice(&mut self, first: usize) {
+    /// Bond freshly added particles of bondable materials (indices from `first` on) to every
+    /// particle of the same material they touch, old or new. Used when ice, stone or glass
+    /// is painted.
+    pub fn bond_new(&mut self, first: usize) {
         self.grid.build(&self.pos);
         self.grid_valid = true;
         let r2 = BOND_RANGE * BOND_RANGE;
         let mut fresh = Vec::new();
         for i in first..self.len() {
-            if self.mat[i] != Material::Ice {
+            let m = self.mat[i];
+            if !m.is_bondable() {
                 continue;
             }
             let pi = self.pos[i];
             self.grid.for_each_near(pi, |j| {
                 // Pairs of new particles are bonded once, from the lower index.
-                if j == i || self.mat[j] != Material::Ice || (j >= first && j < i) {
+                if j == i || self.mat[j] != m || (j >= first && j < i) {
                     return;
                 }
                 let d2 = pi.distance_squared(self.pos[j]);
@@ -181,9 +186,10 @@ impl World {
         self.bodies_dirty = true;
     }
 
-    /// Bond particles that just froze to the ice around them, using the current neighbour
-    /// lists. `frozen` must be sorted.
-    pub(crate) fn bond_frozen(&mut self, frozen: &[usize]) {
+    /// Bond particles that just set into a bondable solid (water freezing to ice, lava to
+    /// stone, molten glass to glass) to the same solid around them, using the current
+    /// neighbour lists. `frozen` must be sorted.
+    pub(crate) fn bond_set(&mut self, frozen: &[usize]) {
         let r2 = BOND_RANGE * BOND_RANGE;
         let mut is_new = vec![false; self.len()];
         for &i in frozen {
@@ -193,7 +199,7 @@ impl World {
             let list = &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize];
             for &j in list {
                 let j = j as usize;
-                if self.mat[j] != Material::Ice || (is_new[j] && j < i) {
+                if self.mat[j] != self.mat[i] || (is_new[j] && j < i) {
                     continue;
                 }
                 let d2 = self.pos[i].distance_squared(self.pos[j]);
@@ -260,7 +266,7 @@ impl World {
     /// and ready snow it touches. Runs once per frame on the last substep's neighbour lists.
     pub(crate) fn sinter_snow(&mut self, dt: f32) {
         let n = self.len();
-        if n == 0 || self.neighbor_count.len() != n || self.packed.len() != n || self.bodies.body_of.len() != n {
+        if n == 0 || self.neighbor_count.len() != n || self.progress.len() != n || self.bodies.body_of.len() != n {
             return;
         }
         if !self.mat.iter().any(|&m| m == Material::Ice) {
@@ -271,8 +277,12 @@ impl World {
         let (pos, vel, mat, temp, bodies) = (&self.pos, &self.vel, &self.mat, &self.temp, &self.bodies);
         let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
         let rate = dt / SINTER_TIME;
-        self.packed.par_iter_mut().enumerate().with_min_len(crate::sim::CHEAP_CHUNK).for_each(|(i, packed)| {
-            if mat[i] != Material::Ice || !bodies.is_snow(i, Material::Ice) {
+        self.progress.par_iter_mut().enumerate().with_min_len(crate::sim::CHEAP_CHUNK).for_each(|(i, packed)| {
+            // Only snow sinters; other materials' progress (glass grit's wear) is left alone.
+            if mat[i] != Material::Ice {
+                return;
+            }
+            if !bodies.is_loose(i, Material::Ice) {
                 *packed = 0.0;
                 return;
             }
@@ -281,7 +291,7 @@ impl World {
                 let j = j as usize;
                 if mat[j] == Material::Ice && pos[i].distance_squared(pos[j]) < touch2 {
                     touching += 1;
-                    if !bodies.is_snow(j, Material::Ice) {
+                    if !bodies.is_loose(j, Material::Ice) {
                         solid += 1;
                     }
                 }
@@ -298,7 +308,7 @@ impl World {
             *packed = if speed > 0.0 { (*packed + rate * speed).min(1.0) } else { (*packed - rate).max(0.0) };
         });
 
-        let ready: Vec<usize> = (0..n).filter(|&i| self.packed[i] >= 1.0).collect();
+        let ready: Vec<usize> = (0..n).filter(|&i| self.progress[i] >= 1.0).collect();
         if ready.is_empty() {
             return;
         }
@@ -315,7 +325,7 @@ impl World {
                 if self.mat[j] != Material::Ice || self.pos[i].distance_squared(self.pos[j]) >= bond2 {
                     continue;
                 }
-                let j_ready = self.packed[j] >= 1.0;
+                let j_ready = self.progress[j] >= 1.0;
                 let j_body = self.bodies.body_of[j] != u32::MAX;
                 // Ready pairs are bonded once, from the lower index.
                 if (j_ready && j > i) || (!j_ready && !j_body) {
@@ -331,17 +341,130 @@ impl World {
             return;
         }
         for &i in &ready {
-            self.packed[i] = 0.0;
+            self.progress[i] = 0.0;
             self.rebase.push(i as u32);
         }
         self.bonds.extend(fresh);
         self.bodies_dirty = true;
     }
 
-    /// Drop every bond that has a particle which is no longer ice (it melted).
-    pub(crate) fn drop_melted_bonds(&mut self) {
+    /// Hot solids weld: a stone or glass particle still above its `soft_above` temperature
+    /// bonds to every touching particle of its own material it isn't bonded to yet. Lava and
+    /// molten glass set in patches here and there; without welding, patches that grew into
+    /// each other stayed separate pieces with a seam (drawn as a crack) between them.
+    pub(crate) fn weld_hot(&mut self) {
+        let n = self.len();
+        if n == 0 || self.neighbor_count.len() != n {
+            return;
+        }
+        let soft = |i: usize| self.mat[i].is_bondable() && self.temp[i] > self.mat[i].props().soft_above;
+        if !(0..n).any(soft) {
+            return;
+        }
+        let pairs = self.bonded_pairs();
+        let r2 = BOND_RANGE * BOND_RANGE;
+        let fresh: Vec<(usize, usize, f32)> = (0..n)
+            .into_par_iter()
+            .with_min_len(crate::sim::CHEAP_CHUNK)
+            .flat_map_iter(|i| {
+                let mut out = Vec::new();
+                if soft(i) {
+                    for &j in &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize] {
+                        let j = j as usize;
+                        // Each pair once: from the lower index, or from the hot one if only one is.
+                        if j >= n || self.mat[j] != self.mat[i] || (j < i && soft(j)) {
+                            continue;
+                        }
+                        let d2 = self.pos[i].distance_squared(self.pos[j]);
+                        if d2 < r2 && pairs.binary_search(&(i.min(j) as u32, i.max(j) as u32)).is_err() {
+                            out.push((i, j, d2.sqrt()));
+                        }
+                    }
+                }
+                out.into_iter()
+            })
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        for &(i, j, d) in &fresh {
+            self.bonds.push(Bond::new(i, j, d));
+            self.rebase.push(i as u32);
+            self.rebase.push(j as u32);
+        }
+        self.bodies_dirty = true;
+    }
+
+    /// Bits of a broken body too small to be a solid piece (glass grit) wear down into their
+    /// material's `loose_to` form (sand) as they rub against things: wear (kept in `progress`)
+    /// grows with how far a bit travels while touching something, and once it is worn through
+    /// the bit becomes that material. Grit at rest or falling through the air doesn't wear.
+    /// Hot bits (above `soft_above`) and bits touching the liquid they are setting from are
+    /// left alone: the first drops of molten glass to set have no glass to bond to yet, and
+    /// the glass that sets next to them bonds them in.
+    pub(crate) fn wear_loose(&mut self, dt: f32) {
+        let n = self.len();
+        if n == 0 || self.neighbor_count.len() != n || self.bodies.body_of.len() != n || self.progress.len() != n {
+            return;
+        }
+        let touch2 = (CRACK_TOUCH * DIAMETER).powi(2);
+        let (pos, vel, mat, temp, bodies) = (&self.pos, &self.vel, &self.mat, &self.temp, &self.bodies);
+        let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
+        self.progress.par_iter_mut().enumerate().with_min_len(crate::sim::CHEAP_CHUNK).for_each(|(i, wear)| {
+            let m = mat[i];
+            if m.props().loose_to.is_none() {
+                return;
+            }
+            if !bodies.is_loose(i, m) {
+                *wear = 0.0;
+                return;
+            }
+            if temp[i] > m.props().soft_above {
+                return;
+            }
+            let (mut touching, mut setting) = (false, false);
+            for &j in &nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize] {
+                let j = j as usize;
+                if pos[i].distance_squared(pos[j]) < touch2 {
+                    touching = true;
+                    setting |= mat[j].props().freeze.is_some_and(|f| f.to == m);
+                }
+            }
+            if touching && !setting {
+                *wear = (*wear + vel[i].length() * dt / WEAR_TRAVEL).min(1.0);
+            }
+        });
+        let worn: Vec<usize> = (0..n)
+            .filter(|&i| self.progress[i] >= 1.0 && self.mat[i].props().loose_to.is_some())
+            .collect();
+        if worn.is_empty() {
+            return;
+        }
+        for i in worn {
+            self.mat[i] = self.mat[i].props().loose_to.unwrap();
+            self.progress[i] = 0.0;
+            self.still[i] = 0;
+        }
+        self.drop_stale_bonds();
+        self.rebuild_bodies();
+    }
+
+    /// How wear has gone for a loose bit (0 = fresh, 1 = worn through), for drawing.
+    pub fn wear(&self, i: usize) -> f32 {
+        if self.mat[i].props().loose_to.is_some() && self.bodies.is_loose(i, self.mat[i]) {
+            self.progress.get(i).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+    /// Drop every bond whose particles are no longer the same bondable material (one melted,
+    /// or a fragment turned into something else).
+    pub(crate) fn drop_stale_bonds(&mut self) {
         let mat = &self.mat;
-        self.bonds.retain(|b| mat[b.a as usize] == Material::Ice && mat[b.b as usize] == Material::Ice);
+        self.bonds.retain(|b| {
+            let (ma, mb) = (mat[b.a as usize], mat[b.b as usize]);
+            ma == mb && ma.is_bondable()
+        });
         self.bodies_dirty = true;
     }
 
@@ -481,8 +604,8 @@ impl World {
     /// counted as force (a beam set down on two pillars read as ten times its weight).
     /// Called after `rigidify_velocities`, before friction.
     pub(crate) fn commit_outside_push(&mut self, h: f32) {
-        let g = self.params.gravity * Material::Ice.props().gravity_scale;
-        let (members, vel, v_start) = (&self.bodies.members, &self.vel, &self.v_start);
+        let gravity = self.params.gravity;
+        let (members, vel, v_start, mat) = (&self.bodies.members, &self.vel, &self.v_start, &self.mat);
         let push = &self.sub_push;
         let outside = SharedSlice::new(&mut self.outside);
         self.bodies.ranges.par_iter().for_each(|&(s, e)| {
@@ -490,6 +613,8 @@ impl World {
             if m.is_empty() {
                 return;
             }
+            // A body is all one material (bonds only join equals).
+            let g = gravity * mat[m[0] as usize].props().gravity_scale;
             let (mut dv, mut raw) = (Vec2::ZERO, Vec2::ZERO);
             for &i in m {
                 let i = i as usize;
@@ -669,9 +794,10 @@ impl World {
                 }
             }
             if !contacts.is_empty() && inertia > 1e-6 {
-                // In particle units (every body particle is ice), so `inv_other` is rescaled.
+                // In units of this body's particles (a body is all one material), so
+                // `inv_other` is rescaled.
                 let mass = m.len() as f32;
-                let unit = 1.0 / Material::Ice.props().inv_mass;
+                let unit = 1.0 / mat[m[0] as usize].props().inv_mass;
                 // Only undo separation the solve created: the two were closing in before it.
                 contacts.retain(|&(i, n, other, _)| ((free[i] - prev[i]) * inv_h - other).dot(n) < 0.0);
                 // Projected Gauss-Seidel with accumulated impulses: each contact may only pull
@@ -723,14 +849,13 @@ impl World {
             return false;
         }
         let g = self.params.gravity;
-        let tensile = self.params.ice_tensile;
-        let compressive = self.params.ice_compressive;
+        let strength_scale = self.params.strength_scale;
         let iterations = self.params.stress_iterations;
         let crack_rate = self.params.crack_rate;
         let _ = (dt, h);
         // Where the cracks are, and how many bonds every particle has left.
         let contacts = self.crack_contacts(&self.bonded_pairs());
-        let (pos, mat, load) = (&self.pos, &self.mat, &self.load);
+        let (pos, mat, load, temp) = (&self.pos, &self.mat, &self.load, &self.temp);
         let bodies = &self.bodies;
         let bonds = SharedSlice::new(&mut self.bonds);
         let guess = SharedSlice::new(&mut self.stress_u);
@@ -753,6 +878,11 @@ impl World {
                     }
                     return snapped.into_iter();
                 }
+
+                // The body's material sets how much its bonds take (bonds only join equals).
+                let limits = mat[m[0] as usize].props().strength.unwrap_or(crate::sim::Strength { tensile: f32::INFINITY, compressive: f32::INFINITY, crack_speed: 1.0 });
+                let (tensile, compressive) = (limits.tensile * strength_scale, limits.compressive * strength_scale);
+                let soft_above = mat[m[0] as usize].props().soft_above;
 
                 // 1. Outside force on every particle, and the rigid motion they produce.
                 let mut force = Vec::with_capacity(count);
@@ -849,7 +979,9 @@ impl World {
                 // from one side to the other; stopped short, the leftover error reads as random
                 // stress all through a big block, which then cracked everywhere at once.
                 // Capped: a body too big to converge in one frame carries on from here next frame.
-                let steps = iterations.max(((5.0 * (count as f32).sqrt()) as u32).min(300));
+                // Long thin bodies need more: about as many steps as the body is long.
+                let extent = offsets.iter().fold(0.0f32, |a, r| a.max(r.length())) * 2.0 / DIAMETER;
+                let steps = iterations.max((((5.0 * (count as f32).sqrt()).max(3.0 * extent)) as u32).min(400));
                 for _ in 0..steps {
                     if rs <= 1e-8 * scale {
                         break;
@@ -918,17 +1050,19 @@ impl World {
                     // Stress concentrates at the tip of a crack.
                     let tips = (contacts[bond.a as usize].1 > 0) as u32 + (contacts[bond.b as usize].1 > 0) as u32;
                     let felt = ratio.abs() * (1.0 + CRACK_TIP * tips as f32);
-                    if felt > 1.0 && converged {
+                    // Too hot to be brittle: it has only just set (see `soft_above`).
+                    let soft = temp[bond.a as usize].max(temp[bond.b as usize]) > soft_above;
+                    if felt > 1.0 && converged && !soft {
                         over.push((felt, bi));
                     }
                 }
                 // Only the worst few snap per frame, so cracks run instead of the body crumbling.
                 over.sort_by(|x, y| y.0.total_cmp(&x.0));
-                let limit = ((order.len() as f32 * crack_rate).ceil() as usize).max(1);
+                let limit = ((order.len() as f32 * crack_rate * limits.crack_speed).ceil() as usize).max(1);
                 // New cracks start in only a few places per round; everything else that snaps
                 // has to be at the tip of an existing crack, so breaks grow into thin running
                 // lines instead of a band of scattered damage.
-                let mut starts = 1 + count / 2000;
+                let mut starts = ((1 + count / 2000) as f32 * limits.crack_speed) as usize;
                 for &(_, k) in &over {
                     if snapped.len() >= limit {
                         break;
@@ -965,7 +1099,14 @@ impl World {
     /// True for ice that is part of a solid body; loose ice particles and tiny chunks count
     /// as snow (they're drawn differently).
     pub fn is_solid_ice(&self, i: usize) -> bool {
-        self.mat[i] == Material::Ice && !self.bodies.is_snow(i, Material::Ice)
+        self.mat[i] == Material::Ice && self.is_solid(i)
+    }
+
+    /// True for a particle of a bondable material (ice, stone, glass) that is part of a solid
+    /// body, rather than a loose bit (snow, rubble).
+    pub fn is_solid(&self, i: usize) -> bool {
+        let m = self.mat[i];
+        m.is_bondable() && !self.bodies.is_loose(i, m)
     }
 
     /// For drawing: which particles show as snow. Loose ice does, except bits sealed inside
@@ -1003,8 +1144,8 @@ impl World {
         pairs
     }
 
-    /// For every particle, (ice particles touching it, of which solid ice it is not bonded
-    /// to). The second is non-zero along crack faces: where a body has split, or where two
+    /// For every particle, (particles of its own bondable material touching it, of which solid
+    /// ones it is not bonded to). The second is non-zero along crack faces: where a body has split, or where two
     /// pieces rest against each other. Uses the last substep's neighbour lists.
     fn crack_contacts(&self, pairs: &[(u32, u32)]) -> Vec<(u8, u8)> {
         let n = self.len();
@@ -1016,19 +1157,20 @@ impl World {
             .into_par_iter()
             .with_min_len(crate::sim::CHEAP_CHUNK)
             .map(|i| {
-                if self.mat[i] != Material::Ice {
+                let m = self.mat[i];
+                if !m.is_bondable() {
                     return (0, 0);
                 }
-                let solid = self.is_solid_ice(i);
+                let solid = self.is_solid(i);
                 let (mut touching, mut open) = (0u8, 0u8);
                 for &j in &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize] {
                     let j = j as usize;
-                    if j >= n || self.mat[j] != Material::Ice || self.pos[i].distance_squared(self.pos[j]) > touch2 {
+                    if j >= n || self.mat[j] != m || self.pos[i].distance_squared(self.pos[j]) > touch2 {
                         continue;
                     }
                     touching += 1;
                     let key = (i.min(j) as u32, i.max(j) as u32);
-                    if solid && self.is_solid_ice(j) && pairs.binary_search(&key).is_err() {
+                    if solid && self.is_solid(j) && pairs.binary_search(&key).is_err() {
                         open += 1;
                     }
                 }
@@ -1037,10 +1179,11 @@ impl World {
             .collect()
     }
 
-    /// The faces of cracks in solid ice, as line segments for drawing: for every touching pair
-    /// of solid ice particles without a bond between them, the stretch of boundary between
+    /// The faces of cracks in solid ice, stone and glass, as line segments for drawing (with
+    /// the material): for every touching pair of solid particles of one material without a
+    /// bond between them, the stretch of boundary between
     /// the two (the edge of their cells in the packing, square to the line joining them).
-    pub fn crack_faces(&self) -> Vec<(Vec2, Vec2)> {
+    pub fn crack_faces(&self) -> Vec<(Vec2, Vec2, Material)> {
         let n = self.len();
         if self.bonds.is_empty() || self.neighbor_count.len() != n || self.bodies.body_of.len() != n {
             return Vec::new();
@@ -1054,10 +1197,10 @@ impl World {
             .with_min_len(crate::sim::CHEAP_CHUNK)
             .flat_map_iter(|i| {
                 let mut out = Vec::new();
-                if self.is_solid_ice(i) {
+                if self.is_solid(i) {
                     for &j in &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize] {
                         let j = j as usize;
-                        if j <= i || j >= n || !self.is_solid_ice(j) {
+                        if j <= i || j >= n || self.mat[j] != self.mat[i] || !self.is_solid(j) {
                             continue;
                         }
                         let d = self.pos[j] - self.pos[i];
@@ -1066,7 +1209,7 @@ impl World {
                         }
                         let mid = (self.pos[i] + self.pos[j]) * 0.5;
                         let side = Vec2::new(-d.y, d.x).normalize_or_zero() * half;
-                        out.push((mid - side, mid + side));
+                        out.push((mid - side, mid + side, self.mat[i]));
                     }
                 }
                 out.into_iter()

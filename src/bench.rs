@@ -62,8 +62,8 @@ fn apply_env_overrides(w: &mut World) {
         w.params.stress_iterations = v as u32;
     }
     if let Some(v) = get("P_TENSILE") {
-        w.params.ice_tensile = v;
-        w.params.ice_compressive = std::env::var("P_COMP").ok().and_then(|s| s.parse().ok()).unwrap_or(60000.0);
+        // Relative to ice's tensile strength of 4000.
+        w.params.strength_scale = v / 4000.0;
     }
     if let Some(v) = get("P_ICESTIFF") {
         w.params.ice_stiffness = v;
@@ -231,7 +231,7 @@ pub fn thermal_tests() {
     /// Runs every frame before the step (e.g. a heater that stays on).
     type Hook = fn(&mut World);
     let none: Hook = |_| {};
-    let cases: [(&str, Setup, Hook); 12] = [
+    let cases: [(&str, Setup, Hook); 17] = [
         (
             "ice-on-snow: big ice block dropped onto deep snow",
             |w| {
@@ -329,6 +329,43 @@ pub fn thermal_tests() {
             |w| w.fill_rect(Vec2::new(130.0, WORLD_H - 25.0), Vec2::new(190.0, WORLD_H), Material::Sand),
             |w| w.heat_circle(Vec2::new(160.0, WORLD_H), 20.0, 120.0),
         ),
+        (
+            "lava-cool: lava just above setting, poured on the floor, sets into stone",
+            |w| {
+                let first = w.len();
+                w.fill_rect(Vec2::new(130.0, WORLD_H - 30.0), Vec2::new(190.0, WORLD_H), Material::Lava);
+                for t in &mut w.temp[first..] {
+                    *t = 1160.0;
+                }
+            },
+            |_| {},
+        ),
+        (
+            "sand-glass: hot sand melts into molten glass, which sets into glass",
+            |w| {
+                let first = w.len();
+                w.fill_rect(Vec2::new(120.0, WORLD_H - 10.0), Vec2::new(200.0, WORLD_H), Material::Sand);
+                for t in &mut w.temp[first..] {
+                    *t = 1750.0;
+                }
+            },
+            |_| {},
+        ),
+        (
+            "stone-rest: stone block set on the floor, should stay whole",
+            |w| w.fill_rect(Vec2::new(140.0, WORLD_H - 20.0), Vec2::new(170.0, WORLD_H), Material::Stone),
+            |_| {},
+        ),
+        (
+            "stone-drop: stone block dropped from high up, breaks into chunks",
+            |w| w.fill_rect(Vec2::new(140.0, 10.0), Vec2::new(170.0, 30.0), Material::Stone),
+            |_| {},
+        ),
+        (
+            "glass-drop: glass pane dropped, shatters, smallest bits become sand",
+            |w| crate::scene::tilted_pane(w, Vec2::new(160.0, 80.0), 60.0, 6.0, 0.35, Material::Glass),
+            |_| {},
+        ),
     ];
     let only = std::env::var("P_ONLY").unwrap_or_default();
     for (name, setup, hook) in cases {
@@ -380,15 +417,15 @@ pub fn thermal_tests() {
                 let ice: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == Material::Ice).collect();
                 let ice_y = ice.iter().map(|&i| WORLD_H - w.pos[i].y).sum::<f32>() / ice.len().max(1) as f32;
                 let ice_v = ice.iter().map(|&i| w.vel[i].length()).fold(0.0f32, f32::max);
-                let body_v = ice
-                    .iter()
-                    .filter(|&&i| w.is_solid_ice(i))
-                    .map(|&i| w.vel[i].length())
+                // Fastest particle of any solid body (ice, stone or glass).
+                let body_v = (0..w.len())
+                    .filter(|&i| w.is_solid(i))
+                    .map(|i| w.vel[i].length())
                     .fold(0.0f32, f32::max);
                 let t_max = w.temp.iter().copied().fold(f32::MIN, f32::max);
                 let t_min = w.temp.iter().copied().fold(f32::MAX, f32::min);
                 println!(
-                    "  {:4.1}s  water {:5} ice {:5} ({} bodies, {} bonds, max load {:4.2}, mean height {:5.1}, max speed {:5.1}, solid {:5.1})  steam {:4} sand {:4} lava {:4}  temp {:.0}..{:.0} C",
+                    "  {:4.1}s  water {:5} ice {:5} ({} bodies, {} bonds, max load {:4.2}, mean height {:5.1}, max speed {:5.1}, solid {:5.1})  steam {:4} sand {:4} lava {:4} stone {:4} glass {:4} molten glass {:4}  temp {:.0}..{:.0} C",
                     frame as f32 / 60.0,
                     count(Material::Water),
                     count(Material::Ice),
@@ -401,6 +438,9 @@ pub fn thermal_tests() {
                     count(Material::Steam),
                     count(Material::Sand),
                     count(Material::Lava),
+                    count(Material::Stone),
+                    count(Material::Glass),
+                    count(Material::MoltenGlass),
                     t_min,
                     t_max
                 );

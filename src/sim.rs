@@ -39,16 +39,22 @@ pub enum Material {
     Ice = 3,
     Steam = 4,
     Lava = 5,
+    Stone = 6,
+    Glass = 7,
+    MoltenGlass = 8,
 }
 
 impl Material {
-    pub const ALL: [Material; 6] = [
+    pub const ALL: [Material; 9] = [
         Material::Sand,
         Material::Water,
         Material::Wall,
         Material::Ice,
         Material::Steam,
         Material::Lava,
+        Material::Stone,
+        Material::Glass,
+        Material::MoltenGlass,
     ];
 
     pub fn name(self) -> &'static str {
@@ -59,7 +65,16 @@ impl Material {
             Material::Ice => "Ice",
             Material::Steam => "Steam",
             Material::Lava => "Lava",
+            Material::Stone => "Stone",
+            Material::Glass => "Glass",
+            Material::MoltenGlass => "Molten glass",
         }
+    }
+
+    /// Solids that bond into rigid, breakable bodies (see rigid.rs).
+    #[inline]
+    pub fn is_bondable(self) -> bool {
+        self.props().strength.is_some()
     }
 
     #[inline]
@@ -71,7 +86,7 @@ impl Material {
     /// light gas made of frictionless particles).
     #[inline]
     pub fn is_fluid(self) -> bool {
-        matches!(self, Material::Water | Material::Lava)
+        self.props().liquid.is_some()
     }
 
     /// Gases spread out under a soft pressure instead of stacking up in hard contact.
@@ -86,6 +101,7 @@ impl Material {
             Material::Ice => -20.0,
             Material::Steam => 150.0,
             Material::Lava => 1900.0,
+            Material::MoltenGlass => 2000.0,
             _ => AMBIENT_TEMP,
         }
     }
@@ -94,6 +110,37 @@ impl Material {
 /// Room temperature, deg C. Exposed particles drift towards it.
 pub const AMBIENT_TEMP: f32 = 20.0;
 
+/// A phase change: become `to` when the temperature passes `at` (deg C).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Phase {
+    pub to: Material,
+    pub at: f32,
+}
+
+/// A liquid's XSPH viscosity against temperature: `thin` at `hot` deg C and above, rising
+/// to `thick` at `set` (where it freezes). `curve` shapes the rise: above 1 it stays runny
+/// until close to setting, below 1 it thickens early and stays stringy for longer.
+#[derive(Clone, Copy, Debug)]
+pub struct Viscosity {
+    pub set: f32,
+    pub hot: f32,
+    pub thick: f32,
+    pub thin: f32,
+    pub curve: f32,
+}
+
+/// How much a bond in a rigid body of this material takes before it snaps (see rigid.rs).
+#[derive(Clone, Copy, Debug)]
+pub struct Strength {
+    pub tensile: f32,
+    pub compressive: f32,
+    /// How fast cracks run, relative to ice (1): brittle glass shatters in an instant, where
+    /// a crack in ice or stone creeps through over a few frames.
+    pub crack_speed: f32,
+}
+
+/// Everything that makes a material what it is. Phase changes, viscosity and strength are
+/// data here, so a new material is a new entry rather than new rules in the code.
 pub struct MaterialProps {
     /// 1 / mass. Zero means immovable.
     pub inv_mass: f32,
@@ -110,60 +157,146 @@ pub struct MaterialProps {
     /// Multiplier on gravity (negative rises) and velocity damping per second.
     pub gravity_scale: f32,
     pub drag: f32,
-    /// XSPH viscosity for liquids (velocity smoothing per substep).
-    pub viscosity: f32,
+    /// Becomes another material above (`melt`) or below (`freeze`) a temperature.
+    pub melt: Option<Phase>,
+    pub freeze: Option<Phase>,
+    /// Latent heat of melting, in degrees of its own heat capacity: while melting it holds at
+    /// the melting point for heat flow, and only changes once it has taken in this much.
+    pub latent: f32,
+    /// Freezing needs a seed: something solid to grow from, the box, or deep cold.
+    pub seeded: bool,
+    /// Liquids: viscosity against temperature. `None` for everything else.
+    pub liquid: Option<Viscosity>,
+    /// Bonds into rigid, breakable bodies with this strength (see rigid.rs).
+    pub strength: Option<Strength>,
+    /// Bits of a broken body too small to be a solid piece become this material. With `None`
+    /// they stay as loose grains of this material, using `loose_mu` and `loose_sleep`
+    /// instead of the solid's friction and sleep speed (snow, rubble).
+    pub loose_to: Option<Material>,
+    pub loose_mu: (f32, f32),
+    pub loose_sleep: f32,
+    /// A bondable solid hotter than this is too soft to crack (it has only just set, like
+    /// glass before it is annealed or rock fresh from lava), and its loose bits don't crumble.
+    pub soft_above: f32,
 }
 
-/// Masses are relative to water: sand and lava ~2.6x, steam very light, ice 0.8x. (Real ice is
-/// 0.92x, but at that density buoyancy here is too weak to beat the water's drag and icebergs
-/// barely rise; at 0.8x they float up within a couple of seconds.) Thermal values are loosely based on the real materials, scaled for gameplay.
-const PROPS: [MaterialProps; 6] = [
-    // Sand
+const BASE: MaterialProps = MaterialProps {
+    inv_mass: 1.0, mu_static: 0.0, mu_kinetic: 0.0, sleep_speed: 0.0,
+    conductivity: 1.0, heat_capacity: 2.0, gravity_scale: 1.0, drag: 0.0,
+    melt: None, freeze: None, latent: 0.0, seeded: false,
+    liquid: None, strength: None, loose_to: None, loose_mu: (0.0, 0.0), loose_sleep: 0.0,
+    soft_above: f32::INFINITY,
+};
+
+const fn phase(to: Material, at: f32) -> Option<Phase> {
+    Some(Phase { to, at })
+}
+
+/// Masses are relative to water: sand, lava and stone ~2.6x, steam very light, ice 0.8x. (Real
+/// ice is 0.92x, but at that density buoyancy here is too weak to beat the water's drag and
+/// icebergs barely rise; at 0.8x they float up within a couple of seconds.) Thermal values are
+/// loosely based on the real materials, scaled for gameplay. Each phase change has a gap to
+/// its reverse (water boils at 100, steam condenses at 90), so nothing flickers back and forth.
+const PROPS: [MaterialProps; 9] = [
+    // Sand: melts into molten glass.
     MaterialProps {
         inv_mass: 1.0 / 2.6, mu_static: 0.75, mu_kinetic: 0.55, sleep_speed: 2.0,
-        conductivity: 0.25, heat_capacity: 2.0, gravity_scale: 1.0, drag: 0.0, viscosity: 0.0,
+        conductivity: 0.25, heat_capacity: 2.0,
+        melt: phase(Material::MoltenGlass, 1700.0),
+        ..BASE
     },
-    // Water
+    // Water: freezes from a seed, boils into steam.
     MaterialProps {
-        inv_mass: 1.0, mu_static: 0.0, mu_kinetic: 0.0, sleep_speed: 0.0,
-        conductivity: 0.6, heat_capacity: 4.2, gravity_scale: 1.0, drag: 0.0, viscosity: 0.1,
+        inv_mass: 1.0, conductivity: 0.6, heat_capacity: 4.2,
+        melt: phase(Material::Steam, 100.0),
+        freeze: phase(Material::Ice, 0.0),
+        seeded: true,
+        liquid: Some(Viscosity { set: 0.0, hot: 100.0, thick: 0.1, thin: 0.1, curve: 1.0 }),
+        ..BASE
     },
-    // Wall
+    // Wall: the static building material; never moves, melts or breaks.
+    MaterialProps { inv_mass: 0.0, mu_static: 0.6, mu_kinetic: 0.45, conductivity: 1.5, ..BASE },
+    // Ice: slippery; bonded into rigid bodies. Loose ice is snow: grippy like packed snow,
+    // and it can settle, so it piles up instead of sliding about like the solid it came from.
     MaterialProps {
-        inv_mass: 0.0, mu_static: 0.6, mu_kinetic: 0.45, sleep_speed: 0.0,
-        conductivity: 1.5, heat_capacity: 2.0, gravity_scale: 1.0, drag: 0.0, viscosity: 0.0,
-    },
-    // Ice: slippery; bonded into rigid bodies (see rigid.rs).
-    MaterialProps {
-        inv_mass: 1.0 / 0.8, mu_static: 0.3, mu_kinetic: 0.15, sleep_speed: 0.0,
-        conductivity: 2.2, heat_capacity: 2.1, gravity_scale: 1.0, drag: 0.0, viscosity: 0.0,
+        inv_mass: 1.0 / 0.8, mu_static: 0.3, mu_kinetic: 0.15, conductivity: 2.2, heat_capacity: 2.1,
+        melt: phase(Material::Water, 0.0),
+        latent: 60.0,
+        strength: Some(Strength { tensile: 4000.0, compressive: 60000.0, crack_speed: 1.0 }),
+        loose_mu: (0.8, 0.6),
+        loose_sleep: 2.0,
+        ..BASE
     },
     // Steam: a light, frictionless gas that rises and is slowed by the air.
     MaterialProps {
-        inv_mass: 1.0 / 0.05, mu_static: 0.0, mu_kinetic: 0.0, sleep_speed: 0.0,
-        conductivity: 0.05, heat_capacity: 0.3, gravity_scale: -0.3, drag: 3.0, viscosity: 0.0,
+        inv_mass: 1.0 / 0.05, conductivity: 0.05, heat_capacity: 0.3, gravity_scale: -0.3, drag: 3.0,
+        freeze: phase(Material::Water, 90.0),
+        ..BASE
     },
-    // Lava: heavy and very viscous.
+    // Lava: heavy; runny when hot, a slow crawl just before it sets into stone.
     MaterialProps {
-        inv_mass: 1.0 / 2.6, mu_static: 0.0, mu_kinetic: 0.0, sleep_speed: 0.0,
-        conductivity: 1.0, heat_capacity: 2.5, gravity_scale: 1.0, drag: 0.0, viscosity: 0.6,
+        inv_mass: 1.0 / 2.6, conductivity: 1.0, heat_capacity: 2.5,
+        freeze: phase(Material::Stone, 1100.0),
+        liquid: Some(Viscosity { set: 1100.0, hot: 1900.0, thick: 0.97, thin: 0.35, curve: 1.5 }),
+        ..BASE
+    },
+    // Stone: tough rigid rock. Broken down to single bits, it is rubble: coarse and grippy.
+    MaterialProps {
+        inv_mass: 1.0 / 2.6, mu_static: 0.8, mu_kinetic: 0.6, conductivity: 1.2, heat_capacity: 2.0,
+        melt: phase(Material::Lava, 1200.0),
+        strength: Some(Strength { tensile: 20000.0, compressive: 200000.0, crack_speed: 1.0 }),
+        loose_mu: (0.85, 0.65),
+        loose_sleep: 2.0,
+        soft_above: 900.0,
+        ..BASE
+    },
+    // Glass: rigid and brittle; its smallest fragments are sand again.
+    MaterialProps {
+        inv_mass: 1.0 / 2.5, mu_static: 0.4, mu_kinetic: 0.3, conductivity: 1.0, heat_capacity: 2.0,
+        melt: phase(Material::MoltenGlass, 1500.0),
+        strength: Some(Strength { tensile: 700.0, compressive: 80000.0, crack_speed: 4.0 }),
+        loose_to: Some(Material::Sand),
+        loose_mu: (0.75, 0.55),
+        loose_sleep: 2.0,
+        soft_above: 1100.0,
+        ..BASE
+    },
+    // Molten glass: thick and stringy over a wide range, setting into glass.
+    MaterialProps {
+        inv_mass: 1.0 / 2.4, conductivity: 1.0, heat_capacity: 2.2,
+        freeze: phase(Material::Glass, 1400.0),
+        liquid: Some(Viscosity { set: 1400.0, hot: 2000.0, thick: 0.98, thin: 0.5, curve: 0.6 }),
+        ..BASE
     },
 ];
 
-/// Loose ice (single particles and tiny chunks, drawn as snow) is grippy like packed snow and
-/// can settle, so it piles up instead of sliding about like the solid ice it came from.
-const SNOW_FRICTION: (f32, f32) = (0.8, 0.6);
-const SNOW_SLEEP_SPEED: f32 = 2.0;
+/// A liquid's XSPH viscosity coefficient at temperature `t` (deg C); 0 for non-liquids.
+pub(crate) fn liquid_viscosity(m: Material, t: f32) -> f32 {
+    let Some(v) = m.props().liquid else { return 0.0 };
+    let s = if v.hot > v.set { ((v.hot - t) / (v.hot - v.set)).clamp(0.0, 1.0) } else { 0.0 };
+    (v.thin + (v.thick - v.thin) * s.powf(v.curve)).clamp(0.0, 0.98)
+}
 
-/// Static and kinetic friction of one particle (a pair uses the lower of the two).
+/// Static and kinetic friction of one particle at temperature `t` (a pair uses the lower of
+/// the two). Loose bits of a bondable material (snow, rubble) use the material's loose
+/// friction. Thick liquids grip what they flow over, in proportion to how thick they are at
+/// this heat: their own viscosity only evens out speeds within the liquid, so without this
+/// cooling lava slid across the floor as freely as water instead of crawling.
 #[inline]
-fn friction_of(m: Material, snow: bool) -> (f32, f32) {
-    if snow {
-        SNOW_FRICTION
+fn friction_of(m: Material, loose: bool, t: f32) -> (f32, f32) {
+    if loose {
+        m.props().loose_mu
+    } else if m.is_fluid() {
+        let v = liquid_viscosity(m, t);
+        let grip = ((v - 0.3) / 0.68).clamp(0.0, 1.0) * LIQUID_GRIP;
+        (grip, grip * 0.8)
     } else {
         (m.props().mu_static, m.props().mu_kinetic)
     }
 }
+
+/// Friction of the thickest liquid against a surface (see `friction_of`).
+const LIQUID_GRIP: f32 = 1.2;
 
 #[derive(Clone, Debug)]
 pub struct Params {
@@ -205,10 +338,9 @@ pub struct Params {
     /// Gas: strength of the soft pressure between gas particles (position push per substep at
     /// zero distance), and the size of the random thermal kicks (velocity change per second).
     pub gas_pressure: f32,
-    /// Ice stress limits: the tension and compression (in force units; one ice particle
-    /// weighs 200) at which a bond snaps. Ice is much weaker pulled than squashed.
-    pub ice_tensile: f32,
-    pub ice_compressive: f32,
+    /// Multiplier on every bondable material's tensile and compressive strength (see
+    /// `MaterialProps::strength`; force units, one ice particle weighs 200).
+    pub strength_scale: f32,
     /// Conjugate-gradient iterations per body per frame for the stress solve.
     pub stress_iterations: u32,
     /// At most this fraction of a body's bonds snap per frame, so cracks run.
@@ -248,11 +380,10 @@ impl Default for Params {
             ice_strength: 0.35,
             ice_stiffness: 1.0,
             gas_pressure: 0.12,
-            ice_tensile: 4000.0,
-            ice_compressive: 60000.0,
+            strength_scale: 1.0,
             stress_iterations: 60,
             crack_rate: 0.02,
-            crack_rounds: 4,
+            crack_rounds: 8,
             load_smoothing: 0.08,
             max_separation_speed: 40.0,
             box_fit_rounds: 3,
@@ -319,8 +450,9 @@ pub struct World {
     /// How many substeps in a row each particle has been slow and supported. It sleeps (its
     /// position is held) once this reaches the delay in `Params::sleep_delay`.
     pub(crate) still: Vec<u16>,
-    /// How far each snow particle is towards sintering back into ice (0..1).
-    pub(crate) packed: Vec<f32>,
+    /// Per-particle progress (0..1) of a slow change: snow towards sintering back into ice,
+    /// glass grit towards wearing down into sand.
+    pub(crate) progress: Vec<f32>,
     /// Fixed-size neighbour lists, `MAX_NEIGHBORS` slots per particle.
     pub(crate) neighbors: Vec<u32>,
     pub(crate) neighbor_count: Vec<u8>,
@@ -468,7 +600,7 @@ impl World {
             lambda: Vec::new(),
             predicted: Vec::new(),
             still: Vec::new(),
-            packed: Vec::new(),
+            progress: Vec::new(),
             neighbors: Vec::new(),
             neighbor_count: Vec::new(),
             pair_push: Vec::new(),
@@ -500,7 +632,7 @@ impl World {
         self.temp.clear();
         self.rest.clear();
         self.still.clear();
-        self.packed.clear();
+        self.progress.clear();
         self.stress_u.clear();
         self.load.clear();
         self.bonds.clear();
@@ -527,7 +659,7 @@ impl World {
         self.temp.push(m.spawn_temp());
         self.rest.push(p);
         self.still.push(0);
-        self.packed.push(0.0);
+        self.progress.push(0.0);
         self.stress_u.push(Vec2::ZERO);
         self.load.push(Vec2::ZERO);
         self.grid_valid = false;
@@ -563,8 +695,8 @@ impl World {
                 self.add(p, m, Vec2::ZERO);
             }
         }
-        if m == Material::Ice {
-            self.bond_new_ice(first);
+        if m.is_bondable() {
+            self.bond_new(first);
         }
     }
 
@@ -620,8 +752,8 @@ impl World {
             let jitter = Vec2::new(self.rand() - 0.5, self.rand() - 0.5) * (0.05 * DIAMETER);
             self.add(p + jitter, m, Vec2::ZERO);
         }
-        if m == Material::Ice && !candidates.is_empty() {
-            self.bond_new_ice(first);
+        if m.is_bondable() && !candidates.is_empty() {
+            self.bond_new(first);
         }
         candidates.len()
     }
@@ -641,10 +773,10 @@ impl World {
         retain(&mut self.temp, &keep);
         retain(&mut self.rest, &keep);
         retain(&mut self.still, &keep);
-        if self.packed.len() == keep.len() {
-            retain(&mut self.packed, &keep);
+        if self.progress.len() == keep.len() {
+            retain(&mut self.progress, &keep);
         } else {
-            self.packed.clear();
+            self.progress.clear();
         }
         retain(&mut self.stress_u, &keep);
         retain(&mut self.load, &keep);
@@ -697,8 +829,8 @@ impl World {
         permute(&mut self.mat, &order);
         permute(&mut self.tint, &order);
         permute(&mut self.still, &order);
-        self.packed.resize(order.len(), 0.0);
-        permute(&mut self.packed, &order);
+        self.progress.resize(order.len(), 0.0);
+        permute(&mut self.progress, &order);
         permute(&mut self.temp, &order);
         permute(&mut self.rest, &order);
         permute(&mut self.stress_u, &order);
@@ -765,7 +897,7 @@ impl World {
         self.wall_push.resize(n, Vec2::ZERO);
         self.predicted.resize(n, Vec2::ZERO);
         self.still.resize(n, 0);
-        self.packed.resize(n, 0.0);
+        self.progress.resize(n, 0.0);
         self.stress_u.resize(n, Vec2::ZERO);
         self.load.resize(n, Vec2::ZERO);
         self.free.resize(n, Vec2::ZERO);
@@ -845,11 +977,14 @@ impl World {
             }
             self.rebuild_bodies();
         }
+        // Grit too small to be a solid piece wears down as it rubs (glass grit into sand).
+        self.wear_loose(dt);
 
         // Heat flow and phase changes, once per frame on the last substep's neighbour lists.
         let t = Instant::now();
         self.conduct_heat(dt);
         self.change_phases();
+        self.weld_hot();
         self.sinter_snow(dt);
         self.stats.heat_ms = ms(t);
 
@@ -1176,7 +1311,7 @@ impl World {
         let inv_h = 1.0 / h;
         let vmax = self.params.max_step * DIAMETER * inv_h;
         let scale = self.params.viscosity_scale;
-        let (pos, prev, mat, free) = (&self.pos, &self.prev, &self.mat, &self.free);
+        let (pos, prev, mat, free, temp) = (&self.pos, &self.prev, &self.mat, &self.free, &self.temp);
         let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
         let h2 = WATER_H * WATER_H;
         let max_push = self.params.max_separation_speed;
@@ -1208,7 +1343,7 @@ impl World {
                 let vi = vel(i);
                 *out = vi;
                 let mi = mat[i];
-                let c = (mi.props().viscosity * scale).min(1.0);
+                let c = (liquid_viscosity(mi, temp[i]) * scale).min(1.0);
                 if c <= 0.0 || !mi.is_fluid() {
                     return;
                 }
@@ -1252,7 +1387,7 @@ impl World {
         // pair reads the push that was recorded for it there.
         let grid = &self.grid;
         let bodies = &self.bodies;
-        let (pos, mat, pair_push) = (&self.pos, &self.mat, &self.pair_push);
+        let (pos, mat, pair_push, temp) = (&self.pos, &self.mat, &self.pair_push, &self.temp);
         let (prev, predicted) = (&self.prev, &self.predicted);
         let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
         let vel = SharedSlice::new(&mut self.vel);
@@ -1272,7 +1407,7 @@ impl World {
                         let j = j as usize;
                         let mj = mat[j];
                         let wj = mj.props().inv_mass;
-                        let (fi, fj) = (friction_of(mi, bodies.is_snow(i, mi)), friction_of(mj, bodies.is_snow(j, mj)));
+                        let (fi, fj) = (friction_of(mi, bodies.is_loose(i, mi), temp[i]), friction_of(mj, bodies.is_loose(j, mj), temp[j]));
                         let (mu_s, mu_k) = (fi.0.min(fj.0), fi.1.min(fj.1));
                         if wi + wj == 0.0 || (mi.is_gas() && mj.is_gas()) || bodies.same(i, j) || !forward_pair(grid, cx, cy, i, j) {
                             continue;
@@ -1316,6 +1451,7 @@ impl World {
             });
         }
 
+        let temp = &self.temp;
         // Box walls, after the pairs (removing a pair's separation can nudge a floor grain
         // upward, so the floor gets the last word): limit the bounce off the wall the same way
         // as for pairs, then the floor and ceiling resist sliding along x, the walls along y.
@@ -1329,7 +1465,7 @@ impl World {
                 if props.inv_mass == 0.0 {
                     return;
                 }
-                let (mu_s, mu_k) = friction_of(*m, bodies.is_snow(i, *m));
+                let (mu_s, mu_k) = friction_of(*m, bodies.is_loose(i, *m), temp[i]);
                 // `into` is +1 if the wall is on the positive side of this axis.
                 let bounce = |normal: &mut f32, into: f32, approach: f32| {
                     let allowed = e * (approach * into).max(0.0);
@@ -1389,7 +1525,7 @@ impl World {
             .enumerate()
             .with_min_len(CHEAP_CHUNK)
             .for_each(|(i, (v, still, p, prev, predicted))| {
-                let speed = if bodies.is_snow(i, mat[i]) { SNOW_SLEEP_SPEED } else { mat[i].props().sleep_speed };
+                let speed = if bodies.is_loose(i, mat[i]) { mat[i].props().loose_sleep } else { mat[i].props().sleep_speed };
                 let sleep2 = (speed * sleep_scale).powi(2);
                 if sleep2 == 0.0 {
                     *still = 0;
@@ -1417,5 +1553,81 @@ impl World {
                     *still = 0;
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lava_runs_hot_and_thickens_as_it_cools() {
+        assert!(liquid_viscosity(Material::Lava, 1900.0) < 0.4);
+        assert!(liquid_viscosity(Material::Lava, 1110.0) > 0.9);
+        let mut last = 0.0;
+        for t in (1100..=2000).rev().step_by(50) {
+            let v = liquid_viscosity(Material::Lava, t as f32);
+            assert!(v >= last, "lava viscosity must rise as it cools ({t} C: {v} < {last})");
+            assert!((0.0..=0.98).contains(&v));
+            last = v;
+        }
+    }
+
+    #[test]
+    fn molten_glass_is_thicker_than_lava_at_the_same_heat() {
+        assert!(liquid_viscosity(Material::MoltenGlass, 1700.0) > liquid_viscosity(Material::Lava, 1700.0));
+        assert!(liquid_viscosity(Material::MoltenGlass, 1410.0) > 0.9);
+        assert!(liquid_viscosity(Material::MoltenGlass, 3000.0) <= 0.98);
+    }
+
+    #[test]
+    fn water_viscosity_does_not_depend_on_heat() {
+        assert_eq!(liquid_viscosity(Material::Water, 5.0), liquid_viscosity(Material::Water, 95.0));
+        assert!((liquid_viscosity(Material::Water, 50.0) - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn every_material_but_wall_has_a_molten_or_frozen_form() {
+        for m in Material::ALL {
+            let p = m.props();
+            if m == Material::Wall {
+                assert!(p.melt.is_none() && p.freeze.is_none(), "walls stay put");
+            } else {
+                assert!(p.melt.is_some() || p.freeze.is_some(), "{} has no phase change", m.name());
+            }
+        }
+    }
+
+    #[test]
+    fn phase_table_matches_the_design() {
+        let phase = |p: Option<Phase>| p.map(|p| (p.to, p.at));
+        assert_eq!(phase(Material::Sand.props().melt), Some((Material::MoltenGlass, 1700.0)));
+        assert_eq!(phase(Material::MoltenGlass.props().freeze), Some((Material::Glass, 1400.0)));
+        assert_eq!(phase(Material::Glass.props().melt), Some((Material::MoltenGlass, 1500.0)));
+        assert_eq!(phase(Material::Lava.props().freeze), Some((Material::Stone, 1100.0)));
+        assert_eq!(phase(Material::Stone.props().melt), Some((Material::Lava, 1200.0)));
+        assert_eq!(phase(Material::Water.props().freeze), Some((Material::Ice, 0.0)));
+        assert_eq!(phase(Material::Water.props().melt), Some((Material::Steam, 100.0)));
+        assert_eq!(phase(Material::Steam.props().freeze), Some((Material::Water, 90.0)));
+        assert_eq!(phase(Material::Ice.props().melt), Some((Material::Water, 0.0)));
+        // Every phase change leads somewhere that can change back (no one-way traps).
+        for m in Material::ALL {
+            if let Some(p) = m.props().melt {
+                assert!(p.to.props().freeze.is_some(), "{} melts into {}, which never freezes", m.name(), p.to.name());
+            }
+            if let Some(p) = m.props().freeze {
+                assert!(p.to.props().melt.is_some(), "{} freezes into {}, which never melts", m.name(), p.to.name());
+            }
+        }
+    }
+
+    #[test]
+    fn stone_and_glass_bond_into_rigid_bodies_glass_is_brittle() {
+        let (stone, glass) = (Material::Stone.props().strength.unwrap(), Material::Glass.props().strength.unwrap());
+        assert!(Material::Ice.props().strength.is_some());
+        assert!(glass.tensile < stone.tensile);
+        assert!(Material::Sand.props().strength.is_none());
+        assert_eq!(Material::Glass.props().loose_to, Some(Material::Sand));
+        assert_eq!(Material::Stone.props().loose_to, None);
     }
 }
