@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn history_stays_within_its_memory_budget() {
-        let mut w = world();
+        let w = world();
         let one = w.snapshot().bytes();
         let mut h = History::with_budget(one * 3);
         for _ in 0..10 {

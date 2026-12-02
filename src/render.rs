@@ -409,39 +409,42 @@ void main() {
 }
 "#;
 
-/// Fire: one continuous, flickering flame rather than separate sparks. Every flame stamps a
-/// tall soft shape into the fire field (red = how much flame, green = flame weighted by its
-/// heat), so they merge into tongues. The edge of the flame is broken up by noise that rises
-/// through it, so the tongues lick upward; the colour follows the flame's heat: white-yellow
-/// in the hot core near the fuel, orange, then a deep red at the cooling tips. Drawn
-/// additively, so it lights what is behind it.
-const FIRE_FRAG: &str = r#"
+/// Fire, from the air field (see flame.rs): red = flame, green = smoke, blue = air heat. The
+/// field is already one continuous, swirling flame; this adds fine flicker that rises through
+/// it and colours it by how much flame there is: a white-yellow core, yellow, orange, then a
+/// see-through deep red at the tips, with a warm glow from the hot air around it. Drawn
+/// additively.
+const FLAME_FRAG: &str = r#"
 void main() {
-    vec2 wp = world_pos();
-    // The whole flame sways: sample the field shifted sideways by slow noise rising through it.
-    float sway = vnoise(vec2(wp.x * 0.12, wp.y * 0.10 + time * 2.2)) - 0.5;
-    vec4 f = texture2D(Texture, uv + vec2(sway * texel.x * 10.0, 0.0));
+    vec4 f = texture2D(Texture, uv);
     float d = f.r;
-    float light = f.b;
-    if (d < 0.004 && light < 0.004) discard;
-    float heat = clamp(f.g / max(d, 0.001), 0.0, 1.0);
-    // Tongues: coarse turbulence stretched upward plus a fast fine flicker.
-    float n = vnoise(vec2(wp.x * 0.28, wp.y * 0.14 + time * 4.0)) * 0.6
-            + vnoise(vec2(wp.x * 0.9, wp.y * 0.5 + time * 9.0)) * 0.4;
-    float I = d * (0.45 + 1.1 * n);
-    float v = clamp(I * (0.55 + 0.9 * heat), 0.0, 1.6);
-    // Hot-to-cool ramp: white-yellow core, yellow, orange, then a see-through deep red.
-    vec3 col = vec3(0.55, 0.06, 0.02) * smoothstep(0.0, 0.25, v);
-    col = mix(col, vec3(1.0, 0.40, 0.06), smoothstep(0.18, 0.55, v));
-    col = mix(col, vec3(1.0, 0.75, 0.22), smoothstep(0.55, 0.95, v));
+    float heat = f.b;
+    if (d < 0.003 && heat < 0.01) discard;
+    vec2 wp = world_pos();
+    float n = vnoise(vec2(wp.x * 0.6, wp.y * 0.35 + time * 6.0)) * 0.6
+            + vnoise(vec2(wp.x * 1.6, wp.y * 1.0 + time * 11.0)) * 0.4;
+    float v = clamp(d * (0.7 + 0.6 * n) * 1.5, 0.0, 1.6);
+    vec3 col = vec3(0.55, 0.06, 0.02) * smoothstep(0.0, 0.2, v);
+    col = mix(col, vec3(1.0, 0.40, 0.06), smoothstep(0.15, 0.5, v));
+    col = mix(col, vec3(1.0, 0.75, 0.22), smoothstep(0.5, 0.95, v));
     col = mix(col, vec3(1.0, 0.96, 0.82), smoothstep(0.95, 1.4, v));
-    float a = smoothstep(0.02, 0.45, I);
-    // The flames light up what is around them.
-    vec3 glow = vec3(1.0, 0.42, 0.10) * min(light, 1.0) * 0.55;
+    float a = smoothstep(0.0, 0.35, v);
+    vec3 glow = vec3(1.0, 0.42, 0.10) * smoothstep(0.05, 0.9, heat) * 0.18;
     gl_FragColor = vec4(col * a + glow, 1.0);
 }
 "#;
 
+/// Smoke in the air field (green): a soft dark haze that drifts and thins.
+const AIR_SMOKE_FRAG: &str = r#"
+void main() {
+    float s = texture2D(Texture, uv).g;
+    float a = smoothstep(0.01, 0.6, s);
+    if (a <= 0.003) discard;
+    vec2 wp = world_pos();
+    float puff = vnoise(wp * 0.15 + vec2(0.0, time * 0.3)) * 0.5 + 0.5;
+    gl_FragColor = vec4(vec3(0.14, 0.14, 0.15) * (0.85 + 0.3 * puff), a * 0.55 * (0.7 + 0.3 * puff));
+}
+"#;
 /// Smoke: dark, soft, see-through puffs that thin as they age. Third field: alpha = smoke.
 const SMOKE_FRAG: &str = r#"
 void main() {
@@ -489,7 +492,6 @@ const GLASS_SPLAT: f32 = 2.6;
 const WOOD_SPLAT: f32 = 2.7;
 const OIL_SPLAT: f32 = 2.6;
 const ASH_SPLAT: f32 = 2.6;
-const FIRE_SPLAT: f32 = 6.0;
 const SMOKE_SPLAT: f32 = 10.0;
 /// The glow halo is much wider than the particle.
 const GLOW_SPLAT: f32 = 5.0;
@@ -527,6 +529,7 @@ pub struct Renderer {
     oil_mat: Shader,
     ash_mat: Shader,
     fire_mat: Shader,
+    air_smoke_mat: Shader,
     smoke_mat: Shader,
     steam_mat: Shader,
     glow_mat: Shader,
@@ -540,7 +543,8 @@ pub struct Renderer {
     /// Fifth field: red = wood, green = oil, blue = ash, alpha = how charred the wood is.
     field5: Option<(RenderTarget, u32, u32)>,
     /// Fire field: red = flame, green = flame weighted by its heat.
-    fire_field: Option<(RenderTarget, u32, u32)>,
+    /// The air field uploaded as a texture each frame (red flame, green smoke, blue heat).
+    air_tex: Option<(Texture2D, Image)>,
     detail: Option<(RenderTarget, u32, u32)>,
     pub style: Style,
 }
@@ -686,7 +690,8 @@ impl Renderer {
             wood_mat: material(&format!("{COMMON}{WOOD_FRAG}"), over, uniforms(), &["Detail"]),
             oil_mat: material(&format!("{COMMON}{OIL_FRAG}"), over, uniforms(), &[]),
             ash_mat: material(&format!("{COMMON}{ASH_FRAG}"), over, uniforms(), &["Detail"]),
-            fire_mat: material(&format!("{COMMON}{FIRE_FRAG}"), glow_blend, uniforms(), &[]),
+            fire_mat: material(&format!("{COMMON}{FLAME_FRAG}"), glow_blend, uniforms(), &[]),
+            air_smoke_mat: material(&format!("{COMMON}{AIR_SMOKE_FRAG}"), over, uniforms(), &[]),
             smoke_mat: material(&format!("{COMMON}{SMOKE_FRAG}"), over, uniforms(), &[]),
             steam_mat: material(&format!("{COMMON}{STEAM_FRAG}"), over, uniforms(), &["Extra"]),
             glow_mat: material(&format!("{COMMON}{GLOW_FRAG}"), glow_blend, uniforms(), &[]),
@@ -695,7 +700,7 @@ impl Renderer {
             field3: None,
             field4: None,
             field5: None,
-            fire_field: None,
+            air_tex: None,
             detail: None,
             style: Style::Smooth,
         }
@@ -711,6 +716,46 @@ impl Renderer {
                 draw_stress(world, ox, oy, scale);
             }
             Style::Smooth => self.draw_smooth(world, ox, oy, scale),
+        }
+    }
+
+    /// Draw the air field: upload it as a texture (red flame, green smoke, blue heat), then
+    /// draw its smoke as a haze and its flame additively on top.
+    fn draw_air(&mut self, world: &World, ox: f32, oy: f32, scale: f32) {
+        let f = &world.flame;
+        if !f.active {
+            return;
+        }
+        let (nx, ny) = (f.nx as u16, f.ny as u16);
+        let stale = !matches!(&self.air_tex, Some((_, img)) if img.width == nx && img.height == ny);
+        if stale {
+            let img = Image::gen_image_color(nx, ny, Color::new(0.0, 0.0, 0.0, 0.0));
+            let tex = Texture2D::from_image(&img);
+            tex.set_filter(FilterMode::Linear);
+            self.air_tex = Some((tex, img));
+        }
+        let (tex, img) = self.air_tex.as_mut().unwrap();
+        let to_byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
+        for (k, px) in img.bytes.chunks_exact_mut(4).enumerate() {
+            px[0] = to_byte(f.flame[k]);
+            px[1] = to_byte(f.smoke[k]);
+            px[2] = to_byte(f.heat[k] / 900.0);
+            px[3] = 255;
+        }
+        tex.update(img);
+        let dest = DrawTextureParams {
+            dest_size: Some(vec2(world.width * scale, world.height * scale)),
+            ..Default::default()
+        };
+        for m in [&self.air_smoke_mat, &self.fire_mat] {
+            m.set_uniform("texel", vec2(1.0 / nx as f32, 1.0 / ny as f32));
+            m.set_uniform("world", vec2(world.width, world.height));
+            // An uploaded texture isn't flipped like the render targets are.
+            m.set_uniform("up", -1.0f32);
+            m.set_uniform("time", get_time() as f32);
+            gl_use_material(m);
+            draw_texture_ex(tex, ox, oy, WHITE, dest.clone());
+            gl_use_default_material();
         }
     }
 
@@ -836,30 +881,6 @@ impl Renderer {
         }
         gl_use_default_material();
 
-        // Flames: tall soft shapes, centred a little above each flame, weighted by heat, plus
-        // a wide soft light (blue) that warms everything around the fire.
-        let rtf = ensure_target(&mut self.fire_field, fw, fh);
-        set_camera(&world_cam(&rtf));
-        clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
-        gl_use_material(&self.splat_mat);
-        let (flame_w, flame_h) = (FIRE_SPLAT * 0.8 * DIAMETER, FIRE_SPLAT * 2.2 * DIAMETER);
-        let glow_size = FIRE_SPLAT * 4.0 * DIAMETER;
-        for i in 0..world.len() {
-            if world.mat[i] != Material::Fire {
-                continue;
-            }
-            let p = world.pos[i];
-            let heat = ((world.temp[i] - 550.0) / 550.0).clamp(0.0, 1.0);
-            draw_texture_ex(&self.splat, p.x - flame_w * 0.5, p.y - flame_h * 0.65, Color::new(k, k * heat, 0.0, 0.0), DrawTextureParams {
-                dest_size: Some(vec2(flame_w, flame_h)),
-                ..Default::default()
-            });
-            draw_texture_ex(&self.splat, p.x - glow_size * 0.5, p.y - glow_size * 0.55, Color::new(0.0, 0.0, 0.14 * k * (0.4 + heat), 0.0), DrawTextureParams {
-                dest_size: Some(vec2(glow_size, glow_size)),
-                ..Default::default()
-            });
-        }
-        gl_use_default_material();
         // 2. Every sand grain and snow particle stamps its own randomly rotated speckle into the
         //    detail buffer, tinted by its tone, so the texture travels with the grains.
         set_camera(&world_cam(&detail));
@@ -925,17 +946,16 @@ impl Renderer {
         composite(&self.steam_mat, &rt2);
         composite(&self.smoke_mat, &rt3);
         composite(&self.glow_mat, &rt2);
-        composite(&self.fire_mat, &rtf);
+        self.draw_air(world, ox, oy, scale);
         draw_embers(world, ox, oy, scale);
     }
 }
 
-/// Embers: about one flame in six is also drawn as a short glowing streak along its motion,
-/// the sparks that shoot up through a fire.
+/// Sparks (fire particles) as short glowing streaks along their motion.
 fn draw_embers(world: &World, ox: f32, oy: f32, scale: f32) {
     let width = (0.12 * DIAMETER * scale).max(1.0);
     for i in 0..world.len() {
-        if world.mat[i] != Material::Fire || world.tint[i] < 0.83 {
+        if world.mat[i] != Material::Fire {
             continue;
         }
         let p = world.pos[i];

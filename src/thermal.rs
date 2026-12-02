@@ -67,6 +67,12 @@ impl World {
                 let ti = felt(mat[i], temp[i]);
                 let mut flow = 0.0;
                 let mut near = 0.0f32;
+                // How strongly it is coupled to everything it trades heat with, per step: the
+                // update is only stable while this stays under about one half (a particle can't
+                // give or take more heat than it holds). Flames hold little heat but conduct
+                // well, so without a limit their temperature overshot, flipped and ran off to
+                // infinity, and the NaN then spread into the water.
+                let mut coupling = 0.0f32;
                 for &j in &nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize] {
                     let j = j as usize;
                     let r2 = (pos[i] - pos[j]).length_squared();
@@ -77,6 +83,7 @@ impl World {
                     let (ki, kj) = (pi.conductivity, mat[j].props().conductivity);
                     let k = 2.0 * ki * kj / (ki + kj).max(1e-6);
                     flow += k_scale * k * w * (felt(mat[j], temp[j]) - ti);
+                    coupling += k_scale * k * w;
                     near += 1.0;
                 }
                 // Exposed surfaces (few neighbours) also trade heat with the air. A gas is thin
@@ -84,7 +91,13 @@ impl World {
                 // much more slowly, so a steam cloud lasts a few seconds before it rains out.
                 let exposure = (1.0 - near / 10.0).clamp(0.0, 1.0) * pi.air;
                 flow += air * exposure * pi.heat_capacity * (AMBIENT_TEMP - ti);
-                *out = temp[i] + flow * h / pi.heat_capacity;
+                coupling += air * exposure * pi.heat_capacity;
+                let step = coupling * h / pi.heat_capacity;
+                let limit = if step > 0.45 { 0.45 / step } else { 1.0 };
+                let t = temp[i] + flow * limit * h / pi.heat_capacity;
+                // Last line of defence: a temperature that is not a number becomes room
+                // temperature instead of poisoning its neighbours.
+                *out = if t.is_finite() { t.clamp(-273.0, 6000.0) } else { AMBIENT_TEMP };
             });
             std::mem::swap(&mut self.temp, &mut next);
         }
@@ -153,6 +166,13 @@ impl World {
 /// neighbours surround it (a packed one has six), or nothing sits just above it.
 const AIR_NEIGHBOURS: u32 = 6;
 
+/// Soot put into the air per second by each burning particle (it shows as smoke).
+const SOOT: f32 = 0.6;
+/// Particles hotter than this (deg C) warm the air above them, and how fast hot air heats a
+/// particle (per second, over its heat capacity).
+const AIR_WARM_ABOVE: f32 = 350.0;
+const AIR_HEATING: f32 = 1.5;
+
 impl World {
     /// Fire. A flammable particle (`MaterialProps::burn`) hotter than its ignition point burns
     /// where it touches air: it heats itself towards its burning temperature, uses up its fuel
@@ -173,7 +193,7 @@ impl World {
         let near2 = (1.3 * DIAMETER).powi(2);
         let room2 = (0.8 * DIAMETER).powi(2);
         let warm = 1.0 - (-1.5 * dt).exp();
-        let mut flames = Vec::new();
+        let mut sparks = Vec::new();
         let mut burnt = Vec::new();
         for i in 0..n {
             let Some(b) = self.mat[i].props().burn else { continue };
@@ -182,6 +202,8 @@ impl World {
             }
             let up = self.pos[i] - Vec2::new(0.0, DIAMETER);
             let (mut near, mut room_above, mut quenched) = (0u32, true, false);
+            // Which way the open air is: away from the solid and liquid around it.
+            let mut away = Vec2::ZERO;
             for &j in &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize] {
                 let j = j as usize;
                 // Wet: touching water quenches it (held below boiling, and it can't burn).
@@ -194,6 +216,7 @@ impl World {
                 }
                 if self.pos[j].distance_squared(self.pos[i]) < near2 {
                     near += 1;
+                    away += self.pos[i] - self.pos[j];
                 }
                 if self.pos[j].distance_squared(up) < room2 {
                     room_above = false;
@@ -209,43 +232,98 @@ impl World {
             }
             self.progress[i] += dt / b.seconds;
             self.temp[i] += (b.heat - self.temp[i]).max(0.0) * warm;
-            if room_above && self.rand() < b.flames * dt {
-                let jitter = Vec2::new(self.rand() - 0.5, self.rand() - 0.5) * (0.4 * DIAMETER);
-                flames.push(up + jitter);
+            {
+                // Flame and heat into the air on its open side (the air field carries them up
+                // as flames, and a little soot as smoke), and now and then a spark.
+                let open = if room_above { Vec2::new(0.0, -1.0) } else { away.normalize_or(Vec2::new(0.0, -1.0)) };
+                self.flame.feed(self.pos[i] + open * DIAMETER, 1.2 * DIAMETER, 1.0, b.heat - AMBIENT_TEMP, SOOT * dt);
+                if room_above && self.rand() < b.flames * dt {
+                    let jitter = Vec2::new(self.rand() - 0.5, self.rand() - 0.5) * (0.4 * DIAMETER);
+                    sparks.push(up + jitter);
+                }
             }
             if self.progress[i] >= 1.0 {
                 burnt.push((i, b.into));
             }
         }
         let mut unbond = false;
+        let mut gone = vec![false; n];
         for &(i, into) in &burnt {
             unbond |= self.mat[i].is_bondable();
-            self.mat[i] = into;
+            match into {
+                Some(m) => self.mat[i] = m,
+                None => gone[i] = true,
+            }
             self.progress[i] = 0.0;
             self.still[i] = 0;
         }
         if unbond {
             self.drop_stale_bonds();
         }
-        // Flames die down into smoke after their lifetime, and smoke thins out and is gone
-        // after its own (both kept in `progress`).
+        // Sparks and smoke die out after their lifetime (kept in `progress`).
         for i in 0..n {
-            let p = self.mat[i].props();
-            if let Some((life, into)) = p.lifetime {
-                self.progress[i] += dt / (life * (0.6 + 0.8 * self.tint[i]));
-                if self.progress[i] >= 1.0 {
-                    self.mat[i] = into;
-                    self.progress[i] = 0.0;
-                }
-            } else if let Some(life) = p.fades {
+            if let Some(life) = self.mat[i].props().fades {
                 self.progress[i] += dt / (life * (0.6 + 0.8 * self.tint[i]));
             }
         }
-        let keep: Vec<bool> = (0..n).map(|i| self.mat[i].props().fades.is_none() || self.progress[i] < 1.0).collect();
+        let keep: Vec<bool> =
+            (0..n).map(|i| !gone[i] && (self.mat[i].props().fades.is_none() || self.progress[i] < 1.0)).collect();
         self.retain_particles(&keep);
-        for p in flames {
+        for p in sparks {
             if p.x > RADIUS && p.y > RADIUS && p.x < self.width - RADIUS && p.y < self.height - RADIUS {
-                self.add(p, Material::Fire, Vec2::new(0.0, -15.0));
+                let v = Vec2::new((self.rand() - 0.5) * 30.0, -30.0 - 30.0 * self.rand());
+                self.add(p, Material::Fire, v);
+            }
+        }
+    }
+
+    /// The air (see flame.rs): mark what blocks it, feed it from sparks and hot particles,
+    /// step it, and let it heat the particles it washes over, so flames climb what is above
+    /// them and lava sends up a plume of hot air.
+    pub(crate) fn update_air(&mut self, dt: f32) {
+        let n = self.len();
+        let hot = |m: Material, t: f32| !m.is_gas() && t > AIR_WARM_ABOVE;
+        if !self.flame.active && !(0..n).any(|i| self.mat[i] == Material::Fire || hot(self.mat[i], self.temp[i])) {
+            return;
+        }
+        // Obstacles: every cell a solid or liquid particle covers.
+        self.flame.solid.iter_mut().for_each(|s| *s = false);
+        let (cell, nx, ny) = (self.flame.cell, self.flame.nx, self.flame.ny);
+        for i in 0..n {
+            if self.mat[i].is_gas() {
+                continue;
+            }
+            let p = self.pos[i];
+            let (x0, y0) = (((p.x - RADIUS) / cell).floor().max(0.0) as usize, ((p.y - RADIUS) / cell).floor().max(0.0) as usize);
+            let (x1, y1) = ((((p.x + RADIUS) / cell) as usize).min(nx - 1), (((p.y + RADIUS) / cell) as usize).min(ny - 1));
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    self.flame.solid[y * nx + x] = true;
+                }
+            }
+        }
+        // Sources: sparks carry a little flame; hot particles warm the air just above them.
+        for i in 0..n {
+            let (m, t, p) = (self.mat[i], self.temp[i], self.pos[i]);
+            if m == Material::Fire {
+                self.flame.feed(p, 0.6 * DIAMETER, 0.6, t - AMBIENT_TEMP, 0.0);
+            } else if hot(m, t) {
+                self.flame.warm(p - Vec2::new(0.0, DIAMETER), (t - AMBIENT_TEMP) * 0.3);
+            }
+        }
+        self.flame.step(dt);
+        // The air heats what it washes over (only heating: the air is thin).
+        if self.flame.active {
+            for i in 0..n {
+                let m = self.mat[i];
+                if m.is_gas() || m.props().inv_mass == 0.0 {
+                    continue;
+                }
+                let air = self.flame.heat_at(self.pos[i]) + AMBIENT_TEMP;
+                if air > self.temp[i] {
+                    let k = 1.0 - (-AIR_HEATING * dt / m.props().heat_capacity).exp();
+                    self.temp[i] += (air - self.temp[i]) * k;
+                }
             }
         }
     }

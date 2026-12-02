@@ -156,10 +156,11 @@ pub struct Burn {
     pub ignite: f32,
     /// While burning, it heats itself towards this temperature.
     pub heat: f32,
-    /// Seconds of fuel; burnt through, it becomes `into`.
+    /// Seconds of fuel; burnt through, it becomes `into` (`None`: it is gone).
     pub seconds: f32,
-    pub into: Material,
-    /// Flames thrown off per second while burning.
+    pub into: Option<Material>,
+    /// Sparks (embers) thrown off per second while burning. The flames themselves are in the
+    /// air field (see flame.rs).
     pub flames: f32,
 }
 
@@ -232,9 +233,6 @@ pub struct MaterialProps {
     /// liquid's density (water poured on a fire reaches the fuel through the flames), but it
     /// still heats what it touches.
     pub ghost: bool,
-    /// Turns into another material after about this many seconds (+-40% per particle), however
-    /// hot it still is: a flame dies down into smoke even in the middle of a fire.
-    pub lifetime: Option<(f32, Material)>,
 }
 
 const BASE: MaterialProps = MaterialProps {
@@ -252,7 +250,6 @@ const BASE: MaterialProps = MaterialProps {
     air: 1.0,
     jitter: 1.0,
     ghost: false,
-    lifetime: None,
 };
 
 const fn phase(to: Material, at: f32) -> Option<Phase> {
@@ -352,27 +349,27 @@ const PROPS: [MaterialProps; 14] = [
         strength: Some(Strength { tensile: 6000.0, compressive: 30000.0, crack_speed: 1.0 }),
         loose_mu: (0.6, 0.45),
         loose_sleep: 2.0,
-        burn: Some(Burn { ignite: 300.0, heat: 950.0, seconds: 4.0, into: Material::Ash, flames: 14.0 }),
+        burn: Some(Burn { ignite: 300.0, heat: 950.0, seconds: 4.0, into: Some(Material::Ash), flames: 0.25 }),
         ..BASE
     },
     // Oil: a light liquid that floats on water, catches easily and burns away fast.
     MaterialProps {
         inv_mass: 1.0 / 0.85, conductivity: 0.15, heat_capacity: 2.0,
         liquid: Some(Viscosity { set: -50.0, hot: 400.0, thick: 0.35, thin: 0.15, curve: 1.0 }),
-        burn: Some(Burn { ignite: 220.0, heat: 900.0, seconds: 3.0, into: Material::Smoke, flames: 24.0 }),
+        burn: Some(Burn { ignite: 220.0, heat: 900.0, seconds: 3.0, into: None, flames: 0.4 }),
         ..BASE
     },
-    // Fire: a flame. A very hot, light gas that rises and is gone in about half a second,
-    // fading into smoke. It holds little heat, so it takes a few flames to light wood.
+    // Fire: a spark, or fire painted by hand. A hot, light point that rises and is gone in about
+    // half a second, feeding flame and heat into the air as it goes (the flames themselves are
+    // the air field's, see flame.rs).
     MaterialProps {
         inv_mass: 1.0 / 0.03, conductivity: 1.5, heat_capacity: 0.12, gravity_scale: -0.9, drag: 5.0,
         gas: true,
         spawn_temp: 1100.0,
-        freeze: phase(Material::Smoke, 550.0),
+        fades: Some(0.5),
         air: 2.5,
         jitter: 0.25,
         ghost: true,
-        lifetime: Some((0.6, Material::Smoke)),
         ..BASE
     },
     // Smoke: a dark gas that rises and thins out until it is gone.
@@ -640,6 +637,8 @@ pub struct World {
     /// A drag in progress: what is held and where the cursor is (see `hold`). Applied
     /// before every step, so a frame that runs two steps still carries it right.
     pub drag: Option<(Grab, Vec2)>,
+    /// The air: a grid fluid carrying heat, flame and smoke (see flame.rs).
+    pub flame: crate::flame::Flame,
     /// Fixed-size neighbour lists, `MAX_NEIGHBORS` slots per particle.
     pub(crate) neighbors: Vec<u32>,
     pub(crate) neighbor_count: Vec<u8>,
@@ -792,6 +791,7 @@ impl World {
             ids: Vec::new(),
             next_id: 0,
             drag: None,
+            flame: crate::flame::Flame::new(width, height),
             neighbors: Vec::new(),
             neighbor_count: Vec::new(),
             pair_push: Vec::new(),
@@ -826,6 +826,7 @@ impl World {
         self.progress.clear();
         self.ids.clear();
         self.drag = None;
+        self.flame.clear();
         self.stress_u.clear();
         self.load.clear();
         self.bonds.clear();
@@ -869,6 +870,7 @@ impl World {
         self.ids.clone_from(&s.ids);
         self.next_id = self.next_id.max(s.ids.iter().copied().max().map_or(0, |m| m + 1));
         self.drag = None;
+        self.flame.clear();
         self.rng = s.rng;
         self.still = vec![0; n];
         self.stress_u = vec![Vec2::ZERO; n];
@@ -1042,6 +1044,7 @@ impl World {
             self.progress.clear();
         self.ids.clear();
         self.drag = None;
+        self.flame.clear();
         }
         retain(&mut self.stress_u, keep);
         retain(&mut self.load, keep);
@@ -1314,6 +1317,7 @@ impl World {
         self.weld_hot();
         self.sinter_snow(dt);
         self.burn(dt);
+        self.update_air(dt);
         self.stats.heat_ms = ms(t);
 
         self.grid_valid = true;
@@ -2129,10 +2133,10 @@ mod tests {
     fn wood_and_oil_burn_fire_and_smoke_fade() {
         let burn = |m: Material| m.props().burn.expect("flammable");
         assert!(burn(Material::Oil).ignite < burn(Material::Wood).ignite, "oil catches more easily than wood");
-        assert_eq!(burn(Material::Wood).into, Material::Ash);
-        assert_eq!(burn(Material::Oil).into, Material::Smoke);
+        assert_eq!(burn(Material::Wood).into, Some(Material::Ash));
+        assert_eq!(burn(Material::Oil).into, None, "oil burns away");
         assert!(Material::Fire.is_gas() && Material::Smoke.is_gas());
-        assert_eq!(Material::Fire.props().freeze.map(|p| p.to), Some(Material::Smoke));
+        assert!(Material::Fire.props().fades.is_some(), "sparks die out");
         assert!(Material::Smoke.props().fades.is_some());
         assert!(Material::Wood.is_bondable() && Material::Oil.is_fluid());
         assert!(Material::Wood.props().inv_mass > 1.0 && Material::Oil.props().inv_mass > 1.0, "both float on water");
@@ -2147,9 +2151,9 @@ mod tests {
         let mut saw_fire = false;
         for _ in 0..40 {
             run(&mut w, 30);
-            saw_fire |= w.count(Material::Fire) > 0;
+            saw_fire |= w.flame.flame.iter().any(|&f| f > 0.5);
         }
-        assert!(saw_fire, "burning wood throws off flames");
+        assert!(saw_fire, "burning wood makes flames in the air");
         assert!((w.count(Material::Wood) as f32) < wood0 as f32 * 0.67, "a good part of the wood burnt ({} of {wood0} left)", w.count(Material::Wood));
         assert!(w.count(Material::Ash) > 0, "it left ash");
     }
@@ -2205,5 +2209,20 @@ mod tests {
         w.heat_in(&Area::Rect { a: Vec2::new(40.0, 0.0), b: Vec2::new(50.0, 80.0) }, 400.0);
         run(&mut w, 900);
         assert!(w.count(Material::Oil) < oil / 4, "the slick burnt ({oil} -> {})", w.count(Material::Oil));
+    }
+
+    #[test]
+    fn lots_of_fire_over_water_never_makes_a_nan() {
+        let mut w = World::new(80.0, 80.0);
+        w.fill_rect(Vec2::new(0.0, 50.0), Vec2::new(80.0, 80.0), Material::Water);
+        w.fill_rect(Vec2::new(10.0, 30.0), Vec2::new(70.0, 49.0), Material::Fire);
+        for frame in 0..240 {
+            if frame % 10 == 0 {
+                w.fill_rect(Vec2::new(10.0, 40.0), Vec2::new(70.0, 49.0), Material::Fire);
+            }
+            w.step(1.0 / 60.0);
+            let bad = (0..w.len()).find(|&i| !w.temp[i].is_finite() || !w.pos[i].is_finite());
+            assert!(bad.is_none(), "frame {frame}: particle {bad:?} went non-finite");
+        }
     }
 }
