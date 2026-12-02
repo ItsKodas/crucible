@@ -1,0 +1,100 @@
+# Particles
+
+A 2D physics sandbox prototype in Rust. Sand, water, ice, steam and lava are position-based
+dynamics particles with real mass, momentum and temperature.
+
+## Run
+
+```powershell
+cargo run --release
+```
+
+| Input | Action |
+|---|---|
+| Left mouse | Use the selected tool |
+| Right mouse | Erase |
+| Shift + left drag, or middle drag | Fling particles with the mouse's velocity |
+| 1-6 | Paint sand / water / wall / ice / steam / lava |
+| 7 / 8 | Heat brush / cool brush |
+| Mouse wheel | Brush size |
+| Up / Down | Substeps (quality vs speed) |
+| Space | Pause (`.` steps one frame while paused) |
+| R / C | Reset demo / clear |
+| V | Toggle smooth rendering / plain squares |
+| T | Heat view (everything coloured by temperature) |
+| S | Stress view (every ice bond: red = tension, blue = compression, brighter = nearer breaking) |
+
+The overlay shows FPS, timings, particle counts, ice bodies and bonds, and the material and
+temperature under the cursor.
+
+## How it works
+
+### Simulation (`src/sim.rs`)
+
+Each 60 Hz frame is split into substeps (12 by default). Every substep:
+
+1. **Integrate**: apply gravity (steam has negative gravity and drag, so it rises) and predict positions.
+2. **Neighbours**: rebuild the spatial grid and a per-particle neighbour list that every later pass reuses.
+3. **Liquids** (water, lava): Position Based Fluids (Macklin & Müller 2013). Each liquid particle has a density constraint. Solids count towards it, so liquids push on solids and solids push back.
+4. **Contacts**: non-penetration for any pair that involves a solid, solved Gauss-Seidel style so piles support themselves. Grid cells are coloured 3×2 so cells of one colour can run in parallel.
+5. **Ice bodies** (`src/rigid.rs`): bonds strained too far by this substep's contacts snap, then every bonded group is pulled back to its rigid shape by shape matching (Müller et al. 2005).
+6. **Velocity**: derived from the position change, plus XSPH viscosity for liquids. Ice bodies get one shared rigid velocity.
+7. **Friction**: Coulomb friction on velocities, limited by how hard each contact pushed (as in Müller et al. 2020's XPBD rigid bodies).
+8. **Sleeping**: dry sand that has been slow and held up by solids for half a second is held still until something pushes it.
+
+Corrections are split by inverse mass, so momentum is conserved: heavy sand sinks through water, ice floats, and water jets shove sand.
+
+### Temperature (`src/thermal.rs`)
+
+Once per frame, heat flows between touching particles based on each material's conductivity and heat capacity, and exposed surfaces drift towards room temperature (20 °C). Then phase changes:
+
+| From | To | When |
+|---|---|---|
+| Water | Ice | below 0 °C, but only next to ice, a cold solid or the box wall, or below −10 °C. Ice grows inward from cold surfaces as a freezing front. |
+| Ice | Water | after absorbing its latent heat. It holds at 0 °C while melting, so icebergs last. |
+| Water | Steam | above 100 °C (steam condenses back below 90 °C) |
+| Sand | Lava | above 1700 °C (lava sets back into sand below 1400 °C) |
+
+### Ice (`src/rigid.rs`)
+
+Water that freezes, and ice you paint, bonds to the ice it touches. Each connected group of bonds is one rigid body that floats, tumbles and can be flung. Loose ice and tiny chunks behave and look like snow.
+
+**Stress.** Once per frame, each body works out the force in every bond, the way a truss is analysed:
+1. Measure the outside forces on each particle (gravity, contacts, water, floor), smoothed over 0.08 s so a gentle landing isn't an infinite force.
+2. The body moves as one rigid piece, so whatever force a particle needs beyond its own outside force must come through its bonds.
+3. Solve the spring network for each bond's tension or compression (conjugate gradients, warm-started each frame).
+
+Bonds past their limit snap. Ice is 5× weaker in tension than in compression, and each bond's strength varies ±30%. The worst bonds snap first and the stress is re-solved, so cracks run through the ice. A long bar sags and cracks in the middle, a heavy load breaks it where it lands, and a hard landing splits a block into a few big chunks.
+
+When bodies hit the floor, walls or each other, any rebound the position solve creates is cancelled with an impulse on the whole body (as in Müller et al. 2020's XPBD rigid bodies), so ice lands and pivots instead of bouncing.
+
+### Rendering (`src/render.rs`)
+
+Particles are stamped as soft blobs into offscreen buffers, and shaders join touching blobs into smooth bodies:
+- water: deeper blue with depth, a lit surface rim and foam
+- sand: gritty, with texture that moves with the grains
+- stone: textured with bevelled edges
+- ice: translucent with bright edges
+- lava: glowing, crusting over as it cools
+- steam: soft and translucent
+
+Anything hotter than about 450 °C glows.
+
+## Testing tools
+
+```powershell
+cargo run --release -- --bench      # solver cost at 5k-50k particles
+cargo run --release -- --rest       # sand and water scenes that should settle
+cargo run --release -- --thermal    # freezing, iceberg drops, floating, boiling, melting
+cargo run --release -- --snapshot   # renders the demo to target/snapshots/*.png (plain squares)
+cargo run --release -- --shot target/shot.png 240   # runs the game for 240 frames, saves a screenshot
+```
+
+Environment variables override parameters for experiments: `P_SUB`, `P_ITERS`, `P_SOFT`, `P_VISC`, `P_WET`, `P_FRIC`, `P_SLEEP`, `P_DELAY`, `P_COUNTS`, `P_ONLY`, `P_TRACE`.
+
+## Known limits
+
+- CPU only. Measured on a Ryzen 7 9800X3D at 12 substeps: about 12k particles at roughly 50 fps (simulation only).
+- A tightly packed slab of sand can float on water as a raft. Grains and water particles are the same size, so water can't seep up through it.
+- Ice is lighter than real ice (0.8 instead of 0.92 of water's density), because buoyancy in this model is otherwise too weak to lift it.
+- Freezing doesn't release latent heat (only melting absorbs it).

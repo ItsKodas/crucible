@@ -1,0 +1,703 @@
+//! Smooth renderer.
+//!
+//! Everything is drawn as continuous bodies ("metaballs"): every particle is stamped as a
+//! soft blob into an offscreen field texture (red = water, green = wall, blue = sand, alpha =
+//! water foam), so touching particles' blobs add up and merge. Full-screen shaders then cut
+//! the field at a threshold, which gives one smooth surface, and shade it: water gets darker
+//! with depth, a bright surface rim, foam where it moves fast and some transparency; walls
+//! become textured stone with lit bevelled edges; sand becomes one gritty mass. The sand's
+//! grit comes from a second buffer where each grain stamps its own rotated speckle, so the
+//! texture moves with the sand instead of sliding over it.
+
+use crate::sim::{DIAMETER, Material, World};
+use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation, PipelineParams};
+use macroquad::prelude::*;
+use macroquad::material::Material as Shader;
+
+/// Splat size as a multiple of the particle diameter. Bigger blobs merge more.
+const WATER_SPLAT: f32 = 2.6;
+const WALL_SPLAT: f32 = 3.0;
+const SAND_SPLAT: f32 = 3.0;
+/// Field strength of one splat at its centre. The shaders cut the field at `T` (0.35), so a
+/// lone droplet still shows as a small drop, while a body of water saturates.
+const SPLAT_INTENSITY: f32 = 0.5;
+/// Size of each sand grain's speckle stamp in the detail buffer, as a multiple of the
+/// diameter. Big enough that neighbouring stamps overlap and leave no gaps.
+const DETAIL_SIZE: f32 = 1.8;
+
+const VERTEX: &str = r#"#version 100
+attribute vec3 position;
+attribute vec2 texcoord;
+attribute vec4 color0;
+varying highp vec2 uv;
+varying lowp vec4 color;
+uniform mat4 Model;
+uniform mat4 Projection;
+void main() {
+    gl_Position = Projection * Model * vec4(position, 1);
+    color = color0 / 255.0;
+    uv = texcoord;
+}
+"#;
+
+/// Additive stamp: the blob texture times the per-particle channel colour.
+const SPLAT_FRAG: &str = r#"#version 100
+precision mediump float;
+varying highp vec2 uv;
+varying lowp vec4 color;
+uniform sampler2D Texture;
+void main() {
+    gl_FragColor = color * texture2D(Texture, uv).r;
+}
+"#;
+
+/// Sand speckle stamp: the speckle texture times the grain's colour (normal blending).
+const DETAIL_FRAG: &str = r#"#version 100
+precision mediump float;
+varying highp vec2 uv;
+varying lowp vec4 color;
+uniform sampler2D Texture;
+void main() {
+    gl_FragColor = color * texture2D(Texture, uv);
+}
+"#;
+
+/// Shared by both composite shaders: field sampling, gradients, world position, noise.
+const COMMON: &str = r#"#version 100
+precision highp float;
+varying highp vec2 uv;
+varying lowp vec4 color;
+uniform sampler2D Texture;
+uniform vec2 texel;   // one field pixel, in texture coordinates
+uniform vec2 world;   // world size in world units
+uniform float up;     // +1 if world "up" is +v in the texture, -1 if it is -v
+uniform float time;
+
+const float T = 0.35;
+
+// Sine-free hash (Dave Hoskins). The usual fract(sin(...)) hash loses precision on some
+// GPUs at world-sized coordinates, which showed up as visible blocks.
+float hash(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash(i);
+    float b = hash(i + vec2(1.0, 0.0));
+    float c = hash(i + vec2(0.0, 1.0));
+    float d = hash(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+// World position, y down.
+vec2 world_pos() { return vec2(uv.x, up > 0.0 ? 1.0 - uv.y : uv.y) * world; }
+// Field gradient in world orientation (x right, y down); it points into the body.
+vec2 gradient(int channel) {
+    vec4 gx = texture2D(Texture, uv + vec2(texel.x, 0.0)) - texture2D(Texture, uv - vec2(texel.x, 0.0));
+    vec4 gy = texture2D(Texture, uv + vec2(0.0, texel.y)) - texture2D(Texture, uv - vec2(0.0, texel.y));
+    if (channel == 0) return vec2(gx.r, -up * gy.r);
+    if (channel == 1) return vec2(gx.g, -up * gy.g);
+    return vec2(gx.b, -up * gy.b);
+}
+"#;
+
+const WATER_FRAG: &str = r#"
+// Water body field. Sand inside water counts as filled, so grains sitting in water don't
+// punch bubble-like holes (with their own surface rims) into it. Outside water (w = 0)
+// sand adds nothing.
+float wet(vec4 f) { return f.r + min(f.b, 2.0 * f.r); }
+
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    float w = wet(f);
+    float body = smoothstep(T - 0.04, T + 0.04, w);
+    if (body <= 0.001) discard;
+
+    // How deep below the surface: march upwards through the field.
+    float depth = 0.0;
+    for (int k = 1; k <= 16; k++) {
+        vec2 q = uv + vec2(0.0, up * texel.y * 3.5 * float(k));
+        depth += smoothstep(T - 0.1, T + 0.1, wet(texture2D(Texture, q)));
+    }
+    depth /= 16.0;
+
+    vec3 shallow = vec3(0.20, 0.58, 0.92);
+    vec3 deep = vec3(0.02, 0.13, 0.38);
+    vec3 col = mix(shallow, deep, depth);
+
+    // Surface: a bright rim along the edge of the body, lit from above.
+    vec2 g = gradient(0);
+    float gl = length(g);
+    vec2 n = gl > 1e-5 ? -g / gl : vec2(0.0, -1.0);
+    float rim = 1.0 - smoothstep(T, T + 0.22, w);
+    float lit = max(dot(n, normalize(vec2(-0.35, -1.0))), 0.0);
+    col += vec3(0.55, 0.82, 1.0) * rim * (0.3 + 0.7 * lit);
+
+    // Gentle moving caustic shimmer inside the body.
+    vec2 wp = world_pos();
+    float shimmer = vnoise(wp * 0.35 + vec2(time * 0.6, time * 0.25)) * vnoise(wp * 0.7 - vec2(time * 0.4, 0.0));
+    col += vec3(0.10, 0.16, 0.20) * shimmer * (1.0 - depth);
+
+    // Foam where the water moves fast.
+    float foam = clamp(f.a / max(w, 0.001), 0.0, 1.0);
+    col = mix(col, vec3(0.93, 0.97, 1.0), foam * 0.85);
+
+    float alpha = mix(0.6, 0.94, depth);
+    alpha = max(alpha, max(rim * 0.9, foam));
+    gl_FragColor = vec4(col, alpha * body);
+}
+"#;
+
+/// Sand as one joined mass with a gritty texture. The grit comes from the detail buffer,
+/// where every grain stamped its own rotated speckle pattern, so it moves with the sand.
+const SAND_FRAG: &str = r#"
+uniform sampler2D Detail;
+
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    float s = f.b;
+
+    // Detail buffer: red = speckle, green = the grain's overall tone, both weighted by
+    // coverage in alpha.
+    vec4 d = texture2D(Detail, uv);
+    float grain = d.a > 0.02 ? clamp(d.r / d.a, 0.0, 1.0) : 0.5;
+    float broad = d.a > 0.02 ? clamp(d.g / d.a, 0.0, 1.0) : 0.5;
+
+    // Grainy outline: jitter the cut-off with the speckle, so the edge moves with the sand.
+    float edge_t = T + (grain - 0.5) * 0.22;
+    float body = smoothstep(edge_t - 0.03, edge_t + 0.03, s);
+    if (body <= 0.001) discard;
+
+    // How far below the pile's surface (march upwards through the field).
+    float depth = 0.0;
+    for (int k = 1; k <= 8; k++) {
+        vec2 q = uv + vec2(0.0, up * texel.y * 3.0 * float(k));
+        depth += smoothstep(T - 0.1, T + 0.1, texture2D(Texture, q).b);
+    }
+    depth /= 8.0;
+
+    // Grit: each grain's own tone, then its speckle (mostly mid-tones, some dark mineral
+    // specks and bright quartz glints, baked into the speckle stamp).
+    vec3 col = mix(vec3(0.66, 0.50, 0.30), vec3(0.93, 0.80, 0.56), 0.35 + 0.45 * broad);
+    col *= mix(0.55, 1.3, grain);
+
+    // Light from above: a sunlit surface, shade deeper in the pile and on the underside.
+    vec2 g = gradient(2);
+    float gl = length(g);
+    float rim = 1.0 - smoothstep(T, T + 0.3, s);
+    float lit = gl > 1e-5 ? dot(-g / gl, normalize(vec2(-0.45, -1.0))) : 0.0;
+    col *= 1.0 - 0.22 * depth;
+    col *= 1.0 + 0.28 * max(lit, 0.0) * rim;
+    col *= 1.0 - 0.3 * max(-lit, 0.0) * rim;
+    gl_FragColor = vec4(min(col, vec3(1.0)), body);
+}
+"#;
+
+const STONE_FRAG: &str = r#"
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    float k = f.g;
+    float body = smoothstep(T - 0.04, T + 0.04, k);
+    if (body <= 0.001) discard;
+
+    vec2 wp = world_pos();
+    float n = vnoise(wp * 0.6) * 0.5 + vnoise(wp * 2.2) * 0.3 + vnoise(wp * 7.0) * 0.2;
+    vec3 col = mix(vec3(0.27, 0.28, 0.31), vec3(0.50, 0.51, 0.55), n);
+
+    // Bevel: edges facing the top-left catch the light, the others fall into shadow.
+    vec2 g = gradient(1);
+    float gl = length(g);
+    float edge = 1.0 - smoothstep(T, T + 0.45, k);
+    float lit = gl > 1e-5 ? dot(-g / gl, normalize(vec2(-1.0, -1.0))) : 0.0;
+    col *= 1.0 + 0.45 * lit * edge;
+    col *= 0.8 + 0.2 * smoothstep(T, 1.0, k);
+    gl_FragColor = vec4(col, body);
+}
+"#;
+
+/// Ice: translucent pale blue with bright, lit edges. Reads the second field (red = ice).
+const ICE_FRAG: &str = r#"
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    float k = f.r;
+    float body = smoothstep(T - 0.03, T + 0.03, k);
+    if (body <= 0.001) discard;
+    vec2 g = gradient(0);
+    float gl = length(g);
+    float rim = 1.0 - smoothstep(T, T + 0.35, k);
+    float lit = gl > 1e-5 ? dot(-g / gl, normalize(vec2(-0.5, -1.0))) : 0.0;
+    float inner = smoothstep(T, 1.0, k);
+    vec3 col = mix(vec3(0.80, 0.93, 1.0), vec3(0.50, 0.74, 0.90), inner);
+    col += vec3(0.85, 0.95, 1.0) * rim * (0.25 + 0.55 * max(lit, 0.0));
+    col *= 1.0 - 0.2 * max(-lit, 0.0) * rim;
+    float alpha = mix(0.78, 0.97, rim);
+    gl_FragColor = vec4(min(col, vec3(1.0)), alpha * body);
+}
+"#;
+
+/// Snow (loose ice and tiny chunks): matte bright white with powdery grit, bluish shade deeper
+/// in a drift, a rough edge and the odd sparkle. Third field: red = snow. The grit comes from
+/// the detail buffer, where every snow particle stamps its own speckle, so it moves with the
+/// flakes.
+const SNOW_FRAG: &str = r#"
+uniform sampler2D Detail;
+
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    float s = f.r;
+    vec4 d = texture2D(Detail, uv);
+    float grain = d.a > 0.02 ? clamp(d.r / d.a, 0.0, 1.0) : 0.5;
+    float edge_t = T + (grain - 0.5) * 0.22;
+    float body = smoothstep(edge_t - 0.03, edge_t + 0.03, s);
+    if (body <= 0.001) discard;
+
+    float depth = 0.0;
+    for (int k = 1; k <= 8; k++) {
+        vec2 q = uv + vec2(0.0, up * texel.y * 3.0 * float(k));
+        depth += smoothstep(T - 0.1, T + 0.1, texture2D(Texture, q).r);
+    }
+    depth /= 8.0;
+
+    vec2 g = gradient(0);
+    float gl = length(g);
+    float rim = 1.0 - smoothstep(T, T + 0.35, s);
+    float lit = gl > 1e-5 ? dot(-g / gl, normalize(vec2(-0.45, -1.0))) : 0.0;
+    vec3 col = vec3(0.94, 0.97, 1.0) * mix(0.88, 1.03, grain);
+    col = mix(col, vec3(0.72, 0.82, 0.95), depth * 0.35);
+    col *= 1.0 + 0.1 * max(lit, 0.0) * rim;
+    col *= 1.0 - 0.25 * max(-lit, 0.0) * rim;
+    if (grain > 0.94) col = vec3(1.0);
+    gl_FragColor = vec4(min(col, vec3(1.0)), body);
+}
+"#;
+
+/// Lava: glowing where hot, darkening to a crust at the surface and as it cools. Second
+/// field: green = lava, alpha = heat glow. The swirls come from the third field's green
+/// channel, where each lava particle stamped its own random tone, so they flow with the lava.
+const LAVA_FRAG: &str = r#"
+uniform sampler2D Extra;
+
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    float l = f.g;
+    float body = smoothstep(T - 0.04, T + 0.04, l);
+    if (body <= 0.001) discard;
+    float hot = clamp(f.a / max(l, 0.001), 0.0, 1.0);
+    float flow = clamp(texture2D(Extra, uv).g / max(l, 0.001), 0.0, 1.0);
+    flow = smoothstep(0.2, 0.8, flow);
+    float rim = 1.0 - smoothstep(T, T + 0.3, l);
+    float heat = clamp(hot * (0.7 + 0.6 * flow) - rim * 0.35, 0.0, 1.0);
+    vec3 col = mix(vec3(0.16, 0.05, 0.03), vec3(0.85, 0.20, 0.03), smoothstep(0.0, 0.45, heat));
+    col = mix(col, vec3(1.0, 0.72, 0.22), smoothstep(0.45, 0.85, heat));
+    col = mix(col, vec3(1.0, 0.97, 0.75), smoothstep(0.85, 1.0, heat));
+    gl_FragColor = vec4(col, body);
+}
+"#;
+
+/// Steam: soft, translucent white. Second field: blue = steam. Puffs come from the third
+/// field's blue channel (each steam particle's own tone), so they drift with the steam.
+const STEAM_FRAG: &str = r#"
+uniform sampler2D Extra;
+
+void main() {
+    float s = texture2D(Texture, uv).b;
+    float a = smoothstep(0.03, 0.5, s);
+    if (a <= 0.001) discard;
+    float puff = clamp(texture2D(Extra, uv).b / max(s, 0.001), 0.0, 1.0);
+    gl_FragColor = vec4(vec3(0.88, 0.90, 0.93), a * (0.22 + 0.4 * puff));
+}
+"#;
+
+/// Heat glow: an additive orange halo around anything hot. Second field: alpha = glow.
+const GLOW_FRAG: &str = r#"
+void main() {
+    float g = clamp(texture2D(Texture, uv).a, 0.0, 1.0);
+    if (g < 0.01) discard;
+    vec3 c = mix(vec3(0.9, 0.2, 0.02), vec3(1.0, 0.75, 0.3), g);
+    gl_FragColor = vec4(c * g * 0.55, 1.0);
+}
+"#;
+
+/// Splat sizes for the second field (multiples of the diameter).
+const ICE_SPLAT: f32 = 2.6;
+const SNOW_SPLAT: f32 = 2.4;
+const LAVA_SPLAT: f32 = 2.8;
+const STEAM_SPLAT: f32 = 5.5;
+/// The glow halo is much wider than the particle.
+const GLOW_SPLAT: f32 = 5.0;
+
+/// How strongly a particle glows at temperature `t` (deg C): from dull red heat at ~450.
+fn glow(t: f32) -> f32 {
+    ((t - 450.0) / 1500.0).clamp(0.0, 1.0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Style {
+    Smooth,
+    Squares,
+    /// Every particle coloured by its temperature.
+    Heat,
+    /// The normal look with every ice bond drawn on top, coloured by its load.
+    Stress,
+}
+
+pub struct Renderer {
+    splat: Texture2D,
+    speckle: Texture2D,
+    splat_mat: Shader,
+    detail_mat: Shader,
+    water_mat: Shader,
+    stone_mat: Shader,
+    sand_mat: Shader,
+    ice_mat: Shader,
+    snow_mat: Shader,
+    lava_mat: Shader,
+    steam_mat: Shader,
+    glow_mat: Shader,
+    field: Option<(RenderTarget, u32, u32)>,
+    /// Second field: red = ice, green = lava, blue = steam, alpha = heat glow.
+    field2: Option<(RenderTarget, u32, u32)>,
+    /// Third field: red = snow, green/blue = lava/steam particle tones (weighted).
+    field3: Option<(RenderTarget, u32, u32)>,
+    detail: Option<(RenderTarget, u32, u32)>,
+    pub style: Style,
+}
+
+/// Reuse a render target of the right size, or make a new one.
+fn ensure_target(slot: &mut Option<(RenderTarget, u32, u32)>, w: u32, h: u32) -> RenderTarget {
+    match slot {
+        Some((rt, sw, sh)) if *sw == w && *sh == h => rt.clone(),
+        _ => {
+            let rt = render_target(w, h);
+            rt.texture.set_filter(FilterMode::Linear);
+            *slot = Some((rt.clone(), w, h));
+            rt
+        }
+    }
+}
+
+fn blob_texture() -> Texture2D {
+    const S: u16 = 64;
+    let mut img = Image::gen_image_color(S, S, Color::new(0.0, 0.0, 0.0, 0.0));
+    for y in 0..S {
+        for x in 0..S {
+            let u = (x as f32 + 0.5) / S as f32 * 2.0 - 1.0;
+            let v = (y as f32 + 0.5) / S as f32 * 2.0 - 1.0;
+            let r2 = (u * u + v * v).min(1.0);
+            let k = (1.0 - r2) * (1.0 - r2);
+            img.set_pixel(x as u32, y as u32, Color::new(k, k, k, k));
+        }
+    }
+    let t = Texture2D::from_image(&img);
+    t.set_filter(FilterMode::Linear);
+    t
+}
+
+/// A small soft disc of random speckle that each sand grain stamps into the detail buffer:
+/// red = speckle brightness (mostly mid-tones, some dark mineral specks, a few bright quartz
+/// glints), green = 1 so the stamp's colour can carry the grain's overall tone, alpha = a soft
+/// round coverage. About one texel per screen pixel at normal zoom, so the grit stays crisp.
+fn speckle_texture() -> Texture2D {
+    const S: u16 = 12;
+    let mut img = Image::gen_image_color(S, S, Color::new(0.0, 0.0, 0.0, 0.0));
+    let mut rng: u32 = 0x9E37_79B9;
+    let mut rand = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng as f32 / u32::MAX as f32
+    };
+    for y in 0..S {
+        for x in 0..S {
+            let u = (x as f32 + 0.5) / S as f32 * 2.0 - 1.0;
+            let v = (y as f32 + 0.5) / S as f32 * 2.0 - 1.0;
+            let r = (u * u + v * v).sqrt();
+            let cover = (1.0 - ((r - 0.55) / 0.45).clamp(0.0, 1.0)).powi(2);
+            let roll = rand();
+            let tone = if roll < 0.08 {
+                0.12
+            } else if roll > 0.96 {
+                0.97
+            } else {
+                0.38 + 0.26 * rand()
+            };
+            img.set_pixel(x as u32, y as u32, Color::new(tone, 1.0, 1.0, cover));
+        }
+    }
+    let t = Texture2D::from_image(&img);
+    t.set_filter(FilterMode::Linear);
+    t
+}
+
+fn material(
+    fragment: &str,
+    blend: PipelineParams,
+    uniforms: Vec<UniformDesc>,
+    textures: &[&str],
+) -> Shader {
+    load_material(ShaderSource::Glsl { vertex: VERTEX, fragment }, MaterialParams {
+        pipeline_params: blend,
+        uniforms,
+        textures: textures.iter().map(|t| t.to_string()).collect(),
+    })
+    .unwrap_or_else(|e| panic!("shader failed to compile: {e:?}"))
+}
+
+impl Renderer {
+    pub fn new() -> Self {
+        let additive = PipelineParams {
+            color_blend: Some(BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::One)),
+            alpha_blend: Some(BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::One)),
+            ..Default::default()
+        };
+        let over = PipelineParams {
+            color_blend: Some(BlendState::new(
+                Equation::Add,
+                BlendFactor::Value(BlendValue::SourceAlpha),
+                BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+            )),
+            alpha_blend: Some(BlendState::new(Equation::Add, BlendFactor::Zero, BlendFactor::One)),
+            ..Default::default()
+        };
+        let uniforms = || {
+            vec![
+                UniformDesc::new("texel", UniformType::Float2),
+                UniformDesc::new("world", UniformType::Float2),
+                UniformDesc::new("up", UniformType::Float1),
+                UniformDesc::new("time", UniformType::Float1),
+            ]
+        };
+        // Stamps that overlap keep a coverage-weighted colour (premultiplied by alpha), so
+        // the shader can divide by alpha to recover the stamped values.
+        let stamp = PipelineParams {
+            color_blend: Some(BlendState::new(
+                Equation::Add,
+                BlendFactor::Value(BlendValue::SourceAlpha),
+                BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+            )),
+            alpha_blend: Some(BlendState::new(
+                Equation::Add,
+                BlendFactor::One,
+                BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+            )),
+            ..Default::default()
+        };
+        // Glow adds light on top of everything.
+        let glow_blend = PipelineParams {
+            color_blend: Some(BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::One)),
+            alpha_blend: Some(BlendState::new(Equation::Add, BlendFactor::Zero, BlendFactor::One)),
+            ..Default::default()
+        };
+        Self {
+            splat: blob_texture(),
+            speckle: speckle_texture(),
+            splat_mat: material(SPLAT_FRAG, additive, vec![], &[]),
+            detail_mat: material(DETAIL_FRAG, stamp, vec![], &[]),
+            water_mat: material(&format!("{COMMON}{WATER_FRAG}"), over, uniforms(), &[]),
+            stone_mat: material(&format!("{COMMON}{STONE_FRAG}"), over, uniforms(), &[]),
+            sand_mat: material(&format!("{COMMON}{SAND_FRAG}"), over, uniforms(), &["Detail"]),
+            ice_mat: material(&format!("{COMMON}{ICE_FRAG}"), over, uniforms(), &[]),
+            snow_mat: material(&format!("{COMMON}{SNOW_FRAG}"), over, uniforms(), &["Detail"]),
+            lava_mat: material(&format!("{COMMON}{LAVA_FRAG}"), over, uniforms(), &["Extra"]),
+            steam_mat: material(&format!("{COMMON}{STEAM_FRAG}"), over, uniforms(), &["Extra"]),
+            glow_mat: material(&format!("{COMMON}{GLOW_FRAG}"), glow_blend, uniforms(), &[]),
+            field: None,
+            field2: None,
+            field3: None,
+            detail: None,
+            style: Style::Smooth,
+        }
+    }
+
+    /// Draw the world into the rectangle at (ox, oy), `scale` screen pixels per world unit.
+    pub fn draw(&mut self, world: &World, ox: f32, oy: f32, scale: f32) {
+        match self.style {
+            Style::Squares => draw_squares(world, ox, oy, scale, |_| true, false),
+            Style::Heat => draw_squares(world, ox, oy, scale, |_| true, true),
+            Style::Stress => {
+                self.draw_smooth(world, ox, oy, scale);
+                draw_stress(world, ox, oy, scale);
+            }
+            Style::Smooth => self.draw_smooth(world, ox, oy, scale),
+        }
+    }
+
+    fn draw_smooth(&mut self, world: &World, ox: f32, oy: f32, scale: f32) {
+        let fw = (world.width * scale).round().max(1.0) as u32;
+        let fh = (world.height * scale).round().max(1.0) as u32;
+        let rt = ensure_target(&mut self.field, fw, fh);
+        let detail = ensure_target(&mut self.detail, fw, fh);
+        let world_cam = |target: &RenderTarget| {
+            let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, world.width, world.height));
+            cam.render_target = Some(target.clone());
+            cam
+        };
+
+        // 1. Stamp every particle into the fields as a soft blob, in world coordinates:
+        //    field 1 = water, wall, sand (+ water foam); field 2 = ice, lava, steam (+ glow).
+        set_camera(&world_cam(&rt));
+        clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+        gl_use_material(&self.splat_mat);
+        let stamp = |size: f32, color: Color, p: Vec2| {
+            let s = size * DIAMETER;
+            draw_texture_ex(&self.splat, p.x - s * 0.5, p.y - s * 0.5, color, DrawTextureParams {
+                dest_size: Some(vec2(s, s)),
+                ..Default::default()
+            });
+        };
+        let k = SPLAT_INTENSITY;
+        for i in 0..world.len() {
+            let p = vec2(world.pos[i].x, world.pos[i].y);
+            match world.mat[i] {
+                Material::Water => {
+                    let foam = (world.vel[i].length() / 160.0).clamp(0.0, 1.0);
+                    stamp(WATER_SPLAT, Color::new(k, 0.0, 0.0, k * foam * foam), p);
+                }
+                Material::Wall => stamp(WALL_SPLAT, Color::new(0.0, k, 0.0, 0.0), p),
+                Material::Sand => stamp(SAND_SPLAT, Color::new(0.0, 0.0, k, 0.0), p),
+                _ => {}
+            }
+        }
+        gl_use_default_material();
+
+        // Loose ice (single particles and tiny chunks) is drawn as snow, solid bodies as ice.
+        let snow: Vec<bool> =
+            (0..world.len()).map(|i| world.mat[i] == Material::Ice && !world.is_solid_ice(i)).collect();
+
+        let rt2 = ensure_target(&mut self.field2, fw, fh);
+        set_camera(&world_cam(&rt2));
+        clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+        gl_use_material(&self.splat_mat);
+        for i in 0..world.len() {
+            let p = vec2(world.pos[i].x, world.pos[i].y);
+            let hot = glow(world.temp[i]);
+            match world.mat[i] {
+                Material::Ice if !snow[i] => stamp(ICE_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
+                Material::Lava => stamp(LAVA_SPLAT, Color::new(0.0, k, 0.0, k * hot), p),
+                Material::Steam => stamp(STEAM_SPLAT, Color::new(0.0, 0.0, 0.6 * k, 0.0), p),
+                _ => {}
+            }
+            if hot > 0.0 {
+                stamp(GLOW_SPLAT, Color::new(0.0, 0.0, 0.0, 0.35 * k * hot), p);
+            }
+        }
+        gl_use_default_material();
+
+        let rt3 = ensure_target(&mut self.field3, fw, fh);
+        set_camera(&world_cam(&rt3));
+        clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+        gl_use_material(&self.splat_mat);
+        for i in 0..world.len() {
+            let p = vec2(world.pos[i].x, world.pos[i].y);
+            let t = world.tint[i];
+            match world.mat[i] {
+                _ if snow[i] => stamp(SNOW_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
+                // Each lava and steam particle's own tone, for textures that move with them.
+                Material::Lava => stamp(LAVA_SPLAT, Color::new(0.0, k * t, 0.0, 0.0), p),
+                Material::Steam => stamp(STEAM_SPLAT, Color::new(0.0, 0.0, 0.6 * k * t, 0.0), p),
+                _ => {}
+            }
+        }
+        gl_use_default_material();
+
+        // 2. Every sand grain and snow particle stamps its own randomly rotated speckle into the
+        //    detail buffer, tinted by its tone, so the texture travels with the grains.
+        set_camera(&world_cam(&detail));
+        clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+        gl_use_material(&self.detail_mat);
+        let ds = DETAIL_SIZE * DIAMETER;
+        for i in 0..world.len() {
+            if world.mat[i] != Material::Sand && !snow[i] {
+                continue;
+            }
+            let p = world.pos[i];
+            let t = world.tint[i];
+            draw_texture_ex(&self.speckle, p.x - ds * 0.5, p.y - ds * 0.5, Color::new(1.0, 0.15 + 0.85 * t, 1.0, 1.0), DrawTextureParams {
+                dest_size: Some(vec2(ds, ds)),
+                rotation: t * std::f32::consts::TAU * 7.0,
+                ..Default::default()
+            });
+        }
+        gl_use_default_material();
+        set_default_camera();
+
+        // 3. Back to front: stone, sand, snow, ice, lava, translucent water, steam, then glow.
+        let dest = DrawTextureParams {
+            dest_size: Some(vec2(world.width * scale, world.height * scale)),
+            flip_y: true,
+            ..Default::default()
+        };
+        let set_uniforms = |m: &Shader| {
+            m.set_uniform("texel", vec2(1.0 / fw as f32, 1.0 / fh as f32));
+            m.set_uniform("world", vec2(world.width, world.height));
+            m.set_uniform("up", 1.0f32);
+            m.set_uniform("time", get_time() as f32);
+        };
+        let composite = |m: &Shader, field: &RenderTarget| {
+            set_uniforms(m);
+            gl_use_material(m);
+            draw_texture_ex(&field.texture, ox, oy, WHITE, dest.clone());
+            gl_use_default_material();
+        };
+
+        composite(&self.stone_mat, &rt);
+        self.sand_mat.set_texture("Detail", detail.texture.clone());
+        composite(&self.sand_mat, &rt);
+        self.snow_mat.set_texture("Detail", detail.texture.clone());
+        composite(&self.snow_mat, &rt3);
+        composite(&self.ice_mat, &rt2);
+        self.lava_mat.set_texture("Extra", rt3.texture.clone());
+        composite(&self.lava_mat, &rt2);
+        composite(&self.water_mat, &rt);
+        self.steam_mat.set_texture("Extra", rt3.texture.clone());
+        composite(&self.steam_mat, &rt2);
+        composite(&self.glow_mat, &rt2);
+    }
+}
+
+/// Every ice bond as a line: red for tension, blue for compression, brighter and thicker as
+/// it nears its breaking load.
+fn draw_stress(world: &World, ox: f32, oy: f32, scale: f32) {
+    draw_rectangle(ox, oy, world.width * scale, world.height * scale, Color::new(0.0, 0.0, 0.0, 0.65));
+    for (a, b, load) in world.bond_loads() {
+        // sqrt so that moderate loads already show clearly.
+        let k = load.abs().min(1.0).sqrt();
+        let (r, g, bl) = if load >= 0.0 { (1.0, 0.25 + 0.5 * (1.0 - k), 0.2) } else { (0.25, 0.55 + 0.3 * (1.0 - k), 1.0) };
+        let (pa, pb) = (world.pos[a], world.pos[b]);
+        draw_line(
+            ox + pa.x * scale,
+            oy + pa.y * scale,
+            ox + pb.x * scale,
+            oy + pb.y * scale,
+            1.0 + 2.0 * k,
+            Color::new(r, g, bl, 0.2 + 0.8 * k),
+        );
+    }
+}
+
+/// One flat square per particle, for the materials `include` accepts: in material colours,
+/// or with `heat`, coloured by temperature.
+fn draw_squares(world: &World, ox: f32, oy: f32, scale: f32, include: impl Fn(Material) -> bool, heat: bool) {
+    let size = DIAMETER * scale;
+    for i in 0..world.len() {
+        if !include(world.mat[i]) {
+            continue;
+        }
+        let p = world.pos[i];
+        let [r, g, b] = if heat {
+            crate::scene::heat_color(world.temp[i])
+        } else {
+            crate::scene::color(world.mat[i], world.tint[i], world.vel[i].length(), world.temp[i])
+        };
+        draw_rectangle(
+            ox + (p.x - DIAMETER * 0.5) * scale,
+            oy + (p.y - DIAMETER * 0.5) * scale,
+            size,
+            size,
+            Color::new(r, g, b, 1.0),
+        );
+    }
+}

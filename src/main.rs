@@ -1,0 +1,23 @@
+mod app;
+mod bench;
+mod grid;
+mod render;
+mod rigid;
+mod scene;
+mod sim;
+mod thermal;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--bench") {
+        bench::bench();
+    } else if args.iter().any(|a| a == "--thermal") {
+        bench::thermal_tests();
+    } else if args.iter().any(|a| a == "--rest") {
+        bench::rest_tests();
+    } else if args.iter().any(|a| a == "--snapshot") {
+        bench::snapshots();
+    } else {
+        macroquad::Window::from_config(app::window_conf(), app::run());
+    }
+}
