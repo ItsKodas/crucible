@@ -11,12 +11,22 @@ pub const ACTIVE: Color = Color::new(0.24, 0.33, 0.48, 1.0);
 pub const ACCENT: Color = Color::new(0.45, 0.68, 1.0, 1.0);
 pub const TEXT: Color = Color::new(0.90, 0.92, 0.95, 1.0);
 pub const MUTED: Color = Color::new(0.55, 0.58, 0.64, 1.0);
+/// Which mouse button a tool is on: left, right, middle (as in Powder Toy).
+pub const SLOT_COLORS: [Color; 3] = [
+    Color::new(0.95, 0.36, 0.36, 1.0),
+    Color::new(0.40, 0.62, 1.0, 1.0),
+    Color::new(0.40, 0.88, 0.50, 1.0),
+];
+/// The mouse buttons in slot order.
+pub const SLOT_BUTTONS: [MouseButton; 3] = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
 
 /// Mouse state for one frame, plus which widget (if any) owns a drag in progress.
 pub struct Ui {
     pub mx: f32,
     pub my: f32,
     pressed: bool,
+    /// Which buttons went down this frame, in slot order (left, right, middle).
+    pressed_any: [bool; 3],
     down: bool,
     /// The id of the widget a held mouse button started on (for sliders).
     pub drag: Option<u32>,
@@ -24,7 +34,7 @@ pub struct Ui {
 
 impl Ui {
     pub fn new() -> Self {
-        Self { mx: 0.0, my: 0.0, pressed: false, down: false, drag: None }
+        Self { mx: 0.0, my: 0.0, pressed: false, pressed_any: [false; 3], down: false, drag: None }
     }
 
     /// Read this frame's mouse.
@@ -33,6 +43,7 @@ impl Ui {
         self.mx = x;
         self.my = y;
         self.pressed = is_mouse_button_pressed(MouseButton::Left);
+        self.pressed_any = SLOT_BUTTONS.map(is_mouse_button_pressed);
         self.down = is_mouse_button_down(MouseButton::Left);
         if !self.down {
             self.drag = None;
@@ -57,24 +68,63 @@ impl Ui {
         hot && self.pressed
     }
 
-    /// A list row: a colour swatch, a name and a key hint on the right. Returns true when
-    /// clicked.
-    pub fn swatch_row(&mut self, r: Rect, swatch: Color, label: &str, key: &str, active: bool) -> bool {
-        let hot = self.over(r);
-        let fill = if active { ACTIVE } else if hot { HOVER } else { BUTTON };
-        draw_rectangle(r.x, r.y, r.w, r.h, fill);
-        if active {
-            draw_rectangle(r.x, r.y, 3.0, r.h, ACCENT);
+    /// A button that can be greyed out: when `enabled` is false it shows dimmed and ignores
+    /// clicks.
+    pub fn button_if(&mut self, r: Rect, label: &str, enabled: bool) -> bool {
+        if enabled {
+            return self.button(r, label, false);
         }
-        let s = r.h - 10.0;
-        draw_rectangle(r.x + 9.0, r.y + 5.0, s, s, swatch);
-        draw_rectangle_lines(r.x + 9.0, r.y + 5.0, s, s, 1.0, Color::new(0.0, 0.0, 0.0, 0.45));
+        draw_rectangle(r.x, r.y, r.w, r.h, Color::new(BUTTON.r, BUTTON.g, BUTTON.b, 0.5));
         let size = 18.0;
         let m = measure_text(label, None, size as u16, 1.0);
-        draw_text(label, r.x + 17.0 + s, r.y + (r.h + m.offset_y) * 0.5 - 1.0, size, TEXT);
-        let k = measure_text(key, None, 16, 1.0);
-        draw_text(key, r.x + r.w - k.width - 9.0, r.y + (r.h + k.offset_y) * 0.5 - 1.0, 16.0, MUTED);
-        hot && self.pressed
+        draw_text(label, r.x + (r.w - m.width) * 0.5, r.y + (r.h + m.offset_y) * 0.5 - 1.0, size, Color::new(MUTED.r, MUTED.g, MUTED.b, 0.5));
+        false
+    }
+
+    /// Which mouse button (slot) clicked the rectangle this frame, if any.
+    fn picked(&self, r: Rect) -> Option<usize> {
+        if !self.over(r) {
+            return None;
+        }
+        self.pressed_any.iter().position(|&p| p)
+    }
+
+    /// Outlines in each slot's colour for the slots this item is on, nested so several show.
+    fn draw_marks(r: Rect, marks: [bool; 3]) {
+        let mut inset = 0.0;
+        for (k, &on) in marks.iter().enumerate() {
+            if on {
+                draw_rectangle_lines(r.x + inset, r.y + inset, r.w - 2.0 * inset, r.h - 2.0 * inset, 2.0, SLOT_COLORS[k]);
+                inset += 2.0;
+            }
+        }
+    }
+
+    /// A tool button that any mouse button can pick: returns the slot (0 left, 1 right,
+    /// 2 middle) that clicked it. marks says which slots already hold this tool.
+    pub fn tool_button(&mut self, r: Rect, label: &str, marks: [bool; 3]) -> Option<usize> {
+        let hot = self.over(r);
+        let fill = if marks.iter().any(|&m| m) { ACTIVE } else if hot { HOVER } else { BUTTON };
+        draw_rectangle(r.x, r.y, r.w, r.h, fill);
+        Self::draw_marks(r, marks);
+        let size = 18.0;
+        let m = measure_text(label, None, size as u16, 1.0);
+        draw_text(label, r.x + (r.w - m.width) * 0.5, r.y + (r.h + m.offset_y) * 0.5 - 1.0, size, TEXT);
+        self.picked(r)
+    }
+
+    /// A compact palette cell: a small swatch and a name, picked by any mouse button.
+    pub fn swatch_cell(&mut self, r: Rect, swatch: Color, label: &str, marks: [bool; 3]) -> Option<usize> {
+        let hot = self.over(r);
+        let fill = if marks.iter().any(|&m| m) { ACTIVE } else if hot { HOVER } else { BUTTON };
+        draw_rectangle(r.x, r.y, r.w, r.h, fill);
+        Self::draw_marks(r, marks);
+        let s = r.h - 12.0;
+        draw_rectangle(r.x + 7.0, r.y + 6.0, s, s, swatch);
+        draw_rectangle_lines(r.x + 7.0, r.y + 6.0, s, s, 1.0, Color::new(0.0, 0.0, 0.0, 0.45));
+        let m = measure_text(label, None, 16, 1.0);
+        draw_text(label, r.x + 13.0 + s, r.y + (r.h + m.offset_y) * 0.5 - 1.0, 16.0, TEXT);
+        self.picked(r)
     }
 
     /// A horizontal slider over `lo..=hi` on a log scale (good for sizes). Drags that start on

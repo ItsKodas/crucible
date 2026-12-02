@@ -54,6 +54,12 @@ const WEAR_TRAVEL: f32 = 30.0;
 /// Rubbing slower than this (units/s) is the jitter of a pile at rest and doesn't wear.
 const WEAR_JITTER: f32 = 3.0;
 
+/// Erosion (see `erode`): liquid flowing slower than this past stone (units/s) doesn't wear
+/// it, and liquid counts as touching within this many diameters (the liquid's own pressure
+/// keeps it a little apart from solids).
+const ERODE_TRICKLE: f32 = 6.0;
+const ERODE_REACH: f32 = 1.5;
+
 /// Ice particles closer than this (in diameters) count as touching, for cracks.
 const CRACK_TOUCH: f32 = 1.15;
 
@@ -460,6 +466,69 @@ impl World {
         }
         self.drop_stale_bonds();
         self.rebuild_bodies();
+    }
+
+    /// Erosion: liquid flowing past a material that erodes (stone) wears it, by how fast the
+    /// liquid moves relative to it (beyond `ERODE_TRICKLE`, so still or barely moving water does
+    /// nothing). Wear is kept in `progress`. A worn-through particle of a solid piece breaks
+    /// off: its bonds are cut and it is a loose bit (rubble), so a stream carves into a rock
+    /// from its surface, and a piece undercut far enough falls apart under its own stress.
+    /// Loose bits tumbling in the flow wear twice as fast and become the material's
+    /// `erodes_to` (sand), which the water carries on.
+    pub(crate) fn erode(&mut self, dt: f32) {
+        let n = self.len();
+        if n == 0 || self.neighbor_count.len() != n || self.bodies.body_of.len() != n || self.progress.len() != n {
+            return;
+        }
+        if !self.mat.iter().any(|m| m.props().erosion > 0.0) {
+            return;
+        }
+        let wet2 = (ERODE_REACH * DIAMETER).powi(2);
+        let (pos, vel, mat, bodies) = (&self.pos, &self.vel, &self.mat, &self.bodies);
+        let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
+        self.progress.par_iter_mut().enumerate().with_min_len(crate::sim::CHEAP_CHUNK).for_each(|(i, wear)| {
+            let distance = mat[i].props().erosion;
+            if distance <= 0.0 {
+                return;
+            }
+            let flow = nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize]
+                .iter()
+                .map(|&j| j as usize)
+                .filter(|&j| mat[j].is_fluid() && pos[i].distance_squared(pos[j]) < wet2)
+                .map(|j| (vel[j] - vel[i]).length())
+                .fold(0.0f32, f32::max);
+            let rub = flow - ERODE_TRICKLE;
+            if rub > 0.0 {
+                let loose = if bodies.is_loose(i, mat[i]) { 2.0 } else { 1.0 };
+                *wear = (*wear + rub * dt * loose / distance).min(1.0);
+            }
+        });
+        let worn: Vec<usize> = (0..n).filter(|&i| self.mat[i].props().erosion > 0.0 && self.progress[i] >= 1.0).collect();
+        if worn.is_empty() {
+            return;
+        }
+        let mut cut = vec![false; n];
+        let mut changed = false;
+        for i in worn {
+            self.progress[i] = 0.0;
+            if self.bodies.is_loose(i, self.mat[i]) {
+                if let Some(to) = self.mat[i].props().erodes_to {
+                    self.mat[i] = to;
+                    self.still[i] = 0;
+                    changed = true;
+                }
+            } else {
+                cut[i] = true;
+            }
+        }
+        if cut.iter().any(|&c| c) {
+            self.bonds.retain(|b| !cut[b.a as usize] && !cut[b.b as usize]);
+            changed = true;
+        }
+        if changed {
+            self.drop_stale_bonds();
+            self.rebuild_bodies();
+        }
     }
 
     /// How wear has gone for a loose bit (0 = fresh, 1 = worn through), for drawing.
@@ -875,6 +944,7 @@ impl World {
         // Where the cracks are, and how many bonds every particle has left.
         let contacts = self.crack_contacts(&self.bonded_pairs());
         let (pos, mat, load, temp) = (&self.pos, &self.mat, &self.load, &self.temp);
+        let progress = &self.progress;
         let bodies = &self.bodies;
         let bonds = SharedSlice::new(&mut self.bonds);
         let guess = SharedSlice::new(&mut self.stress_u);
@@ -912,6 +982,7 @@ impl World {
 
                 let (tensile, compressive) = (limits.tensile * strength_scale, limits.compressive * strength_scale);
                 let soft_above = props.soft_above;
+                let burns = props.burn.is_some();
 
                 // 1. Outside force on every particle, and the rigid motion they produce.
                 let mut force = Vec::with_capacity(count);
@@ -1079,7 +1150,10 @@ impl World {
                     let s = ((sa.0 + sb.0) * 0.5, (sa.1 + sb.1) * 0.5, (sa.2 + sb.2) * 0.5);
                     let t = s.0 * e.x * e.x + 2.0 * s.1 * e.x * e.y + s.2 * e.y * e.y;
                     let mut bond = unsafe { bonds.get(bi as usize) };
-                    let ratio = if t > 0.0 { t / (tensile * bond.strength) } else { t / (compressive * bond.strength) };
+                    // Charring weakens a burning material (fuel used, in `progress`, down to 20%).
+                    let char = if burns { 1.0 - 0.8 * progress[bond.a as usize].max(progress[bond.b as usize]).min(1.0) } else { 1.0 };
+                    let strength = bond.strength * char;
+                    let ratio = if t > 0.0 { t / (tensile * strength) } else { t / (compressive * strength) };
                     bond.stress = ratio;
                     unsafe { bonds.set(bi as usize, bond) };
                     // Stress concentrates at the tip of a crack.

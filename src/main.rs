@@ -1,6 +1,8 @@
 mod app;
 mod bench;
+mod brush;
 mod grid;
+mod history;
 mod render;
 mod rigid;
 mod scene;

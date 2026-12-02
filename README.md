@@ -1,7 +1,7 @@
 # Particles
 
-A 2D physics sandbox prototype in Rust. Sand, water, ice, steam, lava, stone, glass and molten
-glass are position-based dynamics particles with real mass, momentum and temperature. Every
+A 2D physics sandbox prototype in Rust. Sand, water, ice, steam, lava, stone, glass, molten glass,
+wood, oil, fire, smoke and ash are position-based dynamics particles with real mass, momentum and temperature. Every
 material has a temperature and a molten or frozen form.
 
 ## Run
@@ -10,24 +10,30 @@ material has a temperature and a molten or frozen form.
 cargo run --release
 ```
 
-The sidebar on the left has clickable buttons for everything: the material palette, tools (heat, freeze, erase, fling), brush size, play/pause/step, reset/clear, quality, view mode and the test scenes. Every button also has a key:
+The sidebar on the left has clickable buttons for everything: the material palette, tools (heat, freeze, erase, fling, drag), brush shape and size, undo/redo, play/pause/step, reset/clear, quality, view mode and the test scenes. Each mouse button has its own tool, as in Powder Toy: click a material or tool with the left, right or middle button to put it on that button. Their outlines and the line at the top show which is which (left red, right blue, middle green; by default sand, erase and fling). Every button also has a key (keys set the left button's tool):
 
 | Input | Action |
 |---|---|
-| Left mouse | Use the selected tool |
-| Right mouse | Erase |
-| Shift + left drag, or middle drag | Fling particles with the mouse's velocity |
-| 1-9 | Paint sand / water / wall / ice / steam / lava / stone / glass / molten glass |
-| H / F / E / G | Heat / freeze / erase / fling tool |
+| Left / right / middle mouse | Use that button's tool |
+| Shift + drag | Straight line: the brush swept from where you pressed to where you let go (shown while held) |
+| Ctrl + drag | Rectangle from where you pressed to where you let go |
+| Tab | Brush shape: circle / square / triangle |
+| Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo the last stroke, scene load or clear (this also rewinds the simulation since) |
+| 1-9 | Paint sand / water / wall / ice / steam / lava / stone / glass / molten glass (wood, oil, fire, smoke and ash from the palette) |
+| H / F / E / G / D | Heat / freeze / erase / fling / drag tool (drag carries whatever is in the brush and holds it up) |
 | Mouse wheel | Brush size |
 | Up / Down | Substeps (quality vs speed) |
 | Space | Pause (`.` steps one frame while paused) |
-| R / C | Reset demo / clear |
+| R / C | Reset the current scene / clear |
 | V | Toggle smooth rendering / plain squares |
 | T | Heat view (everything coloured by temperature) |
 | S | Stress view (every bond in ice, stone and glass: red = tension, blue = compression, brighter = nearer breaking) |
 
-Start in a test scene with `--scene smash|steam|beam|snow|stone|glass`.
+Start in a test scene with `--scene smash|steam|beam|snow|stone|glass|erosion|fire`.
+
+**Fire.** Wood and oil burn where they touch air once they are hot enough (oil catches more easily). Burning, they heat themselves, use up their fuel and throw off flames: wood chars, weakens and crumbles to ash, oil burns away to smoke. Flames are hot, light gas that rise, light what they touch and fade into smoke within about half a second; smoke drifts up and thins out. Fire eats into wood from the outside, and buried or underwater fuel can't burn. Water puts fires out: boiling soaks up a lot of heat, so it cools the fuel below its ignition point. Wood floats, and oil floats on water as a slick. Flames are drawn as one swaying body with a hot-to-cool colour ramp, a warm glow and embers.
+
+**Erosion.** Water flowing past stone wears it, by how fast it moves (still water does nothing). Worn surface stone breaks off as rubble, and rubble tumbling in the flow wears into sand that the water carries away, so a stream slowly carves channels and undercuts rock until it falls.
 
 The bottom of the sidebar shows FPS, the particle count, and the material and temperature under
 the cursor. F3 (or Show stats) adds timings and per-material counts over the world. `--no-ui`

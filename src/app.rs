@@ -1,5 +1,7 @@
 //! Window, input, the sidebar UI, rendering and the stats overlay.
 
+use crate::brush::{Area, Shape};
+use crate::history::History;
 use crate::render::{Renderer, Style};
 use crate::scene::{self, WORLD_H, WORLD_W};
 use crate::sim::{Material, World};
@@ -56,7 +58,7 @@ impl Smooth {
     }
 }
 
-/// What the left mouse button does.
+/// What a mouse button does. Each button (left, right, middle) has its own tool.
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Paint(Material),
@@ -64,11 +66,42 @@ enum Tool {
     Cool,
     Erase,
     Fling,
+    Drag,
+}
+
+/// A Shift (straight line) or Ctrl (rectangle) stroke.
+#[derive(Clone, Copy)]
+enum StrokeKind {
+    Line,
+    Rect,
+}
+
+/// Apply a tool once over a whole line or rectangle (when a Shift or Ctrl stroke ends).
+fn apply_once(world: &mut World, tool: Tool, area: &Area) {
+    match tool {
+        Tool::Paint(m) => {
+            world.spawn_in(area, m);
+        }
+        // A one-off dose, about a third of a second of brushing.
+        Tool::Heat => world.heat_in(area, 300.0),
+        Tool::Cool => world.heat_in(area, -100.0),
+        Tool::Erase => world.erase_in(area),
+        Tool::Fling | Tool::Drag => {}
+    }
+}
+
+/// Draw an area's outline on screen.
+fn draw_outline(area: &Area, view: &View, color: Color) {
+    let pts: Vec<Vec2> = area.outline().iter().map(|p| vec2(view.ox + p.x * view.scale, view.oy + p.y * view.scale)).collect();
+    for k in 0..pts.len() {
+        let (a, b) = (pts[k], pts[(k + 1) % pts.len()]);
+        draw_line(a.x, a.y, b.x, b.y, 1.0, color);
+    }
 }
 
 /// A starting scene: its button label and how to build it.
 type Scene = (&'static str, fn(&mut World));
-const SCENES: [Scene; 8] = [
+const SCENES: [Scene; 10] = [
     ("Demo", scene::demo),
     ("Empty", World::clear),
     ("Ice smash", scene::ice_smash),
@@ -77,12 +110,16 @@ const SCENES: [Scene; 8] = [
     ("Steam", scene::steam_ramp),
     ("Stone", scene::stone),
     ("Glass", scene::glass),
+    ("Erosion", scene::erosion),
+    ("Fire", scene::fire),
 ];
 
 /// Everything the sidebar can change.
 struct Controls {
-    tool: Tool,
+    /// The tool on each mouse button: left, right, middle (see `ui::SLOT_BUTTONS`).
+    tools: [Tool; 3],
     brush: f32,
+    shape: Shape,
     paused: bool,
     /// Index into `SCENES`; R and Reset rebuild it.
     scene: usize,
@@ -94,6 +131,19 @@ struct Controls {
 struct Actions {
     step: bool,
     load_scene: Option<usize>,
+    undo: bool,
+    redo: bool,
+}
+
+fn tool_name(t: Tool) -> &'static str {
+    match t {
+        Tool::Paint(m) => m.name(),
+        Tool::Heat => "Heat",
+        Tool::Cool => "Freeze",
+        Tool::Erase => "Erase",
+        Tool::Fling => "Fling",
+        Tool::Drag => "Drag",
+    }
 }
 
 fn material_color(m: Material) -> Color {
@@ -102,45 +152,63 @@ fn material_color(m: Material) -> Color {
 }
 
 /// Draw and handle the sidebar. `info` lines go at the bottom.
-fn sidebar(ui: &mut Ui, c: &mut Controls, style: &mut Style, substeps: &mut u32, info: &[String]) -> Actions {
+fn sidebar(ui: &mut Ui, c: &mut Controls, style: &mut Style, substeps: &mut u32, history: &History, info: &[String]) -> Actions {
     let mut act = Actions::default();
     draw_rectangle(0.0, 0.0, SIDEBAR, screen_height(), ui::PANEL);
     draw_line(SIDEBAR, 0.0, SIDEBAR, screen_height(), 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
     let (x, w) = (12.0, SIDEBAR - 24.0);
-    let (row, gap) = (26.0, 3.0);
+    let (row, gap) = (24.0, 3.0);
     let half = (w - gap) * 0.5;
-    let mut y = 30.0;
-    draw_text("Particles", x, y, 26.0, ui::TEXT);
-    y += 20.0;
+    // (The window title already says Particles; the top line shows what each button does.)
+    let mut y = 10.0;
+
+    // Which tool is on which button, in the buttons' colours.
+    let mut lx = x;
+    for (k, label) in ["L", "R", "M"].iter().enumerate() {
+        let text = format!("{} {}", label, tool_name(c.tools[k]));
+        draw_text(&text, lx, y + 12.0, 18.0, ui::SLOT_COLORS[k]);
+        lx += measure_text(&text, None, 18, 1.0).width + 12.0;
+    }
+    y += 22.0;
 
     // Materials.
     ui.heading(x, y + 12.0, "MATERIALS");
     y += 20.0;
+    // Two columns; keys 1-9 pick the first nine.
     for (k, &m) in Material::ALL.iter().enumerate() {
-        let key = format!("{}", k + 1);
-        if ui.swatch_row(Rect::new(x, y, w, row), material_color(m), m.name(), &key, c.tool == Tool::Paint(m)) {
-            c.tool = Tool::Paint(m);
+        let r = Rect::new(x + (k % 2) as f32 * (half + gap), y + (k / 2) as f32 * (row + gap), half, row);
+        let marks = c.tools.map(|t| t == Tool::Paint(m));
+        let label = if m == Material::MoltenGlass { "Hot glass" } else { m.name() };
+        if let Some(slot) = ui.swatch_cell(r, material_color(m), label, marks) {
+            c.tools[slot] = Tool::Paint(m);
         }
-        y += row + gap;
     }
+    y += (Material::ALL.len() as f32 / 2.0).ceil() * (row + gap);
 
     // Tools.
     y += 8.0;
-    ui.heading(x, y + 12.0, "TOOLS");
+    ui.heading(x, y + 12.0, "TOOLS   H  F  E  G  D");
     y += 20.0;
-    let tools = [(Tool::Heat, "Heat  H"), (Tool::Cool, "Freeze  F"), (Tool::Erase, "Erase  E"), (Tool::Fling, "Fling  G")];
+    let third = (w - 2.0 * gap) / 3.0;
+    let tools = [(Tool::Heat, "Heat"), (Tool::Cool, "Freeze"), (Tool::Erase, "Erase"), (Tool::Fling, "Fling"), (Tool::Drag, "Drag")];
     for (k, (t, label)) in tools.iter().enumerate() {
-        let r = Rect::new(x + (k % 2) as f32 * (half + gap), y + (k / 2) as f32 * (row + gap), half, row);
-        if ui.button(r, label, c.tool == *t) {
-            c.tool = *t;
+        let r = Rect::new(x + (k % 3) as f32 * (third + gap), y + (k / 3) as f32 * (row + gap), third, row);
+        if let Some(slot) = ui.tool_button(r, label, c.tools.map(|x| x == *t)) {
+            c.tools[slot] = *t;
         }
     }
     y += 2.0 * (row + gap);
 
     // Brush size.
     y += 8.0;
-    ui.heading(x, y + 12.0, &format!("BRUSH  {:.0}", c.brush));
+    ui.heading(x, y + 12.0, &format!("BRUSH  {:.0}      Tab: shape", c.brush));
     y += 20.0;
+    for (k, s) in Shape::ALL.iter().enumerate() {
+        if ui.button(Rect::new(x + k as f32 * (third + gap), y, third, row), s.name(), c.shape == *s) {
+            c.shape = *s;
+        }
+    }
+    y += row + gap + 4.0;
     ui.slider_log(1, Rect::new(x + 6.0, y, w - 12.0, 20.0), &mut c.brush, 1.0, 60.0);
     y += 26.0;
 
@@ -161,6 +229,14 @@ fn sidebar(ui: &mut Ui, c: &mut Controls, style: &mut Style, substeps: &mut u32,
     }
     if ui.button(Rect::new(x + half + gap, y, half, row), "Clear  C", false) {
         act.load_scene = Some(1);
+    }
+    y += row + gap;
+    let (undo, redo) = (history.can_undo(), history.can_redo());
+    if ui.button_if(Rect::new(x, y, half, row), "Undo  Ctrl+Z", undo) {
+        act.undo = true;
+    }
+    if ui.button_if(Rect::new(x + half + gap, y, half, row), "Redo  Ctrl+Y", redo) {
+        act.redo = true;
     }
     y += row + gap;
     let small = row;
@@ -218,12 +294,16 @@ pub async fn run() {
     let mut world = World::new(WORLD_W, WORLD_H);
     scene::demo(&mut world);
 
-    let mut c = Controls { tool: Tool::Paint(Material::Sand), brush: 6.0, paused: false, scene: 0, debug: false };
+    let mut c = Controls { tools: [Tool::Paint(Material::Sand), Tool::Erase, Tool::Fling], brush: 6.0, shape: Shape::Circle, paused: false, scene: 0, debug: false };
+    // A Shift (line) or Ctrl (rectangle) stroke in progress: where it started, and which
+    // button (slot) drew it.
+    let mut shaped: Option<(StrokeKind, SimVec, usize)> = None;
     let mut ui = Ui::new();
+    let mut history = History::new();
     let mut accumulator = 0.0;
     let mut last_mouse: Option<SimVec> = None;
     // A left-button stroke belongs to whatever it started on: the sidebar or the world.
-    let mut stroke_in_world = false;
+    let mut in_world = [false; 3];
 
     let (mut sim_ms, mut render_ms, mut frame_ms) = (Smooth(0.0), Smooth(0.0), Smooth(16.0));
     let mut last_stats = world.stats;
@@ -251,6 +331,8 @@ pub async fn run() {
             Some("steam") => "Steam",
             Some("stone") => "Stone",
             Some("glass") => "Glass",
+            Some("erosion") => "Erosion",
+            Some("fire") => "Fire",
             _ => "Demo",
         };
         c.scene = SCENES.iter().position(|s| s.0 == name).unwrap_or(0);
@@ -267,96 +349,147 @@ pub async fn run() {
         ui.begin();
 
         // --- Keys ----------------------------------------------------------------------
+        // Ctrl+Z undoes, Ctrl+Y or Ctrl+Shift+Z redoes. While Ctrl is held the one-letter
+        // shortcuts below are off (so Ctrl+C doesn't clear the world).
+        let ctrl = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
+        let shift_held = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
+        let mut undo = ctrl && !shift_held && is_key_pressed(KeyCode::Z);
+        let mut redo = ctrl && (is_key_pressed(KeyCode::Y) || (shift_held && is_key_pressed(KeyCode::Z)));
+        let hit = |k: KeyCode| !ctrl && is_key_pressed(k);
         let number_keys = [
             KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5,
             KeyCode::Key6, KeyCode::Key7, KeyCode::Key8, KeyCode::Key9,
         ];
         for (k, key) in number_keys.iter().enumerate() {
-            if is_key_pressed(*key) {
-                c.tool = Tool::Paint(Material::ALL[k]);
+            if hit(*key) {
+                c.tools[0] = Tool::Paint(Material::ALL[k]);
             }
         }
-        for (key, tool) in [(KeyCode::H, Tool::Heat), (KeyCode::F, Tool::Cool), (KeyCode::E, Tool::Erase), (KeyCode::G, Tool::Fling)] {
-            if is_key_pressed(key) {
-                c.tool = tool;
+        if hit(KeyCode::Tab) {
+            c.shape = c.shape.next();
+        }
+        for (key, tool) in [(KeyCode::H, Tool::Heat), (KeyCode::F, Tool::Cool), (KeyCode::E, Tool::Erase), (KeyCode::G, Tool::Fling), (KeyCode::D, Tool::Drag)] {
+            if hit(key) {
+                c.tools[0] = tool;
             }
         }
-        if is_key_pressed(KeyCode::Space) {
+        if hit(KeyCode::Space) {
             c.paused = !c.paused;
         }
         let mut load_scene = None;
-        if is_key_pressed(KeyCode::R) {
+        if hit(KeyCode::R) {
             load_scene = Some(c.scene);
         }
-        if is_key_pressed(KeyCode::C) {
+        if hit(KeyCode::C) {
             load_scene = Some(1);
         }
-        if is_key_pressed(KeyCode::Up) {
+        if hit(KeyCode::Up) {
             world.params.substeps = (world.params.substeps + 1).min(32);
         }
-        if is_key_pressed(KeyCode::Down) {
+        if hit(KeyCode::Down) {
             world.params.substeps = world.params.substeps.saturating_sub(1).max(1);
         }
-        if is_key_pressed(KeyCode::V) {
+        if hit(KeyCode::V) {
             renderer.style = if renderer.style == Style::Squares { Style::Smooth } else { Style::Squares };
         }
-        if is_key_pressed(KeyCode::S) {
+        if hit(KeyCode::S) {
             renderer.style = if renderer.style == Style::Stress { Style::Smooth } else { Style::Stress };
         }
-        if is_key_pressed(KeyCode::T) {
+        if hit(KeyCode::T) {
             renderer.style = if renderer.style == Style::Heat { Style::Smooth } else { Style::Heat };
         }
-        if is_key_pressed(KeyCode::F3) {
+        if hit(KeyCode::F3) {
             c.debug = !c.debug;
         }
-        let mut step_once = c.paused && is_key_pressed(KeyCode::Period);
+        let mut step_once = c.paused && hit(KeyCode::Period);
 
         // --- Mouse in the world -------------------------------------------------------------
         let (mx, my) = (ui.mx, ui.my);
         let over_ui = show_ui && mx < SIDEBAR;
-        if is_mouse_button_pressed(MouseButton::Left) {
-            stroke_in_world = !over_ui;
+        // Each mouse button (slot) uses its own tool. A stroke belongs to the world only if it
+        // started there (not on the sidebar).
+        let pressed = ui::SLOT_BUTTONS.map(is_mouse_button_pressed);
+        let down = ui::SLOT_BUTTONS.map(is_mouse_button_down);
+        for k in 0..3 {
+            if pressed[k] {
+                in_world[k] = !over_ui;
+            }
         }
         let wheel = mouse_wheel().1;
         if wheel != 0.0 && !over_ui {
             c.brush = (c.brush * if wheel > 0.0 { 1.15 } else { 1.0 / 1.15 }).clamp(1.0, 60.0);
         }
         let mouse = view.to_world(mx, my);
-        let left_down = is_mouse_button_down(MouseButton::Left) && stroke_in_world;
-        let shift = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
-        let flinging = (is_mouse_button_down(MouseButton::Middle) && !over_ui)
-            || (left_down && (shift || c.tool == Tool::Fling));
-        if flinging {
-            if let Some(prev) = last_mouse {
-                // Fling particles with the mouse's velocity.
-                let dv = ((mouse - prev) / frame_dt.max(1e-3)).clamp_length_max(400.0);
-                world.push_circle(mouse, c.brush, dv * 0.8);
+        let here = Area::Brush { c: mouse, r: c.brush, shape: c.shape };
+        let mouse_v = last_mouse.map_or(SimVec::ZERO, |p| ((mouse - p) / frame_dt.max(1e-3)).clamp_length_max(400.0));
+        // Every stroke in the world (any button) can be undone: remember the world as it was.
+        if pressed.iter().any(|&p| p) && !over_ui {
+            history.record(&world);
+        }
+        // Shift + drag draws a straight line, Ctrl + drag fills a rectangle, with whichever
+        // button's tool: shown as an outline while held, applied once on release. Works for
+        // painting, heat, freeze and erasing.
+        let shapeable = |t: Tool| matches!(t, Tool::Paint(_) | Tool::Heat | Tool::Cool | Tool::Erase);
+        if shaped.is_none() && !over_ui && (shift_held || ctrl) {
+            if let Some(k) = (0..3).find(|&k| pressed[k] && shapeable(c.tools[k])) {
+                let kind = if ctrl { StrokeKind::Rect } else { StrokeKind::Line };
+                shaped = Some((kind, mouse, k));
             }
-        } else if left_down {
-            match c.tool {
-                Tool::Paint(m) => {
-                    world.spawn_circle(mouse, c.brush, m);
+        }
+        let shaped_area = shaped.map(|(kind, a, _)| match kind {
+            StrokeKind::Line => Area::Line { a, b: mouse, r: c.brush, shape: c.shape },
+            StrokeKind::Rect => Area::Rect { a, b: mouse },
+        });
+        let mut dragging = false;
+        if let (Some((_, _, k)), Some(area)) = (shaped, &shaped_area) {
+            if !down[k] {
+                apply_once(&mut world, c.tools[k], area);
+                shaped = None;
+            }
+        } else {
+            for k in 0..3 {
+                if !(down[k] && in_world[k]) {
+                    continue;
                 }
-                Tool::Heat => world.heat_circle(mouse, c.brush, 900.0 * frame_dt),
-                Tool::Cool => world.heat_circle(mouse, c.brush, -300.0 * frame_dt),
-                Tool::Erase => world.erase_circle(mouse, c.brush),
-                Tool::Fling => {}
+                match c.tools[k] {
+                    Tool::Paint(m) => {
+                        world.spawn_in(&here, m);
+                    }
+                    Tool::Heat => world.heat_in(&here, 900.0 * frame_dt),
+                    Tool::Cool => world.heat_in(&here, -300.0 * frame_dt),
+                    Tool::Erase => world.erase_in(&here),
+                    // Fling particles with the mouse's velocity.
+                    Tool::Fling => world.push_in(&here, mouse_v * 0.8),
+                    // Grab what is under the brush when the button goes down, then carry it.
+                    Tool::Drag => {
+                        dragging = true;
+                        if pressed[k] || world.drag.is_none() {
+                            world.drag = Some((world.grab(&here), mouse));
+                        } else if let Some(d) = world.drag.as_mut() {
+                            d.1 = mouse;
+                        }
+                    }
+                }
             }
         }
-        if is_mouse_button_down(MouseButton::Right) && !over_ui {
-            world.erase_circle(mouse, c.brush);
-        }
-        last_mouse = Some(mouse);
+        // Let go of a drag when its button is released (what was held keeps its velocity).
+        if !dragging {
+            world.drag = None;
+        }        last_mouse = Some(mouse);
 
         // --- Draw the world -------------------------------------------------------------
         let t_render = Instant::now();
         clear_background(ui::BG);
         draw_rectangle(view.ox, view.oy, world.width * view.scale, world.height * view.scale, Color::from_rgba(14, 16, 22, 255));
         renderer.draw(&world, view.ox, view.oy, view.scale);
-        if shot.is_none() && !over_ui {
-            draw_circle_lines(mx, my, c.brush * view.scale, 1.0, Color::new(1.0, 1.0, 1.0, 0.35));
-        }
-        render_ms.add(t_render.elapsed().as_secs_f32() * 1000.0);
+        if shot.is_none() {
+            // The brush (or the line or rectangle being drawn) as an outline.
+            if let Some(area) = &shaped_area {
+                draw_outline(area, &view, Color::new(1.0, 1.0, 1.0, 0.6));
+            } else if !over_ui {
+                draw_outline(&here, &view, Color::new(1.0, 1.0, 1.0, 0.35));
+            }
+        }        render_ms.add(t_render.elapsed().as_secs_f32() * 1000.0);
 
         // --- Sidebar ----------------------------------------------------------------------
         let probe = (0..world.len())
@@ -370,13 +503,21 @@ pub async fn run() {
             if probe.is_empty() { "point at something".to_owned() } else { probe },
         ];
         if show_ui {
-            let act = sidebar(&mut ui, &mut c, &mut renderer.style, &mut world.params.substeps, &info);
+            let act = sidebar(&mut ui, &mut c, &mut renderer.style, &mut world.params.substeps, &history, &info);
             step_once |= act.step;
+            undo |= act.undo;
+            redo |= act.redo;
             if act.load_scene.is_some() {
                 load_scene = act.load_scene;
             }
         }
+        if undo {
+            history.undo(&mut world);
+        } else if redo {
+            history.redo(&mut world);
+        }
         if let Some(k) = load_scene {
+            history.record(&world);
             if k != 1 {
                 c.scene = k;
             }

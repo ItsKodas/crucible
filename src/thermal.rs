@@ -23,6 +23,7 @@
 use crate::sim::{
     AMBIENT_TEMP, DIAMETER, MAX_NEIGHBORS, Material, NEIGHBOR_CHUNK, RADIUS, WATER_H, World,
 };
+use glam::Vec2;
 use rayon::prelude::*;
 
 /// Heat conduction is integrated in this many small steps per frame, for stability.
@@ -81,7 +82,7 @@ impl World {
                 // Exposed surfaces (few neighbours) also trade heat with the air. A gas is thin
                 // by nature, so it would always count as exposed; it trades heat with the air
                 // much more slowly, so a steam cloud lasts a few seconds before it rains out.
-                let exposure = (1.0 - near / 10.0).clamp(0.0, 1.0) * if mat[i].is_gas() { 0.06 } else { 1.0 };
+                let exposure = (1.0 - near / 10.0).clamp(0.0, 1.0) * pi.air;
                 flow += air * exposure * pi.heat_capacity * (AMBIENT_TEMP - ti);
                 *out = temp[i] + flow * h / pi.heat_capacity;
             });
@@ -145,6 +146,107 @@ impl World {
         }
         if !set.is_empty() {
             self.bond_set(&set);
+        }
+    }
+}
+/// A burning particle counts as touching the air if fewer than this many solid or liquid
+/// neighbours surround it (a packed one has six), or nothing sits just above it.
+const AIR_NEIGHBOURS: u32 = 6;
+
+impl World {
+    /// Fire. A flammable particle (`MaterialProps::burn`) hotter than its ignition point burns
+    /// where it touches air: it heats itself towards its burning temperature, uses up its fuel
+    /// (kept in `progress`) and, where there is room above it, throws off flames. Burnt
+    /// through, it becomes its `into` form (wood: ash, oil: smoke). Buried or underwater it
+    /// gets no air and doesn't burn, so fire eats into a log from the outside; water around it
+    /// cools it below ignition and puts it out. Flames are hot, light gas that rise and fade to
+    /// smoke (a phase change), and smoke thins out and is gone after a few seconds (`fades`). Runs
+    /// once per frame on the last substep's neighbour lists.
+    pub(crate) fn burn(&mut self, dt: f32) {
+        let n = self.len();
+        if n == 0 || self.neighbor_count.len() != n || self.progress.len() != n {
+            return;
+        }
+        if !self.mat.iter().any(|m| m.props().burn.is_some() || m.props().fades.is_some()) {
+            return;
+        }
+        let near2 = (1.3 * DIAMETER).powi(2);
+        let room2 = (0.8 * DIAMETER).powi(2);
+        let warm = 1.0 - (-1.5 * dt).exp();
+        let mut flames = Vec::new();
+        let mut burnt = Vec::new();
+        for i in 0..n {
+            let Some(b) = self.mat[i].props().burn else { continue };
+            if self.temp[i] < b.ignite {
+                continue;
+            }
+            let up = self.pos[i] - Vec2::new(0.0, DIAMETER);
+            let (mut near, mut room_above, mut quenched) = (0u32, true, false);
+            for &j in &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize] {
+                let j = j as usize;
+                // Wet: touching water quenches it (held below boiling, and it can't burn).
+                if j < n && self.mat[j] == Material::Water && self.pos[j].distance_squared(self.pos[i]) < near2 {
+                    quenched = true;
+                }
+                // Gas and porous ash let air through.
+                if j >= n || self.mat[j].is_gas() || self.mat[j].props().porous {
+                    continue;
+                }
+                if self.pos[j].distance_squared(self.pos[i]) < near2 {
+                    near += 1;
+                }
+                if self.pos[j].distance_squared(up) < room2 {
+                    room_above = false;
+                }
+            }
+            // (Liquid fuel floats on water and burns on its top, so only solids are quenched.)
+            if quenched && !self.mat[i].is_fluid() {
+                self.temp[i] = self.temp[i].min(95.0);
+                continue;
+            }
+            if near >= AIR_NEIGHBOURS && !room_above {
+                continue; // no air: it only smoulders, heated by what burns around it
+            }
+            self.progress[i] += dt / b.seconds;
+            self.temp[i] += (b.heat - self.temp[i]).max(0.0) * warm;
+            if room_above && self.rand() < b.flames * dt {
+                let jitter = Vec2::new(self.rand() - 0.5, self.rand() - 0.5) * (0.4 * DIAMETER);
+                flames.push(up + jitter);
+            }
+            if self.progress[i] >= 1.0 {
+                burnt.push((i, b.into));
+            }
+        }
+        let mut unbond = false;
+        for &(i, into) in &burnt {
+            unbond |= self.mat[i].is_bondable();
+            self.mat[i] = into;
+            self.progress[i] = 0.0;
+            self.still[i] = 0;
+        }
+        if unbond {
+            self.drop_stale_bonds();
+        }
+        // Flames die down into smoke after their lifetime, and smoke thins out and is gone
+        // after its own (both kept in `progress`).
+        for i in 0..n {
+            let p = self.mat[i].props();
+            if let Some((life, into)) = p.lifetime {
+                self.progress[i] += dt / (life * (0.6 + 0.8 * self.tint[i]));
+                if self.progress[i] >= 1.0 {
+                    self.mat[i] = into;
+                    self.progress[i] = 0.0;
+                }
+            } else if let Some(life) = p.fades {
+                self.progress[i] += dt / (life * (0.6 + 0.8 * self.tint[i]));
+            }
+        }
+        let keep: Vec<bool> = (0..n).map(|i| self.mat[i].props().fades.is_none() || self.progress[i] < 1.0).collect();
+        self.retain_particles(&keep);
+        for p in flames {
+            if p.x > RADIUS && p.y > RADIUS && p.x < self.width - RADIUS && p.y < self.height - RADIUS {
+                self.add(p, Material::Fire, Vec2::new(0.0, -15.0));
+            }
         }
     }
 }

@@ -13,6 +13,7 @@
 //! to zero, so total momentum is unchanged. That is what lets a heavy grain of sand push
 //! water aside and sink, and lets a stream of water shove a sand pile.
 
+use crate::brush::Area;
 use crate::grid::{COLORS, Grid};
 use glam::Vec2;
 use rayon::prelude::*;
@@ -42,10 +43,15 @@ pub enum Material {
     Stone = 6,
     Glass = 7,
     MoltenGlass = 8,
+    Wood = 9,
+    Oil = 10,
+    Fire = 11,
+    Smoke = 12,
+    Ash = 13,
 }
 
 impl Material {
-    pub const ALL: [Material; 9] = [
+    pub const ALL: [Material; 14] = [
         Material::Sand,
         Material::Water,
         Material::Wall,
@@ -55,6 +61,11 @@ impl Material {
         Material::Stone,
         Material::Glass,
         Material::MoltenGlass,
+        Material::Wood,
+        Material::Oil,
+        Material::Fire,
+        Material::Smoke,
+        Material::Ash,
     ];
 
     pub fn name(self) -> &'static str {
@@ -68,6 +79,11 @@ impl Material {
             Material::Stone => "Stone",
             Material::Glass => "Glass",
             Material::MoltenGlass => "Molten glass",
+            Material::Wood => "Wood",
+            Material::Oil => "Oil",
+            Material::Fire => "Fire",
+            Material::Smoke => "Smoke",
+            Material::Ash => "Ash",
         }
     }
 
@@ -133,6 +149,20 @@ pub struct Strength {
     pub crack_speed: f32,
 }
 
+/// How a flammable material burns (see `World::burn`).
+#[derive(Clone, Copy, Debug)]
+pub struct Burn {
+    /// It catches fire above this temperature (deg C), where it touches air.
+    pub ignite: f32,
+    /// While burning, it heats itself towards this temperature.
+    pub heat: f32,
+    /// Seconds of fuel; burnt through, it becomes `into`.
+    pub seconds: f32,
+    pub into: Material,
+    /// Flames thrown off per second while burning.
+    pub flames: f32,
+}
+
 /// Everything that makes a material what it is. Phase changes, viscosity and strength are
 /// data here, so a new material is a new entry rather than new rules in the code.
 pub struct MaterialProps {
@@ -159,8 +189,9 @@ pub struct MaterialProps {
     /// Becomes another material above (`melt`) or below (`freeze`) a temperature.
     pub melt: Option<Phase>,
     pub freeze: Option<Phase>,
-    /// Latent heat of melting, in degrees of its own heat capacity: while melting it holds at
-    /// the melting point for heat flow, and only changes once it has taken in this much.
+    /// Latent heat of melting (or boiling), in degrees of its own heat capacity: while melting
+    /// it holds at the melting point for heat flow, and only changes once it has taken in this
+    /// much.
     pub latent: f32,
     /// Freezing needs a seed: something solid to grow from, the box, or deep cold.
     pub seeded: bool,
@@ -177,6 +208,33 @@ pub struct MaterialProps {
     /// A bondable solid hotter than this is too soft to crack (it has only just set, like
     /// glass before it is annealed or rock fresh from lava), and its loose bits don't crumble.
     pub soft_above: f32,
+    /// Erosion by flowing liquid: how far liquid must flow past a particle (world units,
+    /// counting only flow faster than a trickle) to wear it through, or 0 if it doesn't erode.
+    /// A worn-through particle of a solid piece breaks off as a loose bit; a worn-through
+    /// loose bit becomes `erodes_to` (stone: rubble, then sand).
+    pub erosion: f32,
+    pub erodes_to: Option<Material>,
+    /// Flammable: how it burns.
+    pub burn: Option<Burn>,
+    /// Thins out and is gone after about this many seconds (smoke mixing into the air; each
+    /// particle's lifetime varies by +-40%).
+    pub fades: Option<f32>,
+    /// Air passes through it (ash): it doesn't smother a fire it covers.
+    pub porous: bool,
+    /// How fast an exposed particle trades heat with the air, relative to a solid: a gas is
+    /// thin and always exposed, so it is slower (steam lasts a few seconds before it rains
+    /// out), while a flame is gone in a moment.
+    pub air: f32,
+    /// Gases: how hard the random thermal kicks are, relative to steam. Flames are calmer so
+    /// they stay together as a flame instead of scattering like sparks.
+    pub jitter: f32,
+    /// Not matter that pushes: a flame. It doesn't collide with anything or count towards a
+    /// liquid's density (water poured on a fire reaches the fuel through the flames), but it
+    /// still heats what it touches.
+    pub ghost: bool,
+    /// Turns into another material after about this many seconds (+-40% per particle), however
+    /// hot it still is: a flame dies down into smoke even in the middle of a fire.
+    pub lifetime: Option<(f32, Material)>,
 }
 
 const BASE: MaterialProps = MaterialProps {
@@ -186,6 +244,15 @@ const BASE: MaterialProps = MaterialProps {
     melt: None, freeze: None, latent: 0.0, seeded: false,
     liquid: None, strength: None, loose_to: None, loose_mu: (0.0, 0.0), loose_sleep: 0.0,
     soft_above: f32::INFINITY,
+    erosion: 0.0,
+    erodes_to: None,
+    burn: None,
+    fades: None,
+    porous: false,
+    air: 1.0,
+    jitter: 1.0,
+    ghost: false,
+    lifetime: None,
 };
 
 const fn phase(to: Material, at: f32) -> Option<Phase> {
@@ -197,7 +264,7 @@ const fn phase(to: Material, at: f32) -> Option<Phase> {
 /// icebergs barely rise; at 0.8x they float up within a couple of seconds.) Thermal values are
 /// loosely based on the real materials, scaled for gameplay. Each phase change has a gap to
 /// its reverse (water boils at 100, steam condenses at 90), so nothing flickers back and forth.
-const PROPS: [MaterialProps; 9] = [
+const PROPS: [MaterialProps; 14] = [
     // Sand: melts into molten glass.
     MaterialProps {
         inv_mass: 1.0 / 2.6, mu_static: 0.75, mu_kinetic: 0.55, sleep_speed: 2.0,
@@ -205,10 +272,12 @@ const PROPS: [MaterialProps; 9] = [
         melt: phase(Material::MoltenGlass, 1700.0),
         ..BASE
     },
-    // Water: freezes from a seed, boils into steam.
+    // Water: freezes from a seed, boils into steam. Boiling takes a lot of heat (it holds at
+    // 100 deg C while it soaks it up), which is what makes water good at putting fires out.
     MaterialProps {
         inv_mass: 1.0, conductivity: 0.6, heat_capacity: 4.2,
         melt: phase(Material::Steam, 100.0),
+        latent: 250.0,
         freeze: phase(Material::Ice, 0.0),
         seeded: true,
         liquid: Some(Viscosity { set: 0.0, hot: 100.0, thick: 0.1, thin: 0.1, curve: 1.0 }),
@@ -233,6 +302,7 @@ const PROPS: [MaterialProps; 9] = [
         inv_mass: 1.0 / 0.05, conductivity: 0.05, heat_capacity: 0.3, gravity_scale: -0.3, drag: 3.0,
         gas: true,
         spawn_temp: 150.0,
+        air: 0.06,
         freeze: phase(Material::Water, 90.0),
         ..BASE
     },
@@ -252,6 +322,8 @@ const PROPS: [MaterialProps; 9] = [
         loose_mu: (0.85, 0.65),
         loose_sleep: 2.0,
         soft_above: 900.0,
+        erosion: 250.0,
+        erodes_to: Some(Material::Sand),
         ..BASE
     },
     // Glass: rigid and brittle; its smallest fragments are sand again.
@@ -271,6 +343,52 @@ const PROPS: [MaterialProps; 9] = [
         spawn_temp: 2000.0,
         freeze: phase(Material::Glass, 1400.0),
         liquid: Some(Viscosity { set: 1400.0, hot: 2000.0, thick: 0.98, thin: 0.5, curve: 0.6 }),
+        ..BASE
+    },
+    // Wood: a light rigid solid (it floats) that conducts heat poorly, so it catches slowly,
+    // and burns for a long while from its surface inwards into ash, weakening as it chars.
+    MaterialProps {
+        inv_mass: 1.0 / 0.6, mu_static: 0.6, mu_kinetic: 0.45, conductivity: 0.15, heat_capacity: 1.7,
+        strength: Some(Strength { tensile: 6000.0, compressive: 30000.0, crack_speed: 1.0 }),
+        loose_mu: (0.6, 0.45),
+        loose_sleep: 2.0,
+        burn: Some(Burn { ignite: 300.0, heat: 950.0, seconds: 4.0, into: Material::Ash, flames: 14.0 }),
+        ..BASE
+    },
+    // Oil: a light liquid that floats on water, catches easily and burns away fast.
+    MaterialProps {
+        inv_mass: 1.0 / 0.85, conductivity: 0.15, heat_capacity: 2.0,
+        liquid: Some(Viscosity { set: -50.0, hot: 400.0, thick: 0.35, thin: 0.15, curve: 1.0 }),
+        burn: Some(Burn { ignite: 220.0, heat: 900.0, seconds: 3.0, into: Material::Smoke, flames: 24.0 }),
+        ..BASE
+    },
+    // Fire: a flame. A very hot, light gas that rises and is gone in about half a second,
+    // fading into smoke. It holds little heat, so it takes a few flames to light wood.
+    MaterialProps {
+        inv_mass: 1.0 / 0.03, conductivity: 1.5, heat_capacity: 0.12, gravity_scale: -0.9, drag: 5.0,
+        gas: true,
+        spawn_temp: 1100.0,
+        freeze: phase(Material::Smoke, 550.0),
+        air: 2.5,
+        jitter: 0.25,
+        ghost: true,
+        lifetime: Some((0.6, Material::Smoke)),
+        ..BASE
+    },
+    // Smoke: a dark gas that rises and thins out until it is gone.
+    MaterialProps {
+        inv_mass: 1.0 / 0.04, conductivity: 0.1, heat_capacity: 0.3, gravity_scale: -0.4, drag: 2.5,
+        gas: true,
+        spawn_temp: 300.0,
+        fades: Some(5.0),
+        air: 0.35,
+        ..BASE
+    },
+    // Ash: a light, fine grey powder; it melts into glass if heated hard enough.
+    MaterialProps {
+        inv_mass: 1.0 / 0.9, mu_static: 0.7, mu_kinetic: 0.5, sleep_speed: 2.0, conductivity: 0.1, heat_capacity: 1.0,
+        melt: phase(Material::MoltenGlass, 1500.0),
+        porous: true,
         ..BASE
     },
 ];
@@ -304,6 +422,59 @@ fn friction_of(m: Material, loose: bool, t: f32) -> (f32, f32) {
 
 /// Friction of the thickest liquid against a surface (see `friction_of`).
 const LIQUID_GRIP: f32 = 1.2;
+
+/// What a drag holds: each grabbed particle's id and its place relative to the cursor, sorted
+/// by id.
+pub type Grab = Vec<(u32, Vec2)>;
+
+/// The world at one moment, for undo (see `World::snapshot`).
+#[derive(Clone)]
+pub struct Snapshot {
+    pos: Vec<Vec2>,
+    prev: Vec<Vec2>,
+    vel: Vec<Vec2>,
+    mat: Vec<Material>,
+    tint: Vec<f32>,
+    temp: Vec<f32>,
+    rest: Vec<Vec2>,
+    progress: Vec<f32>,
+    bonds: Vec<crate::rigid::Bond>,
+    ids: Vec<u32>,
+    rng: u64,
+}
+
+impl Snapshot {
+    /// Number of particles.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.pos.len()
+    }
+
+    #[cfg(test)]
+    pub fn bonds_len(&self) -> usize {
+        self.bonds.len()
+    }
+
+    /// Roughly how much memory it holds.
+    pub fn bytes(&self) -> usize {
+        let n = self.pos.len();
+        n * (4 * std::mem::size_of::<Vec2>() + std::mem::size_of::<Material>() + 4 * 4)
+            + self.bonds.len() * std::mem::size_of::<crate::rigid::Bond>()
+    }
+
+    /// True if both hold exactly the same particles and bonds.
+    #[cfg(test)]
+    pub fn same_as(&self, o: &Snapshot) -> bool {
+        self.pos == o.pos
+            && self.prev == o.prev
+            && self.vel == o.vel
+            && self.mat == o.mat
+            && self.temp == o.temp
+            && self.rest == o.rest
+            && self.bonds.len() == o.bonds.len()
+            && self.bonds.iter().zip(&o.bonds).all(|(a, b)| a.a == b.a && a.b == b.b && a.rest == b.rest)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Params {
@@ -462,6 +633,13 @@ pub struct World {
     pub(crate) progress: Vec<f32>,
     /// Sorted bonded pairs as of the last body rebuild (see `bonded_pairs`).
     pub(crate) bond_pairs: Vec<(u32, u32)>,
+    /// A permanent id per particle (indices change every step when particles are reordered),
+    /// and the next one to hand out.
+    pub(crate) ids: Vec<u32>,
+    next_id: u32,
+    /// A drag in progress: what is held and where the cursor is (see `hold`). Applied
+    /// before every step, so a frame that runs two steps still carries it right.
+    pub drag: Option<(Grab, Vec2)>,
     /// Fixed-size neighbour lists, `MAX_NEIGHBORS` slots per particle.
     pub(crate) neighbors: Vec<u32>,
     pub(crate) neighbor_count: Vec<u8>,
@@ -611,6 +789,9 @@ impl World {
             still: Vec::new(),
             progress: Vec::new(),
             bond_pairs: Vec::new(),
+            ids: Vec::new(),
+            next_id: 0,
+            drag: None,
             neighbors: Vec::new(),
             neighbor_count: Vec::new(),
             pair_push: Vec::new(),
@@ -643,6 +824,8 @@ impl World {
         self.rest.clear();
         self.still.clear();
         self.progress.clear();
+        self.ids.clear();
+        self.drag = None;
         self.stress_u.clear();
         self.load.clear();
         self.bonds.clear();
@@ -651,7 +834,53 @@ impl World {
         self.grid_valid = false;
     }
 
-    fn rand(&mut self) -> f32 {
+    /// Everything that defines the world as it is now (for undo). Scratch state (neighbour
+    /// lists, sleep counters, stress warm starts, smoothed loads) is left out and rebuilt.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            pos: self.pos.clone(),
+            prev: self.prev.clone(),
+            vel: self.vel.clone(),
+            mat: self.mat.clone(),
+            tint: self.tint.clone(),
+            temp: self.temp.clone(),
+            rest: self.rest.clone(),
+            progress: self.progress.clone(),
+            bonds: self.bonds.clone(),
+            ids: self.ids.clone(),
+            rng: self.rng,
+        }
+    }
+
+    /// Put the world back as it was in `s`. Everything rebuilt each step starts fresh: sleeping
+    /// particles wake, and the neighbour lists are dropped until the next step rebuilds them.
+    pub fn restore(&mut self, s: &Snapshot) {
+        let n = s.pos.len();
+        self.pos.clone_from(&s.pos);
+        self.prev.clone_from(&s.prev);
+        self.vel.clone_from(&s.vel);
+        self.mat.clone_from(&s.mat);
+        self.tint.clone_from(&s.tint);
+        self.temp.clone_from(&s.temp);
+        self.rest.clone_from(&s.rest);
+        self.progress.clone_from(&s.progress);
+        self.progress.resize(n, 0.0);
+        self.bonds.clone_from(&s.bonds);
+        self.ids.clone_from(&s.ids);
+        self.next_id = self.next_id.max(s.ids.iter().copied().max().map_or(0, |m| m + 1));
+        self.drag = None;
+        self.rng = s.rng;
+        self.still = vec![0; n];
+        self.stress_u = vec![Vec2::ZERO; n];
+        self.load = vec![Vec2::ZERO; n];
+        self.rebase.clear();
+        self.neighbor_count.clear();
+        self.grid_valid = false;
+        self.stats = Stats::default();
+        self.rebuild_bodies();
+    }
+
+    pub(crate) fn rand(&mut self) -> f32 {
         // xorshift64*
         self.rng ^= self.rng >> 12;
         self.rng ^= self.rng << 25;
@@ -670,6 +899,8 @@ impl World {
         self.rest.push(p);
         self.still.push(0);
         self.progress.push(0.0);
+        self.ids.push(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1);
         self.stress_u.push(Vec2::ZERO);
         self.load.push(Vec2::ZERO);
         self.grid_valid = false;
@@ -742,11 +973,19 @@ impl World {
     }
 
     /// Spawn particles on empty lattice sites inside a circle. Returns how many were added.
+    #[cfg(test)]
     pub fn spawn_circle(&mut self, c: Vec2, r: f32, m: Material) -> usize {
+        self.spawn_in(&Area::circle(c, r), m)
+    }
+
+    /// Spawn particles on empty lattice sites inside `area` (a brush, line or rectangle).
+    /// Returns how many were added.
+    pub fn spawn_in(&mut self, area: &Area, m: Material) -> usize {
         self.ensure_grid();
         let min_d2 = (DIAMETER * 0.85).powi(2);
-        let candidates: Vec<Vec2> = Self::lattice_points(c - Vec2::splat(r), c + Vec2::splat(r))
-            .filter(|p| p.distance_squared(c) <= r * r && self.in_bounds(*p))
+        let (lo, hi) = area.bounds();
+        let candidates: Vec<Vec2> = Self::lattice_points(lo, hi)
+            .filter(|&p| area.contains(p) && self.in_bounds(p))
             .filter(|&p| {
                 let mut free = true;
                 self.grid.for_each_near(p, |j| {
@@ -768,28 +1007,45 @@ impl World {
         candidates.len()
     }
 
+    #[cfg(test)]
     pub fn erase_circle(&mut self, c: Vec2, r: f32) {
-        let r2 = r * r;
-        let keep: Vec<bool> = self.pos.iter().map(|p| p.distance_squared(c) > r2).collect();
+        self.erase_in(&Area::circle(c, r));
+    }
+
+    /// Remove every particle inside `area`.
+    pub fn erase_in(&mut self, area: &Area) {
+        let keep: Vec<bool> = self.pos.iter().map(|&p| !area.contains(p)).collect();
+        self.retain_particles(&keep);
+    }
+
+    /// Keep only the particles marked in `keep` (one flag per particle), moving bonds to the
+    /// new indices and dropping bonds to removed particles.
+    pub(crate) fn retain_particles(&mut self, keep: &[bool]) {
+        if keep.iter().all(|&k| k) {
+            return;
+        }
         fn retain<T>(v: &mut Vec<T>, keep: &[bool]) {
             let mut k = keep.iter();
             v.retain(|_| *k.next().unwrap());
         }
-        retain(&mut self.pos, &keep);
-        retain(&mut self.prev, &keep);
-        retain(&mut self.vel, &keep);
-        retain(&mut self.mat, &keep);
-        retain(&mut self.tint, &keep);
-        retain(&mut self.temp, &keep);
-        retain(&mut self.rest, &keep);
-        retain(&mut self.still, &keep);
+        retain(&mut self.pos, keep);
+        retain(&mut self.prev, keep);
+        retain(&mut self.vel, keep);
+        retain(&mut self.mat, keep);
+        retain(&mut self.tint, keep);
+        retain(&mut self.temp, keep);
+        retain(&mut self.rest, keep);
+        retain(&mut self.still, keep);
         if self.progress.len() == keep.len() {
-            retain(&mut self.progress, &keep);
+            retain(&mut self.progress, keep);
         } else {
             self.progress.clear();
+        self.ids.clear();
+        self.drag = None;
         }
-        retain(&mut self.stress_u, &keep);
-        retain(&mut self.load, &keep);
+        retain(&mut self.stress_u, keep);
+        retain(&mut self.load, keep);
+        retain(&mut self.ids, keep);
         // Bonds follow their particles to the new indices; bonds to erased particles go.
         let mut new_index = vec![u32::MAX; keep.len()];
         let mut next = 0u32;
@@ -806,27 +1062,78 @@ impl World {
     /// Raise or lower the temperature of everything in a circle by up to `amount` degrees,
     /// fading towards the edge, within -100..3000 deg C.
     pub fn heat_circle(&mut self, c: Vec2, r: f32, amount: f32) {
+        self.heat_in(&Area::circle(c, r), amount);
+    }
+
+    /// Raise or lower the temperature of everything in `area` by up to `amount` degrees
+    /// (fading towards the edge of a brush or line), within -100..3000 deg C.
+    pub fn heat_in(&mut self, area: &Area, amount: f32) {
         for i in 0..self.pos.len() {
-            let d = self.pos[i].distance(c);
-            if d < r {
-                self.temp[i] = (self.temp[i] + amount * (1.0 - 0.7 * d / r)).clamp(-100.0, 3000.0);
+            let p = self.pos[i];
+            if area.contains(p) {
+                self.temp[i] = (self.temp[i] + amount * area.strength(p)).clamp(-100.0, 3000.0);
             }
         }
     }
 
-    /// Add velocity to movable particles in a circle, fading towards the edge.
-    pub fn push_circle(&mut self, c: Vec2, r: f32, dv: Vec2) {
+    /// Add velocity to movable particles in `area`, fading towards the edge of a brush.
+    pub fn push_in(&mut self, area: &Area, dv: Vec2) {
         for i in 0..self.pos.len() {
-            if self.mat[i].props().inv_mass == 0.0 {
+            let p = self.pos[i];
+            if self.mat[i].props().inv_mass == 0.0 || !area.contains(p) {
                 continue;
             }
-            let d = self.pos[i].distance(c);
-            if d < r {
-                self.vel[i] += dv * (1.0 - d / r);
-            }
+            // `strength` runs 1 at the middle to 0.3 at the edge; a push fades out fully.
+            self.vel[i] += dv * ((area.strength(p) - 0.3) / 0.7);
         }
     }
 
+    /// Pick up what is under the brush for a drag: every movable particle inside `area`, and
+    /// the whole of any solid piece (ice, stone, glass) it touches, each with its place
+    /// relative to the brush centre. Only these are carried; nothing else is pulled in.
+    pub fn grab(&self, area: &Area) -> Grab {
+        let n = self.len();
+        let c = area.centre();
+        let bodies_known = self.bodies.body_of.len() == n;
+        let mut take = vec![false; n];
+        let mut pieces = vec![false; self.bodies.ranges.len()];
+        for i in 0..n {
+            if self.mat[i].props().inv_mass == 0.0 || !area.contains(self.pos[i]) {
+                continue;
+            }
+            take[i] = true;
+            if bodies_known && self.bodies.body_of[i] != u32::MAX {
+                pieces[self.bodies.body_of[i] as usize] = true;
+            }
+        }
+        for (b, &(s, e)) in self.bodies.ranges.iter().enumerate() {
+            if pieces[b] {
+                for &i in &self.bodies.members[s as usize..e as usize] {
+                    take[i as usize] = true;
+                }
+            }
+        }
+        let mut grab: Grab = (0..n).filter(|&i| take[i]).map(|i| (self.ids[i], self.pos[i] - c)).collect();
+        grab.sort_unstable_by_key(|g| g.0);
+        grab
+    }
+
+    /// Carry a grab with the cursor at `c`: every grabbed particle gets the velocity that takes
+    /// it to its place on the cursor over the next `dt`. Its momentum is whatever that takes,
+    /// so a heavy block moves as readily as sand, and on release it keeps its last velocity
+    /// (a quick flick throws it).
+    pub fn hold(&mut self, grab: &Grab, c: Vec2, dt: f32) {
+        const MAX_SPEED: f32 = 600.0;
+        for i in 0..self.len() {
+            if let Ok(k) = grab.binary_search_by_key(&self.ids[i], |g| g.0) {
+                let target = c + grab[k].1;
+                self.vel[i] = ((target - self.pos[i]) / dt.max(1e-4)).clamp_length_max(MAX_SPEED);
+                if let Some(s) = self.still.get_mut(i) {
+                    *s = 0;
+                }
+            }
+        }
+    }
     /// Permute all particle arrays into grid-cell order so neighbours sit close in memory.
     fn reorder(&mut self) {
         fn permute<T: Copy + Send + Sync>(v: &mut Vec<T>, order: &[u32]) {
@@ -841,6 +1148,7 @@ impl World {
         permute(&mut self.still, &order);
         self.progress.resize(order.len(), 0.0);
         permute(&mut self.progress, &order);
+        permute(&mut self.ids, &order);
         permute(&mut self.temp, &order);
         permute(&mut self.rest, &order);
         permute(&mut self.stress_u, &order);
@@ -898,6 +1206,10 @@ impl World {
         let n = self.pos.len();
         if n == 0 {
             return;
+        }
+        if let Some((grab, c)) = self.drag.take() {
+            self.hold(&grab, c, dt);
+            self.drag = Some((grab, c));
         }
         self.delta.resize(n, Vec2::ZERO);
         self.lambda.resize(n, 0.0);
@@ -990,8 +1302,10 @@ impl World {
             }
             self.rebuild_bodies();
         }
-        // Grit too small to be a solid piece wears down as it rubs (glass grit into sand).
+        // Grit too small to be a solid piece wears down as it rubs (glass grit into sand),
+        // and flowing water erodes stone.
         self.wear_loose(dt);
+        self.erode(dt);
 
         // Heat flow and phase changes, once per frame on the last substep's neighbour lists.
         let t = Instant::now();
@@ -999,6 +1313,7 @@ impl World {
         self.change_phases();
         self.weld_hot();
         self.sinter_snow(dt);
+        self.burn(dt);
         self.stats.heat_ms = ms(t);
 
         self.grid_valid = true;
@@ -1030,7 +1345,7 @@ impl World {
                         let r = r.wrapping_mul(0x2C1B_3C6D);
                         let a = (r & 0xFFFF) as f32 / 65535.0 - 0.5;
                         let b = (r >> 16) as f32 / 65535.0 - 0.5;
-                        *v += Vec2::new(a, b) * (2.0 * jitter);
+                        *v += Vec2::new(a, b) * (2.0 * jitter * m.props().jitter);
                     }
                     *v = v.clamp_length_max(vmax);
                     *p += *v * h;
@@ -1100,7 +1415,7 @@ impl World {
                     let j = j as usize;
                     let r = xi - pos[j];
                     let r2 = r.length_squared();
-                    if r2 >= h2 {
+                    if r2 >= h2 || mat[j].props().ghost {
                         continue;
                     }
                     rho += poly6(r2);
@@ -1141,7 +1456,7 @@ impl World {
                 let mut dx = Vec2::ZERO;
                 for &j in &nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize] {
                     let j = j as usize;
-                    if !i_fluid && !mat[j].is_fluid() {
+                    if (!i_fluid && !mat[j].is_fluid()) || mat[j].props().ghost {
                         continue;
                     }
                     let r = xi - pos[j];
@@ -1254,7 +1569,7 @@ impl World {
                         let j_water = mj.is_fluid();
                         let wj = mj.props().inv_mass;
                         // Steam on steam is handled by the soft gas pressure in `solve_gas`.
-                        if (i_water && j_water) || (mi.is_gas() && mj.is_gas()) || wi + wj == 0.0 || bodies.same(i, j) {
+                        if (i_water && j_water) || (mi.is_gas() && mj.is_gas()) || mi.props().ghost || mj.props().ghost || wi + wj == 0.0 || bodies.same(i, j) {
                             continue;
                         }
                         if !forward_pair(grid, cx, cy, i, j) {
@@ -1422,7 +1737,7 @@ impl World {
                         let wj = mj.props().inv_mass;
                         let (fi, fj) = (friction_of(mi, bodies.is_loose(i, mi), temp[i]), friction_of(mj, bodies.is_loose(j, mj), temp[j]));
                         let (mu_s, mu_k) = (fi.0.min(fj.0), fi.1.min(fj.1));
-                        if wi + wj == 0.0 || (mi.is_gas() && mj.is_gas()) || bodies.same(i, j) || !forward_pair(grid, cx, cy, i, j) {
+                        if wi + wj == 0.0 || (mi.is_gas() && mj.is_gas()) || mi.props().ghost || mj.props().ghost || bodies.same(i, j) || !forward_pair(grid, cx, cy, i, j) {
                             continue;
                         }
                         let r = pos[i] - pos[j];
@@ -1606,7 +1921,7 @@ mod tests {
             if m == Material::Wall {
                 assert!(p.melt.is_none() && p.freeze.is_none(), "walls stay put");
             } else {
-                assert!(p.melt.is_some() || p.freeze.is_some(), "{} has no phase change", m.name());
+                assert!(p.melt.is_some() || p.freeze.is_some() || p.burn.is_some() || p.fades.is_some(), "{} has no phase change", m.name());
             }
         }
     }
@@ -1626,10 +1941,10 @@ mod tests {
         // Every phase change leads somewhere that can change back (no one-way traps).
         for m in Material::ALL {
             if let Some(p) = m.props().melt {
-                assert!(p.to.props().freeze.is_some(), "{} melts into {}, which never freezes", m.name(), p.to.name());
+                assert!(p.to.props().freeze.is_some() || p.to.props().fades.is_some(), "{} melts into {}, which never freezes", m.name(), p.to.name());
             }
             if let Some(p) = m.props().freeze {
-                assert!(p.to.props().melt.is_some(), "{} freezes into {}, which never melts", m.name(), p.to.name());
+                assert!(p.to.props().melt.is_some() || p.to.props().fades.is_some(), "{} freezes into {}, which never melts", m.name(), p.to.name());
             }
         }
     }
@@ -1691,5 +2006,204 @@ mod tests {
         for b in &w.bonds {
             assert_eq!(w.mat[b.a as usize], w.mat[b.b as usize], "bond between different materials");
         }
+    }
+
+    #[test]
+    fn dragging_carries_what_was_grabbed_and_nothing_else() {
+        let mut w = World::new(100.0, 100.0);
+        w.fill_rect(Vec2::new(20.0, 20.0), Vec2::new(30.0, 30.0), Material::Sand);
+        w.fill_rect(Vec2::new(20.0, 80.0), Vec2::new(60.0, 100.0), Material::Sand); // a pile below
+        let mean = |s: &[Vec2]| s.iter().fold(Vec2::ZERO, |a, b| a + *b) / s.len().max(1) as f32;
+        let in_box = |w: &World, lo: Vec2, hi: Vec2| -> Vec<Vec2> {
+            (0..w.len()).map(|i| w.pos[i]).filter(|p| p.cmpge(lo).all() && p.cmple(hi).all()).collect()
+        };
+        let grabbed_count = in_box(&w, Vec2::new(19.0, 19.0), Vec2::new(31.0, 31.0)).len();
+        let pile_count = in_box(&w, Vec2::new(0.0, 75.0), Vec2::new(100.0, 100.0)).len();
+        // Grab the floating block in the middle, hold it, then carry it 30 to the right.
+        let grab = w.grab(&Area::circle(Vec2::new(25.0, 25.0), 9.0));
+        assert_eq!(grab.len(), grabbed_count);
+        let mut c = Vec2::new(25.0, 25.0);
+        for frame in 0..90 {
+            if frame >= 30 {
+                c.x += 0.5;
+            }
+            w.hold(&grab, c, 1.0 / 60.0);
+            w.step(1.0 / 60.0);
+        }
+        let carried = in_box(&w, c - Vec2::splat(8.0), c + Vec2::splat(8.0));
+        assert_eq!(carried.len(), grabbed_count, "the grabbed block moved with the cursor");
+        assert!((mean(&carried) - c).length() < 2.0, "it keeps its place on the cursor");
+        // Nothing else was pulled in: the pile below is untouched by the drag.
+        assert_eq!(in_box(&w, Vec2::new(0.0, 75.0), Vec2::new(100.0, 100.0)).len(), pile_count);
+    }
+
+    #[test]
+    fn dragging_a_corner_of_a_solid_piece_carries_the_whole_piece() {
+        let mut w = World::new(120.0, 100.0);
+        w.fill_rect(Vec2::new(20.0, 70.0), Vec2::new(60.0, 90.0), Material::Ice);
+        w.step(1.0 / 60.0);
+        let n = w.len();
+        let ice_mean = |w: &World| (0..w.len()).map(|i| w.pos[i]).fold(Vec2::ZERO, |a, b| a + b) / w.len() as f32;
+        let start = ice_mean(&w);
+        // Grab only a small corner, then lift and move it.
+        let grab = w.grab(&Area::circle(Vec2::new(22.0, 72.0), 3.0));
+        assert_eq!(grab.len(), n, "the whole ice block is grabbed");
+        let mut c = Vec2::new(22.0, 72.0);
+        for _ in 0..60 {
+            c += Vec2::new(0.4, -0.4);
+            w.hold(&grab, c, 1.0 / 60.0);
+            w.step(1.0 / 60.0);
+        }
+        let moved = ice_mean(&w) - start;
+        assert!((moved - Vec2::new(24.0, -24.0)).length() < 3.0, "the block moved with the cursor: {moved:?}");
+        assert_eq!(w.ice_stats().0, 1, "and stayed in one piece");
+    }
+
+    #[test]
+    fn particle_ids_survive_reordering_erasing_and_undo() {
+        let mut w = World::new(60.0, 60.0);
+        w.fill_rect(Vec2::new(10.0, 40.0), Vec2::new(50.0, 60.0), Material::Sand);
+        let snap = w.snapshot();
+        let first: Vec<u32> = w.ids.clone();
+        let mut seen = first.clone();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), first.len(), "ids are unique");
+        w.step(1.0 / 60.0);
+        let mut after: Vec<u32> = w.ids.clone();
+        after.sort_unstable();
+        assert_eq!(after, seen, "reordering keeps every id");
+        w.erase_in(&Area::circle(Vec2::new(30.0, 50.0), 5.0));
+        w.add(Vec2::new(5.0, 5.0), Material::Water, Vec2::ZERO);
+        assert!(!seen.contains(w.ids.last().unwrap()), "new particles get new ids");
+        w.restore(&snap);
+        assert_eq!(w.ids, first);
+    }
+
+    /// A stone block on the floor, under water that is either still or pouring onto it.
+    fn erosion_run(stream: bool, frames: usize) -> (World, usize, usize) {
+        let mut w = World::new(80.0, 80.0);
+        w.fill_rect(Vec2::new(30.0, 60.0), Vec2::new(50.0, 80.0), Material::Stone);
+        if !stream {
+            // Water all round the block (not overlapping it).
+            w.fill_rect(Vec2::new(0.0, 50.0), Vec2::new(29.0, 80.0), Material::Water);
+            w.fill_rect(Vec2::new(51.0, 50.0), Vec2::new(80.0, 80.0), Material::Water);
+            w.fill_rect(Vec2::new(30.0, 50.0), Vec2::new(50.0, 59.0), Material::Water);
+        }
+        let bonds0 = w.bonds.len();
+        for frame in 0..frames {
+            if stream && frame % 2 == 0 {
+                // A jet falling onto the block; water reaching the floor beside it is drained.
+                for k in 0..6 {
+                    w.add(Vec2::new(38.0 + k as f32, 20.0), Material::Water, Vec2::new(0.0, 150.0));
+                }
+                w.erase_in(&Area::Rect { a: Vec2::new(0.0, 76.0), b: Vec2::new(29.0, 80.0) });
+                w.erase_in(&Area::Rect { a: Vec2::new(51.0, 76.0), b: Vec2::new(80.0, 80.0) });
+            }
+            w.step(1.0 / 60.0);
+        }
+        (w, bonds0, frames)
+    }
+
+    #[test]
+    fn still_water_does_not_erode_stone() {
+        let (w, bonds0, _) = erosion_run(false, 300);
+        assert_eq!(w.bonds.len(), bonds0, "no stone broke off");
+        assert_eq!(w.count(Material::Sand), 0);
+    }
+
+    #[test]
+    fn flowing_water_erodes_stone_into_rubble_and_sand() {
+        let (w, bonds0, _) = erosion_run(true, 900);
+        assert!(w.bonds.len() < bonds0, "stone broke off the block ({} -> {})", bonds0, w.bonds.len());
+        assert!(w.count(Material::Sand) > 0, "worn rubble became sand");
+    }
+
+    fn run(w: &mut World, frames: usize) {
+        for _ in 0..frames {
+            w.step(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn wood_and_oil_burn_fire_and_smoke_fade() {
+        let burn = |m: Material| m.props().burn.expect("flammable");
+        assert!(burn(Material::Oil).ignite < burn(Material::Wood).ignite, "oil catches more easily than wood");
+        assert_eq!(burn(Material::Wood).into, Material::Ash);
+        assert_eq!(burn(Material::Oil).into, Material::Smoke);
+        assert!(Material::Fire.is_gas() && Material::Smoke.is_gas());
+        assert_eq!(Material::Fire.props().freeze.map(|p| p.to), Some(Material::Smoke));
+        assert!(Material::Smoke.props().fades.is_some());
+        assert!(Material::Wood.is_bondable() && Material::Oil.is_fluid());
+        assert!(Material::Wood.props().inv_mass > 1.0 && Material::Oil.props().inv_mass > 1.0, "both float on water");
+    }
+
+    #[test]
+    fn a_lit_wooden_block_burns_down_to_ash_making_flames_and_smoke() {
+        let mut w = World::new(80.0, 80.0);
+        w.fill_rect(Vec2::new(30.0, 60.0), Vec2::new(50.0, 80.0), Material::Wood);
+        let wood0 = w.count(Material::Wood);
+        w.heat_in(&Area::Rect { a: Vec2::new(30.0, 58.0), b: Vec2::new(50.0, 62.0) }, 600.0);
+        let mut saw_fire = false;
+        for _ in 0..40 {
+            run(&mut w, 30);
+            saw_fire |= w.count(Material::Fire) > 0;
+        }
+        assert!(saw_fire, "burning wood throws off flames");
+        assert!((w.count(Material::Wood) as f32) < wood0 as f32 * 0.67, "a good part of the wood burnt ({} of {wood0} left)", w.count(Material::Wood));
+        assert!(w.count(Material::Ash) > 0, "it left ash");
+    }
+
+    #[test]
+    fn water_puts_a_fire_out() {
+        let mut w = World::new(80.0, 80.0);
+        w.fill_rect(Vec2::new(30.0, 60.0), Vec2::new(50.0, 80.0), Material::Wood);
+        w.heat_in(&Area::Rect { a: Vec2::new(30.0, 58.0), b: Vec2::new(50.0, 62.0) }, 600.0);
+        run(&mut w, 30);
+        // Douse it: pour water over it for three seconds so it runs over every surface
+        // (draining what reaches the floor, so the light wood isn't floated off).
+        let wood = w.count(Material::Wood);
+        for frame in 0..180 {
+            if frame % 3 == 0 {
+                for k in 0..26 {
+                    w.add(Vec2::new(27.0 + k as f32, 40.0), Material::Water, Vec2::new(0.0, 60.0));
+                }
+            }
+            w.erase_in(&Area::Rect { a: Vec2::new(0.0, 77.0), b: Vec2::new(26.0, 80.0) });
+            w.erase_in(&Area::Rect { a: Vec2::new(54.0, 77.0), b: Vec2::new(80.0, 80.0) });
+            w.step(1.0 / 60.0);
+        }
+        let doused = w.count(Material::Wood);
+        run(&mut w, 300);
+        // Out: the wood stops burning away and the flames are gone, bar the odd ember (the
+        // inside of the block stays hot for a while; wood conducts heat poorly).
+        assert!(w.count(Material::Wood) as f32 >= doused as f32 * 0.9, "wood kept burning ({doused} -> {})", w.count(Material::Wood));
+        assert!(w.count(Material::Fire) <= 5, "flames are out ({} left)", w.count(Material::Fire));
+        assert!(doused as f32 > wood as f32 * 0.85, "it went out quickly ({wood} -> {doused})");
+        assert!(w.count(Material::Wood) as f32 > wood as f32 * 0.9, "the fire went out ({wood} -> {})", w.count(Material::Wood));
+    }
+
+    #[test]
+    fn smoke_thins_out_and_is_gone() {
+        let mut w = World::new(60.0, 60.0);
+        w.fill_rect(Vec2::new(20.0, 30.0), Vec2::new(40.0, 40.0), Material::Smoke);
+        assert!(w.count(Material::Smoke) > 0);
+        run(&mut w, 900);
+        assert_eq!(w.count(Material::Smoke), 0);
+    }
+
+    #[test]
+    fn an_oil_slick_on_water_burns_away() {
+        let mut w = World::new(100.0, 80.0);
+        w.fill_rect(Vec2::new(0.0, 50.0), Vec2::new(100.0, 80.0), Material::Water);
+        w.fill_rect(Vec2::new(20.0, 44.0), Vec2::new(80.0, 49.0), Material::Oil);
+        run(&mut w, 120);
+        let oil = w.count(Material::Oil);
+        let water_y = (0..w.len()).filter(|&i| w.mat[i] == Material::Water).map(|i| w.pos[i].y).fold(f32::MAX, f32::min);
+        let oil_y = (0..w.len()).filter(|&i| w.mat[i] == Material::Oil).map(|i| w.pos[i].y).sum::<f32>() / oil.max(1) as f32;
+        assert!(oil_y < water_y + 3.0, "oil floats on the water ({oil_y} vs surface {water_y})");
+        w.heat_in(&Area::Rect { a: Vec2::new(40.0, 0.0), b: Vec2::new(50.0, 80.0) }, 400.0);
+        run(&mut w, 900);
+        assert!(w.count(Material::Oil) < oil / 4, "the slick burnt ({oil} -> {})", w.count(Material::Oil));
     }
 }

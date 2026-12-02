@@ -349,6 +349,111 @@ void main() {
 }
 "#;
 
+/// Wood: warm brown with a grain that moves with it (detail buffer), darkening to charcoal as
+/// it burns. Fifth field: red = wood, alpha = how charred (weighted).
+const WOOD_FRAG: &str = r#"
+uniform sampler2D Detail;
+
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    float k = f.r;
+    float body = smoothstep(T - 0.04, T + 0.04, k);
+    if (body <= 0.001) discard;
+    vec4 d = texture2D(Detail, uv);
+    float grain = d.a > 0.02 ? clamp(d.r / d.a, 0.0, 1.0) : 0.5;
+    float broad = d.a > 0.02 ? clamp(d.g / d.a, 0.0, 1.0) : 0.5;
+    float charred = clamp(f.a / max(k, 0.001), 0.0, 1.0);
+    vec3 col = mix(vec3(0.42, 0.25, 0.12), vec3(0.66, 0.45, 0.25), 0.3 + 0.5 * broad);
+    col *= mix(0.8, 1.15, grain);
+    col = mix(col, vec3(0.07, 0.05, 0.04), smoothstep(0.05, 0.8, charred));
+    vec2 g = gradient(0);
+    float gl = length(g);
+    float edge = 1.0 - smoothstep(T, T + 0.45, k);
+    float lit = gl > 1e-5 ? dot(-g / gl, normalize(vec2(-1.0, -1.0))) : 0.0;
+    col *= 1.0 + 0.35 * lit * edge;
+    gl_FragColor = vec4(min(col, vec3(1.0)), body);
+}
+"#;
+
+/// Oil: dark amber, a little see-through, with a glossy edge. Fifth field: green = oil.
+const OIL_FRAG: &str = r#"
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    float k = f.g;
+    float body = smoothstep(T - 0.04, T + 0.04, k);
+    if (body <= 0.001) discard;
+    vec2 g = gradient(1);
+    float gl = length(g);
+    float rim = 1.0 - smoothstep(T, T + 0.25, k);
+    float lit = gl > 1e-5 ? dot(-g / gl, normalize(vec2(-0.4, -1.0))) : 0.0;
+    vec3 col = mix(vec3(0.30, 0.20, 0.06), vec3(0.12, 0.07, 0.02), smoothstep(T, 1.0, k));
+    col += vec3(0.85, 0.70, 0.35) * rim * max(lit, 0.0) * 0.8;
+    gl_FragColor = vec4(min(col, vec3(1.0)), body * 0.92);
+}
+"#;
+
+/// Ash: a pale grey powder with a fine grit (detail buffer). Fifth field: blue = ash.
+const ASH_FRAG: &str = r#"
+uniform sampler2D Detail;
+
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    float s = f.b;
+    vec4 d = texture2D(Detail, uv);
+    float grain = d.a > 0.02 ? clamp(d.r / d.a, 0.0, 1.0) : 0.5;
+    float edge_t = T + (grain - 0.5) * 0.25;
+    float body = smoothstep(edge_t - 0.03, edge_t + 0.03, s);
+    if (body <= 0.001) discard;
+    vec3 col = vec3(0.60, 0.59, 0.57) * mix(0.8, 1.15, grain);
+    gl_FragColor = vec4(col, body);
+}
+"#;
+
+/// Fire: one continuous, flickering flame rather than separate sparks. Every flame stamps a
+/// tall soft shape into the fire field (red = how much flame, green = flame weighted by its
+/// heat), so they merge into tongues. The edge of the flame is broken up by noise that rises
+/// through it, so the tongues lick upward; the colour follows the flame's heat: white-yellow
+/// in the hot core near the fuel, orange, then a deep red at the cooling tips. Drawn
+/// additively, so it lights what is behind it.
+const FIRE_FRAG: &str = r#"
+void main() {
+    vec2 wp = world_pos();
+    // The whole flame sways: sample the field shifted sideways by slow noise rising through it.
+    float sway = vnoise(vec2(wp.x * 0.12, wp.y * 0.10 + time * 2.2)) - 0.5;
+    vec4 f = texture2D(Texture, uv + vec2(sway * texel.x * 10.0, 0.0));
+    float d = f.r;
+    float light = f.b;
+    if (d < 0.004 && light < 0.004) discard;
+    float heat = clamp(f.g / max(d, 0.001), 0.0, 1.0);
+    // Tongues: coarse turbulence stretched upward plus a fast fine flicker.
+    float n = vnoise(vec2(wp.x * 0.28, wp.y * 0.14 + time * 4.0)) * 0.6
+            + vnoise(vec2(wp.x * 0.9, wp.y * 0.5 + time * 9.0)) * 0.4;
+    float I = d * (0.45 + 1.1 * n);
+    float v = clamp(I * (0.55 + 0.9 * heat), 0.0, 1.6);
+    // Hot-to-cool ramp: white-yellow core, yellow, orange, then a see-through deep red.
+    vec3 col = vec3(0.55, 0.06, 0.02) * smoothstep(0.0, 0.25, v);
+    col = mix(col, vec3(1.0, 0.40, 0.06), smoothstep(0.18, 0.55, v));
+    col = mix(col, vec3(1.0, 0.75, 0.22), smoothstep(0.55, 0.95, v));
+    col = mix(col, vec3(1.0, 0.96, 0.82), smoothstep(0.95, 1.4, v));
+    float a = smoothstep(0.02, 0.45, I);
+    // The flames light up what is around them.
+    vec3 glow = vec3(1.0, 0.42, 0.10) * min(light, 1.0) * 0.55;
+    gl_FragColor = vec4(col * a + glow, 1.0);
+}
+"#;
+
+/// Smoke: dark, soft, see-through puffs that thin as they age. Third field: alpha = smoke.
+const SMOKE_FRAG: &str = r#"
+void main() {
+    float s = texture2D(Texture, uv).a;
+    float a = smoothstep(0.0, 0.3, s);
+    if (a <= 0.003) discard;
+    vec2 wp = world_pos();
+    float puff = vnoise(wp * 0.12 + vec2(0.0, time * 0.3)) * 0.6 + vnoise(wp * 0.3 - vec2(time * 0.2, 0.0)) * 0.4;
+    gl_FragColor = vec4(vec3(0.15, 0.15, 0.16) * (0.85 + 0.3 * puff), a * (0.25 + 0.35 * puff));
+}
+"#;
+
 /// Steam: soft, translucent white. Second field: blue = steam. Puffs come from the third
 /// field's blue channel (each steam particle's own tone), so they drift with the steam.
 const STEAM_FRAG: &str = r#"
@@ -379,7 +484,13 @@ const SNOW_SPLAT: f32 = 2.4;
 const LAVA_SPLAT: f32 = 2.8;
 const STEAM_SPLAT: f32 = 5.5;
 const ROCK_SPLAT: f32 = 2.7;
+
 const GLASS_SPLAT: f32 = 2.6;
+const WOOD_SPLAT: f32 = 2.7;
+const OIL_SPLAT: f32 = 2.6;
+const ASH_SPLAT: f32 = 2.6;
+const FIRE_SPLAT: f32 = 6.0;
+const SMOKE_SPLAT: f32 = 10.0;
 /// The glow halo is much wider than the particle.
 const GLOW_SPLAT: f32 = 5.0;
 
@@ -412,6 +523,11 @@ pub struct Renderer {
     lava_mat: Shader,
     rock_mat: Shader,
     glass_mat: Shader,
+    wood_mat: Shader,
+    oil_mat: Shader,
+    ash_mat: Shader,
+    fire_mat: Shader,
+    smoke_mat: Shader,
     steam_mat: Shader,
     glow_mat: Shader,
     field: Option<(RenderTarget, u32, u32)>,
@@ -421,6 +537,10 @@ pub struct Renderer {
     field3: Option<(RenderTarget, u32, u32)>,
     /// Fourth field: red = stone, green = glass, blue = molten glass (weighted like lava).
     field4: Option<(RenderTarget, u32, u32)>,
+    /// Fifth field: red = wood, green = oil, blue = ash, alpha = how charred the wood is.
+    field5: Option<(RenderTarget, u32, u32)>,
+    /// Fire field: red = flame, green = flame weighted by its heat.
+    fire_field: Option<(RenderTarget, u32, u32)>,
     detail: Option<(RenderTarget, u32, u32)>,
     pub style: Style,
 }
@@ -563,12 +683,19 @@ impl Renderer {
             lava_mat: material(&format!("{COMMON}{LAVA_FRAG}"), over, uniforms(), &["Extra", "Glassy"]),
             rock_mat: material(&format!("{COMMON}{ROCK_FRAG}"), over, uniforms(), &["Detail"]),
             glass_mat: material(&format!("{COMMON}{GLASS_FRAG}"), over, uniforms(), &[]),
+            wood_mat: material(&format!("{COMMON}{WOOD_FRAG}"), over, uniforms(), &["Detail"]),
+            oil_mat: material(&format!("{COMMON}{OIL_FRAG}"), over, uniforms(), &[]),
+            ash_mat: material(&format!("{COMMON}{ASH_FRAG}"), over, uniforms(), &["Detail"]),
+            fire_mat: material(&format!("{COMMON}{FIRE_FRAG}"), glow_blend, uniforms(), &[]),
+            smoke_mat: material(&format!("{COMMON}{SMOKE_FRAG}"), over, uniforms(), &[]),
             steam_mat: material(&format!("{COMMON}{STEAM_FRAG}"), over, uniforms(), &["Extra"]),
             glow_mat: material(&format!("{COMMON}{GLOW_FRAG}"), glow_blend, uniforms(), &[]),
             field: None,
             field2: None,
             field3: None,
             field4: None,
+            field5: None,
+            fire_field: None,
             detail: None,
             style: Style::Smooth,
         }
@@ -666,6 +793,11 @@ impl Renderer {
                 // Each lava and steam particle's own tone, for textures that move with them.
                 Material::Lava | Material::MoltenGlass => stamp(LAVA_SPLAT, Color::new(0.0, k * t, 0.0, 0.0), p),
                 Material::Steam => stamp(STEAM_SPLAT, Color::new(0.0, 0.0, 0.6 * k * t, 0.0), p),
+                // Smoke thins out as it ages (its age is kept in `progress`).
+                Material::Smoke => {
+                    let age = world.progress.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                    stamp(SMOKE_SPLAT, Color::new(0.0, 0.0, 0.0, 0.5 * k * (1.0 - age)), p)
+                }
                 _ => {}
             }
         }
@@ -686,6 +818,48 @@ impl Renderer {
         }
         gl_use_default_material();
 
+        let rt5 = ensure_target(&mut self.field5, fw, fh);
+        set_camera(&world_cam(&rt5));
+        clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+        gl_use_material(&self.splat_mat);
+        for i in 0..world.len() {
+            let p = vec2(world.pos[i].x, world.pos[i].y);
+            match world.mat[i] {
+                Material::Wood => {
+                    let charred = world.progress.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                    stamp(WOOD_SPLAT, Color::new(k, 0.0, 0.0, k * charred), p)
+                }
+                Material::Oil => stamp(OIL_SPLAT, Color::new(0.0, k, 0.0, 0.0), p),
+                Material::Ash => stamp(ASH_SPLAT, Color::new(0.0, 0.0, k, 0.0), p),
+                _ => {}
+            }
+        }
+        gl_use_default_material();
+
+        // Flames: tall soft shapes, centred a little above each flame, weighted by heat, plus
+        // a wide soft light (blue) that warms everything around the fire.
+        let rtf = ensure_target(&mut self.fire_field, fw, fh);
+        set_camera(&world_cam(&rtf));
+        clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+        gl_use_material(&self.splat_mat);
+        let (flame_w, flame_h) = (FIRE_SPLAT * 0.8 * DIAMETER, FIRE_SPLAT * 2.2 * DIAMETER);
+        let glow_size = FIRE_SPLAT * 4.0 * DIAMETER;
+        for i in 0..world.len() {
+            if world.mat[i] != Material::Fire {
+                continue;
+            }
+            let p = world.pos[i];
+            let heat = ((world.temp[i] - 550.0) / 550.0).clamp(0.0, 1.0);
+            draw_texture_ex(&self.splat, p.x - flame_w * 0.5, p.y - flame_h * 0.65, Color::new(k, k * heat, 0.0, 0.0), DrawTextureParams {
+                dest_size: Some(vec2(flame_w, flame_h)),
+                ..Default::default()
+            });
+            draw_texture_ex(&self.splat, p.x - glow_size * 0.5, p.y - glow_size * 0.55, Color::new(0.0, 0.0, 0.14 * k * (0.4 + heat), 0.0), DrawTextureParams {
+                dest_size: Some(vec2(glow_size, glow_size)),
+                ..Default::default()
+            });
+        }
+        gl_use_default_material();
         // 2. Every sand grain and snow particle stamps its own randomly rotated speckle into the
         //    detail buffer, tinted by its tone, so the texture travels with the grains.
         set_camera(&world_cam(&detail));
@@ -694,7 +868,7 @@ impl Renderer {
         let ds = DETAIL_SIZE * DIAMETER;
         for i in 0..world.len() {
             let sandy = world.mat[i] == Material::Glass && world.wear(i) > 0.0;
-            if !matches!(world.mat[i], Material::Sand | Material::Stone) && !snow[i] && !sandy {
+            if !matches!(world.mat[i], Material::Sand | Material::Stone | Material::Wood | Material::Ash) && !snow[i] && !sandy {
                 continue;
             }
             let p = world.pos[i];
@@ -732,6 +906,10 @@ impl Renderer {
         composite(&self.sand_mat, &rt);
         self.rock_mat.set_texture("Detail", detail.texture.clone());
         composite(&self.rock_mat, &rt4);
+        self.ash_mat.set_texture("Detail", detail.texture.clone());
+        composite(&self.ash_mat, &rt5);
+        self.wood_mat.set_texture("Detail", detail.texture.clone());
+        composite(&self.wood_mat, &rt5);
         self.snow_mat.set_texture("Detail", detail.texture.clone());
         composite(&self.snow_mat, &rt3);
         composite(&self.ice_mat, &rt2);
@@ -741,9 +919,30 @@ impl Renderer {
         self.lava_mat.set_texture("Glassy", rt4.texture.clone());
         composite(&self.lava_mat, &rt2);
         composite(&self.water_mat, &rt);
+        // Oil floats on water, so it is drawn over it.
+        composite(&self.oil_mat, &rt5);
         self.steam_mat.set_texture("Extra", rt3.texture.clone());
         composite(&self.steam_mat, &rt2);
+        composite(&self.smoke_mat, &rt3);
         composite(&self.glow_mat, &rt2);
+        composite(&self.fire_mat, &rtf);
+        draw_embers(world, ox, oy, scale);
+    }
+}
+
+/// Embers: about one flame in six is also drawn as a short glowing streak along its motion,
+/// the sparks that shoot up through a fire.
+fn draw_embers(world: &World, ox: f32, oy: f32, scale: f32) {
+    let width = (0.12 * DIAMETER * scale).max(1.0);
+    for i in 0..world.len() {
+        if world.mat[i] != Material::Fire || world.tint[i] < 0.83 {
+            continue;
+        }
+        let p = world.pos[i];
+        let tail = p - world.vel[i].clamp_length_max(60.0) * 0.03;
+        let heat = ((world.temp[i] - 550.0) / 550.0).clamp(0.0, 1.0);
+        let color = Color::new(1.0, 0.55 + 0.4 * heat, 0.2 + 0.4 * heat, 0.5 + 0.5 * heat);
+        draw_line(ox + p.x * scale, oy + p.y * scale, ox + tail.x * scale, oy + tail.y * scale, width, color);
     }
 }
 

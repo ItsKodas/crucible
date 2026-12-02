@@ -74,6 +74,38 @@ pub fn tilted_pane(w: &mut World, c: Vec2, len: f32, thick: f32, angle: f32, m: 
     }
 }
 
+/// Erosion: a tall column of water collapses over a stone block and rushes across and around
+/// it, breaking off rubble that wears into sand. (Keep painting water onto the stone to keep
+/// it carving.)
+pub fn erosion(w: &mut World) {
+    w.clear();
+    w.fill_rect(Vec2::new(130.0, WORLD_H - 40.0), Vec2::new(190.0, WORLD_H), Material::Stone);
+    w.fill_rect(Vec2::new(70.0, 5.0), Vec2::new(125.0, WORLD_H), Material::Water);
+}
+/// Fire: a wooden hut whose corner post has caught light, a stack of logs next to a pool of
+/// lava, and a pond with an oil slick that a burning log will reach.
+pub fn fire(w: &mut World) {
+    w.clear();
+    // The hut: a floor beam, two posts and a roof beam, all wood.
+    w.fill_rect(Vec2::new(30.0, WORLD_H - 6.0), Vec2::new(110.0, WORLD_H), Material::Wood);
+    w.fill_rect(Vec2::new(36.0, WORLD_H - 50.0), Vec2::new(42.0, WORLD_H - 6.0), Material::Wood);
+    w.fill_rect(Vec2::new(98.0, WORLD_H - 50.0), Vec2::new(104.0, WORLD_H - 6.0), Material::Wood);
+    w.fill_rect(Vec2::new(28.0, WORLD_H - 57.0), Vec2::new(112.0, WORLD_H - 50.0), Material::Wood);
+    // Light the foot of the left post.
+    w.heat_in(&crate::brush::Area::Rect { a: Vec2::new(34.0, WORLD_H - 14.0), b: Vec2::new(44.0, WORLD_H - 6.0) }, 450.0);
+    // Logs stacked by a lava pool in a stone basin.
+    w.fill_rect(Vec2::new(150.0, WORLD_H - 8.0), Vec2::new(176.0, WORLD_H), Material::Wood);
+    w.fill_rect(Vec2::new(152.0, WORLD_H - 16.0), Vec2::new(174.0, WORLD_H - 8.0), Material::Wood);
+    w.add_segment(Vec2::new(182.0, WORLD_H - 18.0), Vec2::new(182.0, WORLD_H), 3.0, Material::Wall);
+    w.add_segment(Vec2::new(212.0, WORLD_H - 18.0), Vec2::new(212.0, WORLD_H), 3.0, Material::Wall);
+    w.fill_rect(Vec2::new(178.0, WORLD_H - 16.0), Vec2::new(180.5, WORLD_H), Material::Lava);
+    w.fill_rect(Vec2::new(184.0, WORLD_H - 14.0), Vec2::new(210.0, WORLD_H), Material::Lava);
+    // A pond with oil floating on it, behind a stone bank so it stays put.
+    w.fill_rect(Vec2::new(222.0, WORLD_H - 34.0), Vec2::new(229.0, WORLD_H), Material::Wall);
+    w.fill_rect(Vec2::new(230.0, WORLD_H - 25.0), Vec2::new(WORLD_W, WORLD_H), Material::Water);
+    w.fill_rect(Vec2::new(240.0, WORLD_H - 31.0), Vec2::new(310.0, WORLD_H - 26.0), Material::Oil);
+}
+
 /// A long ice bar resting on two stone pillars, with a block of sand about to drop onto it.
 pub fn ice_beam(w: &mut World) {
     w.clear();
@@ -171,6 +203,23 @@ pub fn color(m: Material, tint: f32, speed: f32, temp: f32) -> [f32; 3] {
         Material::Wall => {
             let k = 0.88 + 0.12 * tint;
             [0.46 * k, 0.48 * k, 0.52 * k]
+        }
+        Material::Wood => {
+            let k = 0.85 + 0.15 * tint;
+            [0.55 * k, 0.36 * k, 0.20 * k]
+        }
+        Material::Oil => [0.32 + 0.05 * tint, 0.24, 0.08],
+        Material::Fire => {
+            let hot = ((temp - 550.0) / 550.0).clamp(0.0, 1.0);
+            [1.0, 0.35 + 0.55 * hot, 0.08 + 0.5 * hot * hot]
+        }
+        Material::Smoke => {
+            let k = 0.25 + 0.1 * tint;
+            [k, k, k * 1.05]
+        }
+        Material::Ash => {
+            let k = 0.62 + 0.15 * tint;
+            [k, k * 0.98, k * 0.95]
         }
         Material::Stone => {
             let k = 0.75 + 0.25 * tint;
