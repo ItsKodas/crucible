@@ -383,7 +383,7 @@ impl Default for Params {
             strength_scale: 1.0,
             stress_iterations: 60,
             crack_rate: 0.02,
-            crack_rounds: 8,
+            crack_rounds: 4,
             load_smoothing: 0.08,
             max_separation_speed: 40.0,
             box_fit_rounds: 3,
@@ -971,8 +971,11 @@ impl World {
         // (a few rounds): a hard hit can send a crack right through the ice in one frame,
         // while a slow overload still cracks a little at a time.
         self.smooth_loads(dt, h);
-        for _ in 0..self.params.crack_rounds {
-            if !self.solve_stress(dt, h) {
+        // Brittle materials get more rounds (see `solve_stress`).
+        let fastest = Material::ALL.iter().filter_map(|m| m.props().strength).fold(1.0f32, |a, s| a.max(s.crack_speed));
+        let rounds = (self.params.crack_rounds as f32 * fastest).ceil() as u32;
+        for round in 0..rounds {
+            if !self.solve_stress(dt, h, round) {
                 break;
             }
             self.rebuild_bodies();

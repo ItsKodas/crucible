@@ -47,8 +47,11 @@ const SINTER_SPEED: f32 = 3.0;
 const SINTER_TOUCHING: u32 = 5;
 const SINTER_RANGE: f32 = 1.1;
 
-/// Glass grit is worn into sand after rubbing along this far (world units, ~diameters).
-const WEAR_TRAVEL: f32 = 60.0;
+/// Glass grit is worn into sand after rubbing this far against what it touches (world units,
+/// ~diameters).
+const WEAR_TRAVEL: f32 = 30.0;
+/// Rubbing slower than this (units/s) is the jitter of a pile at rest and doesn't wear.
+const WEAR_JITTER: f32 = 3.0;
 
 /// Ice particles closer than this (in diameters) count as touching, for cracks.
 const CRACK_TOUCH: f32 = 1.15;
@@ -422,16 +425,24 @@ impl World {
             if temp[i] > m.props().soft_above {
                 return;
             }
-            let (mut touching, mut setting) = (false, false);
+            // Rubbing is speed relative to what it touches: grit falling or riding along
+            // together with its neighbours doesn't wear, nor does the small jitter of a pile at
+            // rest (under `WEAR_JITTER`).
+            // The fastest rub against any one neighbour counts: grit sliding down a slope as a
+            // mass rubs hard on the slope even though it moves with the grit around it.
+            let (mut fastest, mut setting) = (-1.0f32, false);
             for &j in &nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize] {
                 let j = j as usize;
                 if pos[i].distance_squared(pos[j]) < touch2 {
-                    touching = true;
+                    fastest = fastest.max((vel[i] - vel[j]).length());
                     setting |= mat[j].props().freeze.is_some_and(|f| f.to == m);
                 }
             }
-            if touching && !setting {
-                *wear = (*wear + vel[i].length() * dt / WEAR_TRAVEL).min(1.0);
+            if fastest >= 0.0 && !setting {
+                let rub = fastest - WEAR_JITTER;
+                if rub > 0.0 {
+                    *wear = (*wear + rub * dt / WEAR_TRAVEL).min(1.0);
+                }
             }
         });
         let worn: Vec<usize> = (0..n)
@@ -843,7 +854,11 @@ impl World {
     /// Work out the tension or compression in every bond from this frame's outside forces
     /// (see the module notes), then snap the most overloaded bonds. `h` is the substep.
     /// Returns true if any bond snapped.
-    pub(crate) fn solve_stress(&mut self, dt: f32, h: f32) -> bool {
+    ///
+    /// `round` counts the re-solves within this frame: a body takes part in the first
+    /// `crack_rounds x crack_speed` of them, so cracks in brittle glass can run further in one
+    /// frame than in ice or stone.
+    pub(crate) fn solve_stress(&mut self, dt: f32, h: f32, round: u32) -> bool {
         let n = self.len();
         if self.bonds.is_empty() || self.bodies.body_of.len() != n {
             return false;
@@ -852,6 +867,7 @@ impl World {
         let strength_scale = self.params.strength_scale;
         let iterations = self.params.stress_iterations;
         let crack_rate = self.params.crack_rate;
+        let base_rounds = self.params.crack_rounds as f32;
         let _ = (dt, h);
         // Where the cracks are, and how many bonds every particle has left.
         let contacts = self.crack_contacts(&self.bonded_pairs());
@@ -869,7 +885,19 @@ impl World {
                 let order = &bodies.bond_order[bs as usize..be as usize];
                 let count = m.len();
                 let mut snapped = Vec::new();
-                if count < 3 || order.is_empty() {
+                // The body's material sets how much its bonds take (bonds only join equals).
+                let props = mat[m[0] as usize].props();
+                let limits = props.strength.unwrap_or(crate::sim::Strength { tensile: f32::INFINITY, compressive: f32::INFINITY, crack_speed: 1.0 });
+                if round as f32 >= base_rounds * limits.crack_speed {
+                    return snapped.into_iter();
+                }
+                // Mostly too hot to crack (fresh from lava or molten glass; see `soft_above`):
+                // the solve is skipped. Soft bonds can't snap, and a thin cooled crust on a mostly
+                // molten slab isn't worth it: a big setting slab would otherwise run the full
+                // solve every frame (it changes shape as it sets, so it never settles).
+                let soft_count = m.iter().filter(|&&i| temp[i as usize] > props.soft_above).count();
+                let all_soft = soft_count * 2 > count;
+                if count < 3 || order.is_empty() || all_soft {
                     for &k in order {
                         // SAFETY: bonds are grouped by body, so each task writes its own.
                         let mut b = unsafe { bonds.get(k as usize) };
@@ -879,10 +907,8 @@ impl World {
                     return snapped.into_iter();
                 }
 
-                // The body's material sets how much its bonds take (bonds only join equals).
-                let limits = mat[m[0] as usize].props().strength.unwrap_or(crate::sim::Strength { tensile: f32::INFINITY, compressive: f32::INFINITY, crack_speed: 1.0 });
                 let (tensile, compressive) = (limits.tensile * strength_scale, limits.compressive * strength_scale);
-                let soft_above = mat[m[0] as usize].props().soft_above;
+                let soft_above = props.soft_above;
 
                 // 1. Outside force on every particle, and the rigid motion they produce.
                 let mut force = Vec::with_capacity(count);
@@ -979,9 +1005,15 @@ impl World {
                 // from one side to the other; stopped short, the leftover error reads as random
                 // stress all through a big block, which then cracked everywhere at once.
                 // Capped: a body too big to converge in one frame carries on from here next frame.
-                // Long thin bodies need more: about as many steps as the body is long.
-                let extent = offsets.iter().fold(0.0f32, |a, r| a.max(r.length())) * 2.0 / DIAMETER;
-                let steps = iterations.max((((5.0 * (count as f32).sqrt()).max(3.0 * extent)) as u32).min(400));
+                // Brittle materials (`crack_speed` above 1) also get about as many steps as the
+                // body is long: a thin glass pane only cracks right through if its solve settles
+                // before the brief impact load fades. (Ice and stone keep the plain count.)
+                let extent = if limits.crack_speed > 1.0 {
+                    offsets.iter().fold(0.0f32, |a, r| a.max(r.length())) * 2.0 / DIAMETER
+                } else {
+                    0.0
+                };
+                let steps = iterations.max((((5.0 * (count as f32).sqrt()).max(3.0 * extent)) as u32).min(300));
                 for _ in 0..steps {
                     if rs <= 1e-8 * scale {
                         break;

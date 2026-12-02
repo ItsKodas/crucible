@@ -231,7 +231,7 @@ pub fn thermal_tests() {
     /// Runs every frame before the step (e.g. a heater that stays on).
     type Hook = fn(&mut World);
     let none: Hook = |_| {};
-    let cases: [(&str, Setup, Hook); 17] = [
+    let cases: [(&str, Setup, Hook); 20] = [
         (
             "ice-on-snow: big ice block dropped onto deep snow",
             |w| {
@@ -362,7 +362,37 @@ pub fn thermal_tests() {
             |_| {},
         ),
         (
-            "glass-drop: glass pane dropped, shatters, smallest bits become sand",
+            "lava-basin: wide lava pool setting into one slab (frame time)",
+            |w| {
+                let first = w.len();
+                w.fill_rect(Vec2::new(10.0, WORLD_H - 40.0), Vec2::new(310.0, WORLD_H), Material::Lava);
+                for t in &mut w.temp[first..] {
+                    *t = 1110.0;
+                }
+            },
+            |_| {},
+        ),
+        (
+            "grit-rest: a heap of loose glass grit at rest should not wear",
+            |w| {
+                for p in World::lattice_points_pub(Vec2::new(140.0, WORLD_H - 12.0), Vec2::new(180.0, WORLD_H)) {
+                    w.add(p, Material::Glass, Vec2::ZERO);
+                }
+            },
+            |_| {},
+        ),
+        (
+            "grit-slide: loose glass grit poured down a stone ramp wears into sand",
+            |w| {
+                w.add_segment(Vec2::new(40.0, 40.0), Vec2::new(180.0, 170.0), 3.0, Material::Wall);
+                for p in World::lattice_points_pub(Vec2::new(40.0, 5.0), Vec2::new(65.0, 30.0)) {
+                    w.add(p, Material::Glass, Vec2::ZERO);
+                }
+            },
+            |_| {},
+        ),
+        (
+            "glass-drop: tilted glass pane dropped, breaks into pieces (grit wears into sand only when it rubs)",
             |w| crate::scene::tilted_pane(w, Vec2::new(160.0, 80.0), 60.0, 6.0, 0.35, Material::Glass),
             |_| {},
         ),
@@ -444,6 +474,12 @@ pub fn thermal_tests() {
                     t_min,
                     t_max
                 );
+                // Loose glass grit: how many bits, and how worn on average.
+                let grit: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == Material::Glass && !w.is_solid(i)).collect();
+                if !grit.is_empty() {
+                    let mean = grit.iter().map(|&i| w.wear(i)).sum::<f32>() / grit.len() as f32;
+                    println!("         glass grit {} bits, mean wear {:.2}", grit.len(), mean);
+                }
                 // Steam under water: how fast is it rising, by depth?
                 let steam: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == Material::Steam).collect();
                 if !steam.is_empty() {
