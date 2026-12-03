@@ -19,7 +19,8 @@ mod hud;
 
 pub fn window_conf() -> Conf {
     Conf {
-        window_title: "Particles".to_owned(),
+        window_title: "Crucible".to_owned(),
+        icon: Some(crate::brand::icon()),
         window_width: 1600,
         window_height: 900,
         window_resizable: true,
@@ -84,6 +85,15 @@ enum StrokeKind {
     Rect,
 }
 
+/// Copy and paste (Ctrl+C, Ctrl+V): off, picking the area to copy (from where the drag
+/// started, once it has), or the copy following the cursor to be put down.
+#[derive(Clone, Copy, PartialEq)]
+enum ClipMode {
+    Off,
+    Select(Option<SimVec>),
+    Paste,
+}
+
 /// Apply a tool once over a whole line or rectangle (when a Shift or Ctrl stroke ends).
 fn apply_once(world: &mut World, tool: Tool, area: &Area) {
     match tool {
@@ -129,7 +139,7 @@ fn draw_mic(p: Vec2, scale: f32, on: bool) {
 
 /// A starting scene: its button label and how to build it.
 type Scene = (&'static str, fn(&mut World));
-const SCENES: [Scene; 16] = [
+const SCENES: [Scene; 18] = [
     ("Demo", scene::demo),
     ("Empty", World::clear),
     ("Smash", scene::ice_smash),
@@ -146,6 +156,8 @@ const SCENES: [Scene; 16] = [
     ("Workshop", scene::workshop),
     ("Foundry", scene::foundry),
     ("Machines", scene::machines),
+    ("Demolition", scene::demolition),
+    ("Harbour", scene::harbour),
 ];
 
 /// Everything the sidebar can change.
@@ -168,6 +180,8 @@ struct Controls {
     /// What newly painted clones make and voids eat (see machines.rs).
     makes: crate::machines::Kit,
     eats: crate::machines::Kit,
+    /// How many particles a second newly painted clones make from each open side.
+    flow: f32,
 }
 
 /// What the UI asked for this frame, beyond changing `Controls`.
@@ -177,6 +191,10 @@ struct Actions {
     load_scene: Option<usize>,
     undo: bool,
     redo: bool,
+    /// From the creations pop-up: place creation k, save the clipboard as a name, delete k.
+    pick_creation: Option<usize>,
+    save_creation: Option<String>,
+    delete_creation: Option<usize>,
 }
 
 fn tool_name(t: Tool) -> &'static str {
@@ -224,6 +242,7 @@ pub async fn run() {
         volume: 1.0,
         makes: crate::machines::bit(Material::Water),
         eats: crate::machines::ALL,
+        flow: crate::machines::FLOW,
     };
     // The sound card, opened the first time a mic is placed (and whether that failed).
     let mut output: Option<crate::audio::Output> = None;
@@ -244,6 +263,11 @@ pub async fn run() {
     let mut mic_removed = false;
     // A left-button stroke belongs to whatever it started on: the sidebar or the world.
     let mut in_world = [false; 3];
+    // Copy and paste.
+    let mut clip_mode = ClipMode::Off;
+    let mut clipboard: Option<crate::clip::Clip> = None;
+    // Ready-made and saved creations (see creations.rs).
+    let mut library = crate::creations::Library::load();
 
     let (mut sim_ms, mut render_ms, mut frame_ms) = (Smooth(0.0), Smooth(0.0), Smooth(16.0));
     let mut last_stats = world.stats;
@@ -301,6 +325,9 @@ pub async fn run() {
             Some("workshop") => "Workshop",
             Some("foundry") => "Foundry",
             Some("machines") => "Machines",
+            Some("demolition") => "Demolition",
+            Some("empty") => "Empty",
+            Some("harbour") => "Harbour",
             _ => "Demo",
         };
         c.scene = SCENES.iter().position(|s| s.0 == name).unwrap_or(0);
@@ -311,6 +338,15 @@ pub async fn run() {
         let xy: Vec<f32> = args.get(k + 1).map(|s| s.split(',').filter_map(|v| v.trim().parse().ok()).collect()).unwrap_or_default();
         if xy.len() == 2 {
             c.mic = Some(SimVec::new(xy[0], xy[1]));
+        }
+    }
+    // `--creation NAME [x,y]`: start with that creation put down (its top-left corner at x,y;
+    // or in the middle of the floor).
+    if let Some(k) = args.iter().position(|a| a == "--creation") {
+        if let Some(c) = args.get(k + 1).and_then(|n| library.items.iter().find(|c| c.name.eq_ignore_ascii_case(n))) {
+            let xy: Vec<f32> = args.get(k + 2).map(|s| s.split(',').filter_map(|v| v.trim().parse().ok()).collect()).unwrap_or_default();
+            let at = if xy.len() == 2 { SimVec::new(xy[0], xy[1]) } else { SimVec::new((world.width - c.clip.size.x) * 0.5, world.height - c.clip.size.y) };
+            world.paste(&c.clip, at);
         }
     }
     // `--no-ui` hides the sidebar (for screenshots of the world alone).
@@ -333,11 +369,17 @@ pub async fn run() {
     if args.iter().any(|a| a == "--scenes") {
         hud.popover = hud::Popover::Scenes;
     }
+    if args.iter().any(|a| a == "--creations") {
+        hud.popover = hud::Popover::Creations;
+    }
     if let Some(k) = args.iter().position(|a| a == "--search") {
         hud.searching = true;
         hud.query = args.get(k + 1).cloned().unwrap_or_default();
     }
     let mut shot_frame = 0u32;
+    // Crucible's own window frame (see frame.rs), put on once the window is up;
+    // `--native-frame` keeps the system's.
+    let mut frame_due = !args.iter().any(|a| a == "--native-frame");
 
     loop {
         let frame_dt = get_frame_time();
@@ -364,7 +406,16 @@ pub async fn run() {
         if show_ui && hit(KeyCode::Slash) {
             hud.open_search();
         }
-        if show_ui && hit(KeyCode::Escape) {
+        // Ctrl+C: drag over an area to copy it. Ctrl+V: put the copy down with a click.
+        if ctrl && !typing && is_key_pressed(KeyCode::C) {
+            clip_mode = ClipMode::Select(None);
+        }
+        if ctrl && !typing && is_key_pressed(KeyCode::V) && clipboard.as_ref().is_some_and(|k| !k.is_empty()) {
+            clip_mode = ClipMode::Paste;
+        }
+        if hit(KeyCode::Escape) && clip_mode != ClipMode::Off {
+            clip_mode = ClipMode::Off;
+        } else if show_ui && hit(KeyCode::Escape) {
             hud.escape();
         }
         if hit(KeyCode::Tab) {
@@ -432,6 +483,32 @@ pub async fn run() {
         let mouse = view.to_world(mx, my);
         let here = Area::Brush { c: mouse, r: c.brush, shape: c.shape };
         let mouse_v = last_mouse.map_or(SimVec::ZERO, |p| ((mouse - p) / frame_dt.max(1e-3)).clamp_length_max(400.0));
+        // Copying or pasting: the mouse is for that (a right click cancels), not the tools.
+        if clip_mode != ClipMode::Off {
+            if pressed[1] || pressed[2] {
+                clip_mode = ClipMode::Off;
+            }
+            match clip_mode {
+                ClipMode::Select(None) if pressed[0] && !over_ui => clip_mode = ClipMode::Select(Some(mouse)),
+                ClipMode::Select(Some(a)) if !down[0] => {
+                    let copied = world.copy_rect(a, mouse);
+                    if !copied.is_empty() {
+                        clipboard = Some(copied);
+                    }
+                    clip_mode = ClipMode::Off;
+                }
+                ClipMode::Paste if pressed[0] && !over_ui => {
+                    if let Some(k) = &clipboard {
+                        history.record(&world);
+                        world.paste(k, mouse - k.size * 0.5);
+                    }
+                    clip_mode = ClipMode::Off;
+                }
+                _ => {}
+            }
+            pressed = [false; 3];
+            in_world = [false; 3];
+        }
         // Every stroke in the world (any button) can be undone: remember the world as it was.
         // (Placing the mic doesn't change the world.)
         if (0..3).any(|k| pressed[k] && c.tools[k] != Tool::Mic) && !over_ui {
@@ -539,9 +616,46 @@ pub async fn run() {
             // The brush (or the line or rectangle being drawn) as an outline.
             if let Some(area) = &shaped_area {
                 draw_outline(area, &view, Color::new(1.0, 1.0, 1.0, 0.6));
-            } else if !over_ui && c.tools[0] != Tool::Mic {
+            } else if !over_ui && c.tools[0] != Tool::Mic && clip_mode == ClipMode::Off {
                 draw_outline(&here, &view, Color::new(1.0, 1.0, 1.0, 0.35));
             }
+        }
+        // Copy: the area being picked, highlighted. Paste: the copy, see-through, where it
+        // would go. And what to do, at the top of the world.
+        let on_screen = |p: SimVec| vec2(view.ox + p.x * view.scale, view.oy + p.y * view.scale);
+        let highlight = |a: SimVec, b: SimVec| {
+            let (lo, hi) = (on_screen(a.min(b)), on_screen(a.max(b)));
+            draw_rectangle(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, Color::new(0.35, 0.6, 1.0, 0.14));
+            draw_rectangle_lines(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, 1.5, Color::new(0.55, 0.78, 1.0, 0.9));
+        };
+        let hint = match clip_mode {
+            ClipMode::Off => None,
+            ClipMode::Select(start) => {
+                if let Some(a) = start {
+                    highlight(a, mouse);
+                }
+                Some("Copy: drag over what to copy   (Esc or right-click cancels)")
+            }
+            ClipMode::Paste => {
+                if let Some(k) = &clipboard {
+                    let o = mouse - k.size * 0.5;
+                    let s = crate::sim::DIAMETER * view.scale;
+                    for (p, m) in k.preview() {
+                        let q = on_screen(o + p);
+                        let col = material_color(m);
+                        draw_rectangle(q.x - s * 0.5, q.y - s * 0.5, s, s, Color::new(col.r, col.g, col.b, 0.55));
+                    }
+                    highlight(o, o + k.size);
+                }
+                Some("Paste: click to put it down   (Esc or right-click cancels)")
+            }
+        };
+        if let Some(text) = hint {
+            let m = measure_text(text, None, 16, 1.0);
+            let x = view.ox + world.width * view.scale * 0.5 - m.width * 0.5;
+            let y = view.oy + 22.0;
+            draw_rectangle(x - 10.0, y - 16.0, m.width + 20.0, 24.0, Color::new(0.08, 0.09, 0.11, 0.85));
+            draw_text(text, x, y, 16.0, Color::new(0.85, 0.9, 1.0, 1.0));
         }        // The microphone (dimmed while sound is off).
         if let Some(m) = c.mic {
             draw_mic(vec2(view.ox + m.x * view.scale, view.oy + m.y * view.scale), view.scale, c.sound_on);
@@ -554,7 +668,7 @@ pub async fn run() {
             .min_by(|&a, &b| world.pos[a].distance_squared(mouse).total_cmp(&world.pos[b].distance_squared(mouse)))
             .filter(|&i| world.pos[i].distance(mouse) < 2.0)
             .map(|i| match world.mat[i] {
-                Material::Clone | Material::Void => crate::machines::describe(world.mat[i], world.kit_of(i)),
+                Material::Clone | Material::Void => crate::machines::describe(world.mat[i], world.kit_of(i), world.flow_of(i)),
                 m => format!("{} {:.0} C", m.name(), world.temp[i]),
             })
             .unwrap_or_default();
@@ -579,12 +693,25 @@ pub async fn run() {
                 probe,
                 world: Rect::new(view.ox, view.oy, world.width * view.scale, world.height * view.scale),
             };
+            hud.creations = library.items.iter().map(|k| (k.name.clone(), k.builtin)).collect();
+            hud.has_clip = clipboard.as_ref().is_some_and(|k| !k.is_empty());
             let act = hud::draw(&mut ui, &mut hud, &mut c, &mut renderer.style, &mut world.params, &history, audio, &info);
             step_once |= act.step;
             undo |= act.undo;
             redo |= act.redo;
             if act.load_scene.is_some() {
                 load_scene = act.load_scene;
+            }
+            // A creation picked: it is on the clipboard, following the cursor to be put down.
+            if let Some(k) = act.pick_creation.and_then(|k| library.items.get(k)) {
+                clipboard = Some(k.clip.clone());
+                clip_mode = ClipMode::Paste;
+            }
+            if let (Some(name), Some(k)) = (&act.save_creation, &clipboard) {
+                let _ = library.save(name, k);
+            }
+            if let Some(k) = act.delete_creation {
+                library.delete(k);
             }
         }
         if undo {
@@ -653,7 +780,7 @@ pub async fn run() {
         let sim_dt = DT;
         // The microphone listens (the sound card opens the first time one is placed).
         world.sound.mic = c.mic;
-        (world.makes, world.eats) = (c.makes, c.eats);
+        (world.makes, world.eats, world.flow) = (c.makes, c.eats, c.flow);
         world.sound.on = c.sound_on;
         world.sound.show = renderer.style == Style::Sound;
         if c.mic.is_some() && c.sound_on && output.is_none() && !audio_failed && shot.is_none() {
@@ -717,6 +844,15 @@ pub async fn run() {
         // --- Screenshot mode: run N frames, save the screen, quit -----------------------
         if let Some((path, frames)) = &shot {
             shot_frame += 1;
+            // `--blast x,y[,power]`: a blast there one second in (to see things break).
+            if shot_frame == 60 {
+                if let Some(k) = args.iter().position(|a| a == "--blast") {
+                    let v: Vec<f32> = args.get(k + 1).map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+                    if v.len() >= 2 {
+                        world.blast(SimVec::new(v[0], v[1]), 6.0, v.get(2).copied().unwrap_or(40000.0));
+                    }
+                }
+            }
             if shot_frame >= *frames {
                 get_screen_data().export_png(path);
                 return;
@@ -724,5 +860,9 @@ pub async fn run() {
         }
 
         next_frame().await;
+        if frame_due {
+            crate::frame::install();
+            frame_due = false;
+        }
     }
 }

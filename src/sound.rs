@@ -740,6 +740,17 @@ impl World {
         }
     }
 
+    /// A bond or link between `a` and `b` snapped: both are on a break now (drawn jagged), and
+    /// it cracks.
+    pub(crate) fn snapped(&mut self, a: usize, b: usize) {
+        for i in [a, b] {
+            if let Some(&id) = self.ids.get(i) {
+                self.torn.insert(id);
+            }
+        }
+        self.snap_sound(a, b);
+    }
+
     /// A bond or link between `a` and `b` snapped.
     pub(crate) fn snap_sound(&mut self, a: usize, b: usize) {
         if !self.sound.listening() {

@@ -456,6 +456,13 @@ void main() {
         float n = vnoise(vec2(wp.x * 0.4 + time * 0.6, wp.y * 0.4));
         col *= 0.9 + 0.2 * n;
         col += vec3(0.35) * pow(max(lit, 0.0), 3.0) * edge;
+    } else if (kind > 8.5) {
+        // Brick: each brick its own shade (its stamped tone), grey mortar between them (green:
+        // how much of what is here is mortar), a bevel at the edge.
+        float mortar = smoothstep(0.55, 0.85, f.g / max(k, 1e-3));
+        col *= 0.8 + 0.45 * grain;
+        col = mix(col, vec3(0.52, 0.50, 0.46) * (0.9 + 0.2 * vnoise(wp * 3.0)), mortar);
+        col *= 1.0 + 0.5 * lit * edge;
     } else {
         // Clone (7) / void (8): metal with a moving hatch of its colour, flowing out of a clone
         // and into a void (like the pumps).
@@ -470,7 +477,7 @@ void main() {
 "#;
 
 /// The materials drawn by `GENERIC_FRAG`: (material, look, blob size).
-const GENERIC: [(Material, f32, f32); 19] = [
+const GENERIC: [(Material, f32, f32); 20] = [
     (Material::String, 3.0, 1.8),
     (Material::Fabric, 2.0, 2.6),
     (Material::Rubber, 1.0, 3.0),
@@ -490,6 +497,7 @@ const GENERIC: [(Material, f32, f32); 19] = [
     (Material::MoltenRubber, 1.0, 2.9),
     (Material::Clone, 7.0, 3.0),
     (Material::Void, 8.0, 3.0),
+    (Material::Brick, 9.0, 3.0),
 ];
 
 /// Gunpowder, TNT and the pumps. Sixth field: red = gunpowder, green = TNT, blue = pump or
@@ -618,14 +626,15 @@ void main() {
 "#;
 
 /// Splat sizes for the second, third and fourth fields (multiples of the diameter).
-const ICE_SPLAT: f32 = 2.6;
 const SNOW_SPLAT: f32 = 2.4;
-const LAVA_SPLAT: f32 = 2.8;
-const STEAM_SPLAT: f32 = 5.5;
+/// Loose bits of meshed solids in a heap are still blobs (see mesh.rs).
+const ICE_SPLAT: f32 = 2.6;
 const ROCK_SPLAT: f32 = 2.7;
-
 const GLASS_SPLAT: f32 = 2.6;
 const WOOD_SPLAT: f32 = 2.7;
+const LAVA_SPLAT: f32 = 2.8;
+const STEAM_SPLAT: f32 = 5.5;
+
 const OIL_SPLAT: f32 = 2.6;
 const ASH_SPLAT: f32 = 2.6;
 const SMOKE_SPLAT: f32 = 10.0;
@@ -698,6 +707,17 @@ pub struct Renderer {
 }
 
 /// Reuse a render target of the right size, or make a new one.
+/// Draw a solid's mesh (see mesh.rs) into the field being drawn, each corner coloured by
+/// `colour(particle, value)`.
+fn draw_corners(corners: &[crate::mesh::Corner], colour: impl Fn(usize, f32) -> Color) {
+    // (In pieces small enough for one of macroquad's draw batches.)
+    for chunk in corners.chunks(3 * 1500) {
+        let vertices: Vec<Vertex> = chunk.iter().map(|c| Vertex::new(c.at.x, c.at.y, 0.0, 0.0, 0.0, colour(c.particle as usize, c.value))).collect();
+        let indices: Vec<u16> = (0..vertices.len() as u16).collect();
+        draw_mesh(&Mesh { vertices, indices, texture: None });
+    }
+}
+
 fn ensure_target(slot: &mut Option<(RenderTarget, u32, u32)>, w: u32, h: u32) -> RenderTarget {
     match slot {
         Some((rt, sw, sh)) if *sw == w && *sh == h => rt.clone(),
@@ -1023,14 +1043,19 @@ impl Renderer {
             }
         };
         let k = SPLAT_INTENSITY;
+        // Loose ice (single particles and tiny chunks) is drawn as snow, solid bodies as ice.
+        let snow = world.snow_mask();
+        // Solids (walls, stone, glass, ice, wood, metal) are drawn sharp, as a mesh over what is
+        // still joined, not as blobs (see mesh.rs).
+        let solid = crate::mesh::build(world, &snow);
         for i in 0..world.len() {
             let p = vec2(world.pos[i].x, world.pos[i].y);
             match world.mat[i] {
+                Material::Wall if !solid.meshed[i] => stamp(WALL_SPLAT, Color::new(0.0, k, 0.0, 0.0), p),
                 Material::Water => {
                     let foam = (world.vel[i].length() / 160.0).clamp(0.0, 1.0);
                     stamp(WATER_SPLAT, Color::new(k, 0.0, 0.0, k * foam * foam), p);
                 }
-                Material::Wall => stamp(WALL_SPLAT, Color::new(0.0, k, 0.0, 0.0), p),
                 Material::Sand => stamp(SAND_SPLAT, Color::new(0.0, 0.0, k, 0.0), p),
                 // Glass grit turns sandy as it wears (see `wear_loose`).
                 Material::Glass => {
@@ -1042,10 +1067,8 @@ impl Renderer {
                 _ => {}
             }
         }
+        draw_corners(solid.of(Material::Wall), |_, v| Color::new(0.0, v, 0.0, 0.0));
         gl_use_default_material();
-
-        // Loose ice (single particles and tiny chunks) is drawn as snow, solid bodies as ice.
-        let snow = world.snow_mask();
 
         let rt2 = ensure_target(&mut self.field2, fw, fh);
         set_camera(&world_cam(&rt2));
@@ -1055,7 +1078,7 @@ impl Renderer {
             let p = vec2(world.pos[i].x, world.pos[i].y);
             let hot = glow(world.temp[i]);
             match world.mat[i] {
-                Material::Ice if !snow[i] => stamp(ICE_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
+                Material::Ice if !snow[i] && !solid.meshed[i] => stamp(ICE_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
                 Material::Lava | Material::MoltenGlass => stamp(LAVA_SPLAT, Color::new(0.0, k, 0.0, k * hot), p),
                 Material::Steam => stamp(STEAM_SPLAT, Color::new(0.0, 0.0, 0.6 * k, 0.0), p),
                 _ => {}
@@ -1064,6 +1087,7 @@ impl Renderer {
                 stamp(GLOW_SPLAT, Color::new(0.0, 0.0, 0.0, 0.35 * k * hot), p);
             }
         }
+        draw_corners(solid.of(Material::Ice), |_, v| Color::new(v, 0.0, 0.0, 0.0));
         gl_use_default_material();
 
         let rt3 = ensure_target(&mut self.field3, fw, fh);
@@ -1095,12 +1119,14 @@ impl Renderer {
         for i in 0..world.len() {
             let p = vec2(world.pos[i].x, world.pos[i].y);
             match world.mat[i] {
-                Material::Stone => stamp(ROCK_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
-                Material::Glass => stamp(GLASS_SPLAT, Color::new(0.0, k * (1.0 - world.wear(i)), 0.0, 0.0), p),
                 Material::MoltenGlass => stamp(LAVA_SPLAT, Color::new(0.0, 0.0, k, 0.0), p),
+                Material::Stone if !solid.meshed[i] => stamp(ROCK_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
+                Material::Glass if !solid.meshed[i] => stamp(GLASS_SPLAT, Color::new(0.0, k * (1.0 - world.wear(i)), 0.0, 0.0), p),
                 _ => {}
             }
         }
+        draw_corners(solid.of(Material::Stone), |_, v| Color::new(v, 0.0, 0.0, 0.0));
+        draw_corners(solid.of(Material::Glass), |i, v| Color::new(0.0, v * (1.0 - world.wear(i)), 0.0, 0.0));
         gl_use_default_material();
 
         let rt5 = ensure_target(&mut self.field5, fw, fh);
@@ -1110,7 +1136,7 @@ impl Renderer {
         for i in 0..world.len() {
             let p = vec2(world.pos[i].x, world.pos[i].y);
             match world.mat[i] {
-                Material::Wood => {
+                Material::Wood if !solid.meshed[i] => {
                     let charred = world.progress.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                     stamp(WOOD_SPLAT, Color::new(k, 0.0, 0.0, k * charred), p)
                 }
@@ -1119,6 +1145,10 @@ impl Renderer {
                 _ => {}
             }
         }
+        draw_corners(solid.of(Material::Wood), |i, v| {
+            let charred = world.progress.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            Color::new(v, 0.0, 0.0, v * charred)
+        });
         gl_use_default_material();
 
         let rt6 = ensure_target(&mut self.field6, fw, fh);
@@ -1163,7 +1193,7 @@ impl Renderer {
                 continue;
             }
             let sandy = world.mat[i] == Material::Glass && world.wear(i) > 0.0;
-            if !matches!(world.mat[i], Material::Sand | Material::Stone | Material::Ash | Material::Gunpowder | Material::Tnt | Material::Rust | Material::Fabric | Material::Wax | Material::Iron | Material::Steel | Material::Copper | Material::Tin | Material::Bronze) && !snow[i] && !sandy {
+            if !matches!(world.mat[i], Material::Sand | Material::Stone | Material::Ash | Material::Gunpowder | Material::Tnt | Material::Rust | Material::Fabric | Material::Wax | Material::Iron | Material::Steel | Material::Copper | Material::Tin | Material::Bronze | Material::Brick | Material::Mortar) && !snow[i] && !sandy {
                 continue;
             }
             let p = world.pos[i];
@@ -1213,17 +1243,24 @@ impl Renderer {
         // The newer materials, one pass each, through a scratch field.
         let rt7 = ensure_target(&mut self.field7, fw, fh);
         for &(m, kind, size) in GENERIC.iter() {
-            if !world.mat.contains(&m) {
+            // (Brick's pass draws mortar too.)
+            if !world.mat.iter().any(|&x| x.family() == m) {
                 continue;
             }
             set_camera(&world_cam(&rt7));
             clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
             gl_use_material(&self.splat_mat);
             for i in 0..world.len() {
-                if world.mat[i] == m {
-                    stamp(size, Color::new(k, 0.0, 0.0, 0.0), vec2(world.pos[i].x, world.pos[i].y));
+                if world.mat[i].family() == m && !solid.meshed[i] {
+                    let mortar = if world.mat[i] == Material::Mortar { k } else { 0.0 };
+                    stamp(size, Color::new(k, mortar, 0.0, 0.0), vec2(world.pos[i].x, world.pos[i].y));
                 }
             }
+            // (Brick: green marks its mortar.)
+            draw_corners(solid.of(m), |i, v| {
+                let mortar = world.mat[i] == Material::Mortar;
+                Color::new(v, if mortar { v } else { 0.0 }, 0.0, 0.0)
+            });
             gl_use_default_material();
             set_default_camera();
             let [mut r, mut g, mut b] = crate::scene::color(m, 0.5, 0.0, m.spawn_temp());
@@ -1295,6 +1332,7 @@ fn draw_cracks(world: &World, ox: f32, oy: f32, scale: f32) {
             Material::Stone => Color::new(0.08, 0.08, 0.09, 0.8),
             Material::Glass => Color::new(0.95, 1.0, 0.98, 0.9),
             Material::Wood => Color::new(0.12, 0.07, 0.03, 0.85),
+            Material::Brick | Material::Mortar => Color::new(0.10, 0.06, 0.05, 0.8),
             _ => Color::new(0.90, 0.96, 1.0, 0.85),
         };
         draw_line(ox + a.x * scale, oy + a.y * scale, ox + b.x * scale, oy + b.y * scale, width, color);

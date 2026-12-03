@@ -39,6 +39,7 @@ pub(super) enum Popover {
     None,
     Settings,
     Scenes,
+    Creations,
 }
 
 /// What is open in the UI.
@@ -58,6 +59,16 @@ pub(super) struct Hud {
     pub picking: Option<Material>,
     /// The Makes and Eats lists as last drawn (for sizing the panel).
     kits: [Kit; 2],
+    /// The creations (name, built in), set by the app each frame, and whether there is a copy
+    /// on the clipboard to save.
+    pub creations: Vec<(String, bool)>,
+    pub has_clip: bool,
+    /// Typing a name to save the clipboard as.
+    pub naming: bool,
+    pub creation_name: String,
+    save_now: bool,
+    /// Crucible's mark, drawn once (see brand.rs).
+    mark: Option<Texture2D>,
 }
 
 /// One cell of a Makes or Eats row.
@@ -116,6 +127,7 @@ impl Hud {
         match self.popover {
             Popover::Settings => r.push(settings_rect()),
             Popover::Scenes => r.push(scenes_rect()),
+            Popover::Creations => r.push(self.creations_rect()),
             Popover::None => {}
         }
         if self.searching {
@@ -138,10 +150,12 @@ impl Hud {
         if self.popover != Popover::None {
             let (area, toggle) = match self.popover {
                 Popover::Settings => (settings_rect(), top_layout().gear),
+                Popover::Creations => (self.creations_rect(), top_layout().creations),
                 _ => (scenes_rect(), top_layout().scenes),
             };
             if !on(area) && !on(toggle) {
                 self.popover = Popover::None;
+                self.naming = false;
                 closed = true;
             }
         }
@@ -164,6 +178,7 @@ impl Hud {
             self.close_search();
         } else if self.popover != Popover::None {
             self.popover = Popover::None;
+            self.naming = false;
         } else if self.picking.is_some() {
             self.picking = None;
         } else {
@@ -186,6 +201,24 @@ impl Hud {
     /// Typing into the search (call once a frame, before the shortcuts). True while it has the
     /// keyboard: every other shortcut is off.
     pub fn keyboard(&mut self, c: &mut Controls) -> bool {
+        // Naming a creation to save.
+        if self.naming && self.popover == Popover::Creations {
+            while let Some(ch) = get_char_pressed() {
+                if !ch.is_control() && self.creation_name.chars().count() < 32 {
+                    self.creation_name.push(ch);
+                }
+            }
+            if is_key_pressed(KeyCode::Backspace) {
+                self.creation_name.pop();
+            }
+            if is_key_pressed(KeyCode::Escape) {
+                self.naming = false;
+            } else if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
+                self.save_now = true;
+            }
+            return true;
+        }
+        self.naming = false;
         if !self.searching {
             while get_char_pressed().is_some() {}
             return false;
@@ -228,6 +261,14 @@ impl Hud {
         out
     }
 
+    /// The creations pop-up: a row per creation, then the name box and Save.
+    fn creations_rect(&self) -> Rect {
+        let t = top_layout();
+        let w = 300.0;
+        let rows = self.creations.len() as f32;
+        Rect::new((t.creations.x + t.creations.w - w).max(RAIL + 4.0), TOP + 4.0, w, 34.0 + rows * (ROW + 3.0) + 82.0)
+    }
+
     fn results_rect(&self) -> Rect {
         let s = top_layout().search;
         let n = self.results().len().max(1) as f32;
@@ -246,7 +287,8 @@ impl Hud {
         let mut chips = 0;
         for s in cat.substances() {
             match s.states[0] {
-                Material::Clone => chips += kit_rows(self.kits[0], false),
+                // (And its Flow slider.)
+                Material::Clone => chips += kit_rows(self.kits[0], false) + 1,
                 Material::Void => chips += kit_rows(self.kits[1], true),
                 _ => {}
             }
@@ -290,22 +332,33 @@ struct TopLayout {
     views: [Rect; 6],
     gear: Rect,
     scenes: Rect,
+    creations: Rect,
+    /// The window's own minimise, maximise and close (with Crucible's own frame, see frame.rs).
+    window: Option<[Rect; 3]>,
 }
+
+/// Width of each window button.
+const WINDOW_BUTTON: f32 = 46.0;
 
 fn top_layout() -> TopLayout {
     let w = screen_width();
     let (y, bh) = (7.0, TOP - 14.0);
     let b = |x: f32, w: f32| Rect::new(x, y, w, bh);
-    let play = b(8.0, 32.0);
-    let step = b(44.0, 32.0);
-    let time_label = vec2(86.0, y + bh * 0.5 + 5.0);
-    let time = b(170.0, 110.0);
-    let undo = b(296.0, 32.0);
-    let redo = b(332.0, 32.0);
-    let reset = b(376.0, 32.0);
-    let clear = b(412.0, 32.0);
-    let scenes = b(w - 96.0, 88.0);
-    let gear = b(scenes.x - 40.0, 34.0);
+    // (Crucible's mark first, over the rail.)
+    let o = RAIL;
+    let play = b(o + 8.0, 32.0);
+    let step = b(o + 44.0, 32.0);
+    let time_label = vec2(o + 86.0, y + bh * 0.5 + 5.0);
+    let time = b(o + 170.0, 110.0);
+    let undo = b(o + 296.0, 32.0);
+    let redo = b(o + 332.0, 32.0);
+    let reset = b(o + 376.0, 32.0);
+    let clear = b(o + 412.0, 32.0);
+    let window = crate::frame::custom().then(|| std::array::from_fn(|k| Rect::new(w - WINDOW_BUTTON * (3 - k) as f32, 0.0, WINDOW_BUTTON, TOP - 1.0)));
+    let right = if window.is_some() { w - 3.0 * WINDOW_BUTTON - 6.0 } else { w };
+    let scenes = b(right - 96.0, 88.0);
+    let creations = b(scenes.x - 112.0, 106.0);
+    let gear = b(creations.x - 40.0, 34.0);
     let vw = 64.0;
     let v0 = gear.x - 10.0 - 6.0 * (vw + 3.0);
     let views = std::array::from_fn(|k| b(v0 + k as f32 * (vw + 3.0), vw));
@@ -313,7 +366,7 @@ fn top_layout() -> TopLayout {
     let (left, right) = (clear.x + clear.w + 16.0, v0 - 16.0);
     let sw = (right - left).min(280.0).max(120.0);
     let search = b(left + ((right - left) - sw).max(0.0) * 0.5, sw);
-    TopLayout { play, step, time_label, time, undo, redo, reset, clear, search, views, gear, scenes }
+    TopLayout { play, step, time_label, time, undo, redo, reset, clear, search, views, gear, scenes, creations, window }
 }
 
 fn settings_rect() -> Rect {
@@ -373,6 +426,20 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     // --- Top bar ---
     draw_rectangle(0.0, 0.0, w, TOP, ui::PANEL);
     draw_line(0.0, TOP, w, TOP, 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
+    // Crucible's mark, at the top of the rail.
+    let mark = hud.mark.get_or_insert_with(|| {
+        let (size, px) = crate::brand::mark(128);
+        let t = Texture2D::from_rgba8(size as u16, size as u16, &px);
+        t.set_filter(FilterMode::Linear);
+        t
+    });
+    let ms = TOP - 6.0;
+    let mr = Rect::new((RAIL - ms) * 0.5, 3.0, ms, ms);
+    draw_texture_ex(mark, mr.x, mr.y, WHITE, DrawTextureParams { dest_size: Some(vec2(ms, ms)), ..Default::default() });
+    draw_line(RAIL, 6.0, RAIL, TOP - 6.0, 1.0, Color::new(1.0, 1.0, 1.0, 0.06));
+    if ui.over(mr) {
+        hud.tip("Crucible", vec2(mr.x + 4.0, mr.y + mr.h + 4.0));
+    }
     let t = top_layout();
     if icon_button(ui, hud, t.play, if c.paused { Icon::Play } else { Icon::Pause }, if c.paused { "Play  (Space)" } else { "Pause  (Space)" }, c.paused, true) {
         c.paused = !c.paused;
@@ -431,6 +498,51 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     icons::draw(Icon::Scenes, vec2(t.scenes.x + 16.0, t.scenes.y + t.scenes.h * 0.5), 14.0, ui::TEXT);
     if ui.over(t.scenes) {
         hud.tip("Load a test scene", vec2(t.scenes.x - 60.0, t.scenes.y + t.scenes.h + 4.0));
+    }
+    if ui.button(t.creations, "Creations", hud.popover == Popover::Creations) {
+        hud.popover = if hud.popover == Popover::Creations { Popover::None } else { Popover::Creations };
+        hud.naming = false;
+    }
+    if ui.over(t.creations) {
+        hud.tip("Place a ready-made creation, or save what you copied (Ctrl+C)", vec2(t.creations.x - 160.0, t.creations.y + t.creations.h + 4.0));
+    }
+    // The window's own buttons (Crucible draws its own frame), and where the bar's controls
+    // are, so the rest of it drags the window.
+    if let Some([min, max, close]) = t.window {
+        let line = Color::new(0.85, 0.88, 0.92, 1.0);
+        for (k, r) in [min, max, close].into_iter().enumerate() {
+            let hot = ui.over(r);
+            if hot {
+                draw_rectangle(r.x, r.y, r.w, r.h, if k == 2 { Color::new(0.77, 0.17, 0.17, 1.0) } else { Color::new(1.0, 1.0, 1.0, 0.08) });
+            }
+            let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+            match k {
+                0 => draw_line(cx - 5.0, cy, cx + 5.0, cy, 1.0, line),
+                1 if crate::frame::maximised() => {
+                    draw_rectangle_lines(cx - 5.0, cy - 3.0, 8.0, 8.0, 1.0, line);
+                    draw_line(cx - 3.0, cy - 5.0, cx + 5.0, cy - 5.0, 1.0, line);
+                    draw_line(cx + 5.0, cy - 5.0, cx + 5.0, cy + 3.0, 1.0, line);
+                }
+                1 => draw_rectangle_lines(cx - 5.0, cy - 5.0, 10.0, 10.0, 1.0, line),
+                _ => {
+                    draw_line(cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0, 1.0, line);
+                    draw_line(cx + 5.0, cy - 5.0, cx - 5.0, cy + 5.0, 1.0, line);
+                }
+            }
+            if hot && is_mouse_button_released(MouseButton::Left) {
+                match k {
+                    0 => crate::frame::minimise(),
+                    1 => crate::frame::toggle_maximise(),
+                    _ => crate::frame::close(),
+                }
+            }
+        }
+        let controls: Vec<[f32; 4]> = [t.play, t.step, t.time, t.undo, t.redo, t.reset, t.clear, t.search, t.gear, t.scenes, t.creations, min, max, close]
+            .iter()
+            .chain(t.views.iter())
+            .map(|r| [r.x, r.y, r.w, r.h])
+            .collect();
+        crate::frame::set_bar(TOP, controls);
     }
 
     // --- Rail ---
@@ -546,6 +658,17 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
                         }
                     }
                     y += cells.len().div_ceil(KIT_COLS) as f32 * (CHIP_H + 3.0);
+                    // Clone: how fast it makes them (an ooze to a jet).
+                    if !void {
+                        draw_text("Flow", x + 16.0, y + 16.0, 15.0, ui::MUTED);
+                        let sr = Rect::new(x + 14.0 + cw + 3.0, y + 3.0, inner - 14.0 - cw - 3.0 - 44.0, CHIP_H - 6.0);
+                        ui.slider_log(4, sr, &mut c.flow, machines::FLOW_MIN, machines::FLOW_MAX);
+                        draw_text(&format!("{:.0}/s", c.flow), sr.x + sr.w + 6.0, y + 16.0, 15.0, ui::TEXT);
+                        if ui.over(Rect::new(x, y, inner, CHIP_H)) {
+                            hud.tip("Particles a second from each open side: low oozes, high jets out", vec2(x, y + CHIP_H + 4.0));
+                        }
+                        y += CHIP_H + 3.0;
+                    }
                 }
             }
         }
@@ -650,6 +773,52 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
                     hud.popover = Popover::None;
                 }
             }
+        }
+        Popover::Creations => {
+            let r = hud.creations_rect();
+            panel(r);
+            let (x, inner) = (r.x + 8.0, r.w - 16.0);
+            let mut y = r.y + 8.0;
+            draw_text("Click one to place it", x, y + 14.0, 15.0, ui::MUTED);
+            y += 24.0;
+            let names = hud.creations.clone();
+            for (k, (name, builtin)) in names.iter().enumerate() {
+                let w = if *builtin { inner } else { inner - 30.0 };
+                if ui.button(Rect::new(x, y, w, ROW), name, false) {
+                    act.pick_creation = Some(k);
+                    hud.popover = Popover::None;
+                    hud.naming = false;
+                }
+                if !*builtin {
+                    let del = Rect::new(x + inner - 26.0, y, 26.0, ROW);
+                    if ui.button(del, "x", false) {
+                        act.delete_creation = Some(k);
+                    }
+                    if ui.over(del) {
+                        hud.tip(format!("Delete {name}"), vec2(del.x - 40.0, del.y + del.h + 4.0));
+                    }
+                }
+                y += ROW + 3.0;
+            }
+            y += 6.0;
+            draw_text(if hud.has_clip { "Save what you copied as:" } else { "Copy something (Ctrl+C) to save it" }, x, y + 14.0, 15.0, ui::MUTED);
+            y += 22.0;
+            let field = Rect::new(x, y, inner - 74.0, ROW);
+            if ui.button(field, "", hud.naming) {
+                hud.naming = true;
+                while get_char_pressed().is_some() {}
+            }
+            let shown = if hud.creation_name.is_empty() && !hud.naming { "name".to_owned() } else { hud.creation_name.clone() };
+            let caret = if hud.naming && (get_time() * 2.0) as i64 % 2 == 0 { "|" } else { "" };
+            draw_text(&format!("{shown}{caret}"), field.x + 8.0, field.y + field.h * 0.5 + 5.0, 16.0, if hud.creation_name.is_empty() { ui::MUTED } else { ui::TEXT });
+            let can = hud.has_clip && !hud.creation_name.trim().is_empty();
+            let save = Rect::new(x + inner - 68.0, y, 68.0, ROW);
+            if (ui.button_if(save, "Save", can) || hud.save_now) && can {
+                act.save_creation = Some(hud.creation_name.trim().to_owned());
+                hud.creation_name.clear();
+                hud.naming = false;
+            }
+            hud.save_now = false;
         }
         Popover::None => {}
     }

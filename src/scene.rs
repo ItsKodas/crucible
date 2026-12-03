@@ -233,14 +233,55 @@ pub fn foundry(w: &mut World) {
     }
 }
 
+/// Things to break: a thin copper strip a stone block drops on, a glass pane, a wooden beam, a stone wall and a brick wall, each with a
+/// charge of TNT against it (heat one, or blast it, to see how each breaks).
+pub fn demolition(w: &mut World) {
+    w.clear();
+    let floor = WORLD_H;
+    // A thin copper strip between two walls, a big stone block about to drop on it.
+    w.fill_rect(Vec2::new(16.0, floor - 60.0), Vec2::new(22.0, floor), Material::Wall);
+    w.fill_rect(Vec2::new(68.0, floor - 60.0), Vec2::new(74.0, floor), Material::Wall);
+    w.fill_rect(Vec2::new(16.0, floor - 64.0), Vec2::new(74.0, floor - 61.0), Material::Copper);
+    w.fill_rect(Vec2::new(30.0, 10.0), Vec2::new(60.0, 40.0), Material::Stone);
+    // A glass pane standing on the floor, TNT by its foot.
+    w.fill_rect(Vec2::new(110.0, floor - 50.0), Vec2::new(116.0, floor), Material::Glass);
+    w.fill_rect(Vec2::new(118.0, floor - 6.0), Vec2::new(124.0, floor), Material::Tnt);
+    // A wooden beam across two walls, TNT on it.
+    w.fill_rect(Vec2::new(160.0, floor - 20.0), Vec2::new(164.0, floor), Material::Wall);
+    w.fill_rect(Vec2::new(206.0, floor - 20.0), Vec2::new(210.0, floor), Material::Wall);
+    w.fill_rect(Vec2::new(156.0, floor - 26.0), Vec2::new(214.0, floor - 20.0), Material::Wood);
+    w.fill_rect(Vec2::new(180.0, floor - 31.0), Vec2::new(190.0, floor - 26.0), Material::Tnt);
+    // A stone wall, TNT against its foot.
+    w.fill_rect(Vec2::new(236.0, floor - 50.0), Vec2::new(250.0, floor), Material::Stone);
+    w.fill_rect(Vec2::new(226.0, floor - 6.0), Vec2::new(234.0, floor), Material::Tnt);
+    // A brick wall, TNT against its foot.
+    w.fill_rect(Vec2::new(272.0, floor - 50.0), Vec2::new(310.0, floor), Material::Brick);
+    w.fill_rect(Vec2::new(262.0, floor - 6.0), Vec2::new(270.0, floor), Material::Tnt);
+}
+
+/// The built-in creations: the boat afloat in a harbour, the house and the skyscraper on the
+/// shore.
+pub fn harbour(w: &mut World) {
+    w.clear();
+    let floor = WORLD_H;
+    w.fill_rect(Vec2::new(196.0, floor - 50.0), Vec2::new(202.0, floor), Material::Wall);
+    w.fill_rect(Vec2::new(0.0, floor - 40.0), Vec2::new(196.0, floor), Material::Water);
+    let boat = crate::creations::boat();
+    w.paste(&boat, Vec2::new(70.0, floor - 40.0 - boat.size.y + 4.0));
+    let house = crate::creations::house();
+    w.paste(&house, Vec2::new(208.0, floor - house.size.y));
+    let tower = crate::creations::skyscraper();
+    w.paste(&tower, Vec2::new(276.0, floor - tower.size.y));
+}
+
 /// Clone and void blocks: on the left a water clone and a sand clone pour onto a void that
-/// eats only water (the sand piles up); on the right a clone making water and oil pours into a
-/// void that eats everything.
+/// eats only water (the sand piles up); on the right a clone making water and oil jets them
+/// out at full flow into a void that eats everything.
 pub fn machines(w: &mut World) {
     use crate::machines::{ALL, bit};
     w.clear();
     let floor = WORLD_H;
-    let (makes, eats) = (w.makes, w.eats);
+    let (makes, eats, flow) = (w.makes, w.eats, w.flow);
     w.eats = bit(Material::Water);
     w.fill_rect(Vec2::new(30.0, floor - 6.0), Vec2::new(170.0, floor), Material::Void);
     w.eats = ALL;
@@ -251,8 +292,9 @@ pub fn machines(w: &mut World) {
     w.makes = bit(Material::Sand);
     w.fill_rect(Vec2::new(120.0, 30.0), Vec2::new(128.0, 36.0), Material::Clone);
     w.makes = bit(Material::Water) | bit(Material::Oil);
+    w.flow = crate::machines::FLOW_MAX;
     w.fill_rect(Vec2::new(246.0, 30.0), Vec2::new(254.0, 36.0), Material::Clone);
-    (w.makes, w.eats) = (makes, eats);
+    (w.makes, w.eats, w.flow) = (makes, eats, flow);
 }
 
 /// A long ice bar resting on two stone pillars, with a block of sand about to drop onto it.
@@ -373,6 +415,15 @@ pub fn color(m: Material, tint: f32, speed: f32, temp: f32) -> [f32; 3] {
         Material::Stone => {
             let k = 0.75 + 0.25 * tint;
             [0.42 * k, 0.38 * k, 0.35 * k]
+        }
+        // Brick: each brick its own shade of fired red (its tone); mortar grey.
+        Material::Mortar => {
+            let k = 0.92 + 0.12 * tint;
+            [0.56 * k, 0.53 * k, 0.49 * k]
+        }
+        Material::Brick => {
+            let k = 0.8 + 0.3 * tint;
+            [0.62 * k, 0.27 * k, 0.19 * k]
         }
         Material::Glass => {
             let k = 0.92 + 0.08 * tint;

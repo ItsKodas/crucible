@@ -66,6 +66,8 @@ impl Category {
             ],
             Category::Build => &[
                 Substance { name: "Wall", states: &[Wall] },
+                Substance { name: "Brick", states: &[Brick] },
+                Substance { name: "Mortar", states: &[Mortar] },
                 Substance { name: "Pump", states: &[Pump] },
                 Substance { name: "Vacuum", states: &[Vacuum] },
                 Substance { name: "Clone", states: &[Clone] },

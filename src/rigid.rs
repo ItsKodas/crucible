@@ -212,7 +212,7 @@ impl World {
             let pi = self.pos[i];
             self.grid.for_each_near(pi, |j| {
                 // Pairs of new particles are bonded once, from the lower index.
-                if j == i || self.mat[j] != m || (j >= first && j < i) {
+                if j == i || !self.mat[j].joins(m) || (j >= first && j < i) {
                     return;
                 }
                 let d2 = sp.d(pi - self.pos[j]).length_squared();
@@ -445,7 +445,7 @@ impl World {
                     for &j in &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize] {
                         let j = j as usize;
                         // Each pair once: from the lower index, or from the hot one if only one is.
-                        if j >= n || self.mat[j] != self.mat[i] || (j < i && soft(j)) {
+                        if j >= n || !self.mat[j].joins(self.mat[i]) || (j < i && soft(j)) {
                             continue;
                         }
                         let d2 = sp.d(self.pos[i] - self.pos[j]).length_squared();
@@ -725,11 +725,10 @@ impl World {
         if !broken.iter().any(|&x| x) {
             return false;
         }
-        if self.sound.listening() {
-            let snapped: Vec<(usize, usize)> = self.bonds.iter().zip(&broken).filter(|(_, x)| **x).map(|(b, _)| (b.a as usize, b.b as usize)).collect();
-            for (a, b) in snapped {
-                self.snap_sound(a, b);
-            }
+        if std::env::var("BOND_DEBUG").is_ok() { eprintln!("stretch backstop: {}", broken.iter().filter(|&&x| x).count()); }
+        let snapped: Vec<(usize, usize)> = self.bonds.iter().zip(&broken).filter(|(_, x)| **x).map(|(b, _)| (b.a as usize, b.b as usize)).collect();
+        for (a, b) in snapped {
+            self.snapped(a, b);
         }
         let mut k = broken.iter();
         self.bonds.retain(|_| !*k.next().unwrap());
@@ -1238,6 +1237,17 @@ impl World {
                     // Charring weakens a burning material (fuel used, in `progress`, down to 20%).
                     let char = if burns { 1.0 - 0.8 * progress[bond.a as usize].max(progress[bond.b as usize]).min(1.0) } else { 1.0 };
                     let strength = bond.strength * char;
+                    // A bond between two materials (brick and mortar) holds as well as the
+                    // weaker of them, each way. (And in a piece of both, a bond is its own
+                    // material's, whichever the piece's first particle is.)
+                    let (ma, mb) = (mat[bond.a as usize], mat[bond.b as usize]);
+                    let (tensile, compressive) = if ma == mb && ma == mat[m[0] as usize] {
+                        (tensile, compressive)
+                    } else {
+                        let of = |m: Material| m.props().strength.map_or((f32::INFINITY, f32::INFINITY), |s| (s.tensile, s.compressive));
+                        let ((ta, ca), (tb, cb)) = (of(ma), of(mb));
+                        (ta.min(tb) * strength_scale, ca.min(cb) * strength_scale)
+                    };
                     let mut ratio = if t > 0.0 { t / (tensile * strength) } else { t / (compressive * strength) };
                     // Between the fibres of a grained material the layers also give way when
                     // they slide past each other (shear across the bond's plane), which is how
@@ -1290,15 +1300,14 @@ impl World {
         if breaks.is_empty() {
             return false;
         }
+        if std::env::var("BOND_DEBUG").is_ok() { eprintln!("stress: {}", breaks.len()); }
         let mut gone = vec![false; self.bonds.len()];
         for k in breaks {
             gone[k as usize] = true;
         }
-        if self.sound.listening() {
-            let snapped: Vec<(usize, usize)> = self.bonds.iter().zip(&gone).filter(|(_, x)| **x).map(|(b, _)| (b.a as usize, b.b as usize)).collect();
-            for (a, b) in snapped {
-                self.snap_sound(a, b);
-            }
+        let snapped: Vec<(usize, usize)> = self.bonds.iter().zip(&gone).filter(|(_, x)| **x).map(|(b, _)| (b.a as usize, b.b as usize)).collect();
+        for (a, b) in snapped {
+            self.snapped(a, b);
         }
         let mut k = gone.iter();
         self.bonds.retain(|_| !*k.next().unwrap());
@@ -1388,7 +1397,7 @@ impl World {
                 let (mut touching, mut open) = (0u8, 0u8);
                 for &j in &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize] {
                     let j = j as usize;
-                    if j >= n || self.mat[j] != m || sp.d(self.pos[i] - self.pos[j]).length_squared() > touch2 {
+                    if j >= n || !self.mat[j].joins(m) || sp.d(self.pos[i] - self.pos[j]).length_squared() > touch2 {
                         continue;
                     }
                     touching += 1;
@@ -1424,7 +1433,7 @@ impl World {
                 if self.is_solid(i) {
                     for &j in &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize] {
                         let j = j as usize;
-                        if j <= i || j >= n || self.mat[j] != self.mat[i] || !self.is_solid(j) {
+                        if j <= i || j >= n || !self.mat[j].joins(self.mat[i]) || !self.is_solid(j) {
                             continue;
                         }
                         let d = sp.d(self.pos[j] - self.pos[i]);

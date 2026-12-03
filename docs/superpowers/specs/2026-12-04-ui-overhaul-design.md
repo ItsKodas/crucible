@@ -136,7 +136,10 @@ Clicking outside it closes it.
 - **Icons** are drawn as simple shapes in code (`src/icons.rs`). macroquad's font can't show
   emoji, and nothing new has to be shipped.
 - **No custom window frame.** macroquad can't drop Windows' title bar, and it would mean changing
-  how the window is made. The user was told and didn't ask for it.
+  how the window is made. The user was told and didn't ask for it. (Changed later, at the user's
+  request: `src/frame.rs` wraps the window's message handler to take the system frame away, and
+  the top bar draws its own window buttons and drags the window. `--native-frame` keeps the
+  system's.)
 
 ## Code
 

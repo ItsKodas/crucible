@@ -25,6 +25,8 @@ pub const DIAMETER: f32 = 2.0 * RADIUS;
 pub const WATER_H: f32 = 2.0 * DIAMETER;
 /// How far apart new gas particles are placed (see `World::spacing`).
 pub const GAS_SPACING: f32 = 1.8 * DIAMETER;
+/// Bricks are this long (world units; see `lay_bricks`).
+pub const BRICK_LONG: f32 = 8.0;
 /// Neighbour list capacity. A resting hex packing has 12 within `WATER_H`.
 pub(crate) const MAX_NEIGHBORS: usize = 32;
 /// Minimum items per task for trivially cheap per-particle passes.
@@ -73,10 +75,12 @@ pub enum Material {
     MoltenRubber = 34,
     Clone = 35,
     Void = 36,
+    Brick = 37,
+    Mortar = 38,
 }
 
 impl Material {
-    pub const ALL: [Material; 37] = [
+    pub const ALL: [Material; 39] = [
         Material::Sand,
         Material::Water,
         Material::Wall,
@@ -114,6 +118,8 @@ impl Material {
         Material::MoltenRubber,
         Material::Clone,
         Material::Void,
+        Material::Brick,
+        Material::Mortar,
     ];
 
     pub fn name(self) -> &'static str {
@@ -155,7 +161,23 @@ impl Material {
             Material::MoltenRubber => "Melted rubber",
             Material::Clone => "Clone",
             Material::Void => "Void",
+            Material::Brick => "Brick",
+            Material::Mortar => "Mortar",
         }
+    }
+
+    /// What it is drawn and joined with: mortar goes with brick (they bond to each other, and
+    /// a wall of both is one mesh); everything else is its own.
+    pub fn family(self) -> Material {
+        match self {
+            Material::Mortar => Material::Brick,
+            m => m,
+        }
+    }
+
+    /// Whether a solid of this material bonds to (and draws joined with) one of `other`.
+    pub fn joins(self, other: Material) -> bool {
+        self.family() == other.family()
     }
 
     /// Solids that bond into rigid, breakable bodies (see rigid.rs).
@@ -374,7 +396,7 @@ const fn metal_link(yield_strain: f32, ductility: f32) -> Option<crate::soft::Li
     })
 }
 
-const PROPS: [MaterialProps; 37] = [
+const PROPS: [MaterialProps; 39] = [
     // Sand: melts into molten glass.
     MaterialProps {
         inv_mass: 1.0 / 2.6, mu_static: 0.75, mu_kinetic: 0.55, sleep_speed: 2.0,
@@ -446,7 +468,7 @@ const PROPS: [MaterialProps; 37] = [
     MaterialProps {
         inv_mass: 1.0 / 2.5, mu_static: 0.4, mu_kinetic: 0.3, conductivity: 1.0, heat_capacity: 2.0,
         melt: phase(Material::MoltenGlass, 1500.0),
-        strength: Some(Strength { tensile: 700.0, compressive: 80000.0, crack_speed: 4.0 }),
+        strength: Some(Strength { tensile: 3000.0, compressive: 80000.0, crack_speed: 4.0 }),
         loose_to: Some(Material::Sand),
         loose_mu: (0.75, 0.55),
         loose_sleep: 2.0,
@@ -467,7 +489,7 @@ const PROPS: [MaterialProps; 37] = [
     // and burns for a long while from its surface inwards into ash, weakening as it chars.
     MaterialProps {
         inv_mass: 1.0 / 0.6, mu_static: 0.6, mu_kinetic: 0.45, conductivity: 0.15, heat_capacity: 1.7,
-        strength: Some(Strength { tensile: 6000.0, compressive: 30000.0, crack_speed: 1.0 }),
+        strength: Some(Strength { tensile: 15000.0, compressive: 40000.0, crack_speed: 1.0 }),
         loose_mu: (0.6, 0.45),
         loose_sleep: 2.0,
         burn: Some(Burn {
@@ -762,6 +784,35 @@ const PROPS: [MaterialProps; 37] = [
         inv_mass: 0.0, mu_static: 0.6, mu_kinetic: 0.45, conductivity: 1.5,
         ..BASE
     },
+    // Brick: fired clay laid in courses with mortar between (see `lay_bricks`). Rigid and
+    // heavy, a little lighter than stone, and each brick tough: it is the mortar that gives,
+    // so a wall cracks along its joints and comes apart into whole bricks. Insulates; melts
+    // only very hot.
+    MaterialProps {
+        inv_mass: 1.0 / 2.0, mu_static: 0.85, mu_kinetic: 0.65, conductivity: 0.5, heat_capacity: 2.0,
+        melt: phase(Material::Lava, 1600.0),
+        strength: Some(Strength { tensile: 45000.0, compressive: 400000.0, crack_speed: 1.0 }),
+        loose_mu: (0.85, 0.65),
+        loose_sleep: 2.0,
+        soft_above: 1300.0,
+        air_drag: 0.3,
+        ..BASE
+    },
+    // Mortar: the cement between bricks (painting brick lays it in the joints, see
+    // `lay_bricks`; it can be painted on its own too). Weak pulled apart, but it holds a wall up:
+    // squeezed, it is as strong as brick. Bonds to brick as well as to itself.
+    MaterialProps {
+        inv_mass: 1.0 / 1.9, mu_static: 0.8, mu_kinetic: 0.6, conductivity: 0.6, heat_capacity: 2.0,
+        melt: phase(Material::Lava, 1500.0),
+        strength: Some(Strength { tensile: 10000.0, compressive: 300000.0, crack_speed: 1.0 }),
+        loose_mu: (0.85, 0.65),
+        loose_sleep: 2.0,
+        soft_above: 1200.0,
+        erosion: 120.0,
+        erodes_to: Some(Material::Sand),
+        air_drag: 0.3,
+        ..BASE
+    },
 ];
 
 /// A liquid's XSPH viscosity coefficient at temperature `t` (deg C); 0 for non-liquids.
@@ -812,7 +863,8 @@ pub struct Snapshot {
     bonds: Vec<crate::rigid::Bond>,
     links: Vec<crate::soft::Link>,
     ids: Vec<u32>,
-    kits: std::collections::HashMap<u32, crate::machines::Kit>,
+    kits: std::collections::HashMap<u32, crate::machines::Setting>,
+    torn: std::collections::HashSet<u32>,
     rng: u64,
 }
 
@@ -1118,10 +1170,15 @@ pub struct World {
     pub(crate) ids: Vec<u32>,
     next_id: u32,
     /// What each clone and void block particle makes or eats, by particle id (see machines.rs).
-    pub(crate) kits: std::collections::HashMap<u32, crate::machines::Kit>,
-    /// The lists newly painted clones make and voids eat.
+    pub(crate) kits: std::collections::HashMap<u32, crate::machines::Setting>,
+    /// Particles (by id) that a bond or link has torn off: the edge they are on is a break,
+    /// drawn jagged (see mesh.rs).
+    pub(crate) torn: std::collections::HashSet<u32>,
+    /// The lists newly painted clones make and voids eat, and how fast new clones make it
+    /// (particles a second from each open side).
     pub makes: crate::machines::Kit,
     pub eats: crate::machines::Kit,
+    pub flow: f32,
     /// A drag in progress: what is held and where the cursor is (see `hold`). Applied
     /// before every step, so a frame that runs two steps still carries it right.
     pub drag: Option<(Grab, Vec2)>,
@@ -1292,8 +1349,10 @@ impl World {
             ids: Vec::new(),
             next_id: 0,
             kits: Default::default(),
+            torn: Default::default(),
             makes: crate::machines::bit(Material::Water),
             eats: crate::machines::ALL,
+            flow: crate::machines::FLOW,
             drag: None,
             flame: crate::flame::Flame::new(width, height),
             air: crate::air::Air::new(width, height),
@@ -1379,6 +1438,7 @@ impl World {
             links: self.links.clone(),
             ids: self.ids.clone(),
             kits: self.kits.clone(),
+            torn: self.torn.clone(),
             rng: self.rng,
         }
     }
@@ -1400,6 +1460,7 @@ impl World {
         self.links.clone_from(&s.links);
         self.ids.clone_from(&s.ids);
         self.kits.clone_from(&s.kits);
+        self.torn.clone_from(&s.torn);
         self.next_id = self.next_id.max(s.ids.iter().copied().max().map_or(0, |m| m + 1));
         self.drag = None;
         self.flame.clear();
@@ -1475,6 +1536,35 @@ impl World {
         p.x >= RADIUS && p.y >= RADIUS && p.x <= self.width - RADIUS && p.y <= self.height - RADIUS
     }
 
+    /// Lay the brick particles from `first` on in courses: each brick about `BRICK_LONG` long
+    /// and four rows of particles high, with a row of mortar above, every other course offset
+    /// by half a brick, by where they are in the world (so strokes next to each other carry on
+    /// the same courses). The rows and columns between bricks become mortar; each brick's
+    /// particles get its own shade (their tone, which goes wherever they go).
+    pub(crate) fn lay_bricks(&mut self, first: usize) {
+        let row = DIAMETER * 3f32.sqrt() * 0.5;
+        for i in first..self.len() {
+            if self.mat[i] != Material::Brick {
+                continue;
+            }
+            let p = self.pos[i];
+            let j = ((p.y - RADIUS) / row).round() as i32;
+            let course = j.div_euclid(5);
+            let x = p.x + if course.rem_euclid(2) == 1 { BRICK_LONG * 0.5 } else { 0.0 };
+            let col = (x / BRICK_LONG).floor();
+            let mortar = j.rem_euclid(5) == 4 || x - col * BRICK_LONG < 0.9 * DIAMETER;
+            if mortar {
+                self.mat[i] = Material::Mortar;
+                self.temp[i] = Material::Mortar.spawn_temp();
+            } else {
+                // The brick's shade, the same all through it.
+                let h = (course as u32).wrapping_mul(0x9e37_79b9) ^ (col as i32 as u32).wrapping_mul(0x85eb_ca6b);
+                let h = (h ^ (h >> 15)).wrapping_mul(0x2c1b_3c6d);
+                self.tint[i] = ((h >> 8) & 0xffff) as f32 / 65535.0;
+            }
+        }
+    }
+
     /// Fill a rectangle with no occupancy check (for building scenes).
     pub fn fill_rect(&mut self, min: Vec2, max: Vec2, m: Material) {
         let first = self.len();
@@ -1483,6 +1573,7 @@ impl World {
                 self.add(p, m, Vec2::ZERO);
             }
         }
+        self.lay_bricks(first);
         if m.is_bondable() {
             self.bond_new(first);
         }
@@ -1550,6 +1641,7 @@ impl World {
             let jitter = Vec2::new(self.rand() - 0.5, self.rand() - 0.5) * (0.05 * DIAMETER);
             self.add(p + jitter, m, Vec2::ZERO);
         }
+        self.lay_bricks(first);
         if m.is_bondable() && !candidates.is_empty() {
             self.bond_new(first);
         }
@@ -1876,6 +1968,8 @@ impl World {
 
         // What hit something this frame, by how much movement it lost.
         self.hear_impacts();
+        // Metal slammed into metal (or pressed together white hot) welds.
+        self.weld_metal();
 
         // Stress inside the ice bodies, from this frame's outside forces; overloaded bonds snap.
         // After bonds snap the load moves to their neighbours, so the stress is solved again
@@ -1908,6 +2002,11 @@ impl World {
         self.stats.heat_ms = ms(t);
         // Clone blocks make particles, void blocks take them away.
         self.clone_and_void(dt);
+        // Forget breaks on particles that are gone (now and then).
+        if self.torn.len() > self.len() / 2 + 1024 {
+            let alive: std::collections::HashSet<u32> = self.ids.iter().copied().collect();
+            self.torn.retain(|id| alive.contains(id));
+        }
         // No walls: what has left the world is gone.
         if self.params.edges == Edges::Void {
             let (w, h) = (self.width, self.height);
@@ -2815,6 +2914,51 @@ mod tests {
         for _ in 0..frames {
             w.step(1.0 / 60.0);
         }
+    }
+
+    /// Oil, either spread out as a mist of droplets through the air or lying in a pool, lit at
+    /// its left edge (its leftmost oil heated as by a spark): how much of it is left after
+    /// `frames`, and the highest air pressure seen meanwhile.
+    fn lit_oil(mist: bool, frames: usize) -> (f32, f32) {
+        let mut w = World::new(160.0, 100.0);
+        let first = w.len();
+        if mist {
+            // Droplets three units apart, floating (no gravity), a cloud 60 by 24.
+            w.params.gravity_mode = GravityMode::Off;
+            for gx in 0..20 {
+                for gy in 0..8 {
+                    w.add(Vec2::new(50.0 + 3.0 * gx as f32, 40.0 + 3.0 * gy as f32), Material::Oil, Vec2::ZERO);
+                }
+            }
+        } else {
+            w.fill_rect(Vec2::new(50.0, 96.0), Vec2::new(110.0, 100.0), Material::Oil);
+        }
+        let n = w.count(Material::Oil) as f32;
+        for i in first..w.len() {
+            if w.pos[i].x < 53.0 {
+                w.temp[i] = 400.0;
+            }
+        }
+        let mut peak = 0.0f32;
+        for _ in 0..frames {
+            w.step(1.0 / 60.0);
+            for x in (40..120).step_by(4) {
+                for y in (30..100).step_by(4) {
+                    peak = peak.max(w.air.pressure_at(Vec2::new(x as f32, y as f32)));
+                }
+            }
+        }
+        (w.count(Material::Oil) as f32 / n, peak)
+    }
+
+    #[test]
+    fn oil_mist_goes_up_in_a_flash_where_a_pool_burns_slowly() {
+        let (mist_left, mist_peak) = lit_oil(true, 40);
+        let (pool_left, pool_peak) = lit_oil(false, 40);
+        eprintln!("oil after 2/3 s: mist {:.0}% left (peak pressure {mist_peak:.0}), pool {:.0}% left (peak {pool_peak:.0})", mist_left * 100.0, pool_left * 100.0);
+        assert!(mist_left < 0.2, "the mist burns through at once ({:.0}% left)", mist_left * 100.0);
+        assert!(pool_left > 0.8, "a pool burns slowly ({:.0}% left)", pool_left * 100.0);
+        assert!(mist_peak > 3.0 * pool_peak.max(100.0), "the mist goes off with a bang ({mist_peak:.0} vs {pool_peak:.0})");
     }
 
     #[test]
@@ -4150,6 +4294,74 @@ mod tests {
         }
     }
 
+    /// A slab of `slab` on the floor with a block of `block` above it, its bottom `drop` units
+    /// up, at `temp`; after it has landed and settled: whether any link joins block to slab.
+    fn block_on_slab(slab: Material, block: Material, drop: f32, temp: f32) -> bool {
+        let mut w = World::new(160.0, 200.0);
+        w.fill_rect(Vec2::new(40.0, 188.0), Vec2::new(120.0, 200.0), slab);
+        let first = w.len();
+        w.fill_rect(Vec2::new(70.0, 188.0 - drop - 10.0), Vec2::new(90.0, 188.0 - drop), block);
+        for i in 0..w.len() {
+            w.temp[i] = temp;
+        }
+        // (By id: particles are reordered as it runs.)
+        let block: std::collections::HashSet<u32> = w.ids[first..].iter().copied().collect();
+        run(&mut w, 150);
+        let is_block = |i: usize| block.contains(&w.ids[i]);
+        w.links.iter().any(|l| is_block(l.a as usize) != is_block(l.b as usize))
+    }
+
+    #[test]
+    fn metal_dropped_hard_onto_metal_welds_to_it() {
+        assert!(block_on_slab(Material::Steel, Material::Steel, 100.0, 20.0), "steel dropped from high welds onto steel");
+        assert!(block_on_slab(Material::Steel, Material::Copper, 100.0, 20.0), "and copper onto steel");
+    }
+
+    #[test]
+    fn brick_is_laid_in_courses_and_breaks_at_its_mortar() {
+        let mortar = |w: &World, i: usize| w.mat[i] == Material::Mortar;
+        let key = |w: &World, b: &crate::rigid::Bond| (w.ids[b.a as usize].min(w.ids[b.b as usize]), w.ids[b.a as usize].max(w.ids[b.b as usize]));
+        let (mut joints, mut joints_broken, mut inside, mut inside_broken) = (0, 0, 0, 0);
+        // A brick slab dropped across a post, from a few heights: it snaps.
+        for top in [6.0, 10.0, 14.0] {
+            let mut w = World::new(160.0, 100.0);
+            w.add_segment(Vec2::new(80.0, 80.0), Vec2::new(80.0, 100.0), 4.0, Material::Wall);
+            w.fill_rect(Vec2::new(20.0, top), Vec2::new(140.0, top + 10.0), Material::Brick);
+            let n = w.count(Material::Brick) + w.count(Material::Mortar);
+            let share = w.count(Material::Mortar) as f32 / n as f32;
+            assert!((0.2..0.4).contains(&share), "about a quarter to a third of it is mortar ({share:.2})");
+            let joint: Vec<((u32, u32), bool)> = w.bonds.iter().map(|b| (key(&w, b), mortar(&w, b.a as usize) || mortar(&w, b.b as usize))).collect();
+            run(&mut w, 240);
+            let left: std::collections::HashSet<(u32, u32)> = w.bonds.iter().map(|b| key(&w, b)).collect();
+            for (k, is_joint) in joint {
+                let broken = !left.contains(&k) as usize;
+                if is_joint {
+                    joints += 1;
+                    joints_broken += broken;
+                } else {
+                    inside += 1;
+                    inside_broken += broken;
+                }
+            }
+        }
+        let (j, b) = (joints_broken as f32 / joints as f32, inside_broken as f32 / inside as f32);
+        eprintln!("brick: {:.1}% of mortar joints broke, {:.1}% of bonds inside bricks", j * 100.0, b * 100.0);
+        assert!(joints_broken > 0, "it broke");
+        // (A drop also crushes, and squeezed, mortar holds as well as brick: only pulled apart
+        // is it weaker.)
+        assert!(j > 1.5 * b, "it breaks at the mortar more than through the bricks ({j:.3} vs {b:.3})");
+    }
+
+    #[test]
+    fn metal_set_down_gently_stays_apart() {
+        assert!(!block_on_slab(Material::Steel, Material::Steel, 2.0, 20.0), "a block set down on a slab doesn't weld");
+    }
+
+    #[test]
+    fn hot_metal_pressed_together_welds() {
+        assert!(block_on_slab(Material::Iron, Material::Iron, 2.0, 1150.0), "white-hot iron set down on white-hot iron forge-welds");
+    }
+
     #[test]
     fn separate_metal_blobs_stay_separate() {
         use crate::brush::{Area, Shape};
@@ -4158,9 +4370,11 @@ mod tests {
             w.fill_rect(Vec2::new(30.0, 170.0), Vec2::new(130.0, 180.0), Material::Wall);
             w.fill_rect(Vec2::new(30.0, 60.0), Vec2::new(36.0, 170.0), Material::Wall);
             w.fill_rect(Vec2::new(124.0, 60.0), Vec2::new(130.0, 170.0), Material::Wall);
-            // Three blobs dropped one after another into the box.
-            for (k, x) in [60.0f32, 85.0, 100.0].iter().enumerate() {
-                w.spawn_in(&Area::Brush { c: Vec2::new(*x, 40.0), r: 10.0, shape: Shape::Circle }, m);
+            // Three blobs set down one after another into the box, a little apart. (Dropped
+            // from high, metal slams into metal hard enough to weld: see
+            // `metal_dropped_hard_onto_metal_welds_to_it`.)
+            for (k, x) in [50.0f32, 80.0, 110.0].iter().enumerate() {
+                w.spawn_in(&Area::Brush { c: Vec2::new(*x, 157.0), r: 10.0, shape: Shape::Circle }, m);
                 run(&mut w, 60 + 20 * k);
             }
             run(&mut w, 180);

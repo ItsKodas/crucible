@@ -178,6 +178,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "crucible"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "macroquad",
+ "png",
+ "rayon",
+ "tinyaudio",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -527,17 +538,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64a1e7069a2525126bf12a9f1f7916835fafade384fb27cabf698e745e2a1eb8"
 dependencies = [
  "malloc_buf",
-]
-
-[[package]]
-name = "particles"
-version = "0.1.0"
-dependencies = [
- "glam",
- "macroquad",
- "png",
- "rayon",
- "tinyaudio",
 ]
 
 [[package]]

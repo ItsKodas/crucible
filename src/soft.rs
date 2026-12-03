@@ -69,6 +69,15 @@ pub struct Link {
     pub made: f32,
 }
 
+/// Metal welds to metal it slams into faster than this (units/s: about what a drop of 35
+/// units reaches), across gaps up to `WELD_REACH` diameters (so the weld has some depth), and
+/// to metal it touches (`WELD_TOUCH`) once both are this share of the way to melting (white
+/// hot iron: forge welding).
+const WELD_SPEED: f32 = 130.0;
+const WELD_REACH: f32 = 1.45;
+const WELD_TOUCH: f32 = 1.05;
+const FORGE: f32 = 0.7;
+
 /// Below this many metal links a substep, they are solved on one thread (see
 /// `solve_metal_links`).
 const METAL_SPREAD: usize = 4000;
@@ -369,11 +378,9 @@ impl World {
             snapped |= !torn_metal.is_empty();
         }
         if snapped {
-            if self.sound.listening() {
-                let gone: Vec<(usize, usize)> = self.links.iter().filter(|l| l.rest < 0.0).map(|l| (l.a as usize, l.b as usize)).collect();
-                for (a, b) in gone {
-                    self.snap_sound(a, b);
-                }
+            let gone: Vec<(usize, usize)> = self.links.iter().filter(|l| l.rest < 0.0).map(|l| (l.a as usize, l.b as usize)).collect();
+            for (a, b) in gone {
+                self.snapped(a, b);
             }
             self.links.retain(|l| l.rest >= 0.0);
         }
@@ -644,6 +651,68 @@ impl World {
         self.links.extend(new);
     }
 
+    /// Metal welds to metal (any metal, steel to copper too) where they meet hard enough: where
+    /// two pieces slammed together this frame faster than `WELD_SPEED` and stopped (a hard
+    /// drop, a crash), and wherever two are pressed together hot enough to forge (`FORGE` of
+    /// the way to melting). Welded, they are one piece: it holds, bends and tears like one.
+    pub(crate) fn weld_metal(&mut self) {
+        let n = self.len();
+        if self.sound_v0.len() != n || self.neighbor_count.len() != n {
+            return;
+        }
+        let metal = |m: Material| m.props().link.is_some_and(|k| k.plastic.is_some());
+        let forging = |i: usize| {
+            let m = self.mat[i];
+            let melt = m.props().melt.map_or(f32::INFINITY, |p| p.at);
+            self.temp[i] > 20.0 + FORGE * (melt - 20.0)
+        };
+        let sp = self.space();
+        let (reach2, touch2) = ((WELD_REACH * DIAMETER).powi(2), (WELD_TOUCH * DIAMETER).powi(2));
+        let mut found: Vec<(usize, usize, f32, bool)> = Vec::new();
+        for i in 0..n {
+            if !metal(self.mat[i]) {
+                continue;
+            }
+            let hot = forging(i);
+            for &j in &self.neighbors[i * crate::sim::MAX_NEIGHBORS..i * crate::sim::MAX_NEIGHBORS + self.neighbor_count[i] as usize] {
+                let j = j as usize;
+                if j <= i || j >= n || !metal(self.mat[j]) {
+                    continue;
+                }
+                let d = sp.d(self.pos[j] - self.pos[i]);
+                let l2 = d.length_squared();
+                if l2 > reach2 || l2 < 1e-8 {
+                    continue;
+                }
+                let len = l2.sqrt();
+                let toward = d / len;
+                let before = (self.sound_v0[i] - self.sound_v0[j]).dot(toward);
+                let after = (self.vel[i] - self.vel[j]).dot(toward);
+                let slammed = before > WELD_SPEED && after < 0.5 * before;
+                let forged = hot && l2 < touch2 && forging(j);
+                if slammed || forged {
+                    found.push((i, j, len, slammed && !forged));
+                }
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        // A slam welds two pieces together (inside one piece, it is only its own particles
+        // jostling); forging also mends a piece's own cracks.
+        let piece = self.metal_pieces();
+        let mut tied: std::collections::HashSet<(u32, u32)> = self.links.iter().map(|l| (l.a.min(l.b), l.a.max(l.b))).collect();
+        for (i, j, len, slam_only) in found {
+            if slam_only && piece[i] == piece[j] {
+                continue;
+            }
+            if tied.insert((i.min(j) as u32, i.max(j) as u32)) {
+                let rest = len.max(METAL_SHORTEST * DIAMETER);
+                self.links.push(Link { a: i as u32, b: j as u32, rest, made: rest });
+            }
+        }
+    }
+
     /// Whatever hangs from something fixed (a rope tied to a wall, and the weight tied to the
     /// rope) is pulled into place from the anchor outwards: each link, taken in order of how
     /// far it is from the anchor along the rope, holds its far end (and a whole solid piece, if
@@ -657,6 +726,13 @@ impl World {
         let mut depth = vec![u32::MAX; n];
         let mut queue = std::collections::VecDeque::new();
         for (k, l) in self.links.iter().enumerate() {
+            // (Ropes and cloth only: rubber and metal are springs, held by their own links. Pulled
+            // rigidly into place from a wall, a warm, soft rubber bar fought its own springs,
+            // and when a link snapped the rest were flung.)
+            let rope = |i: u32| self.mat[i as usize].props().link.is_none_or(|k| k.weave != Weave::Solid);
+            if !rope(l.a) || !rope(l.b) {
+                continue;
+            }
             next[l.a as usize].push((l.b, k));
             next[l.b as usize].push((l.a, k));
             for e in [l.a as usize, l.b as usize] {

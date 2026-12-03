@@ -168,6 +168,10 @@ impl World {
             }
             self.mat[i] = next;
             self.still[i] = 0;
+            // (Melted and set again, it is whole: no longer on a break.)
+            if let Some(id) = self.ids.get(i) {
+                self.torn.remove(id);
+            }
             if let Some(p) = self.progress.get_mut(i) {
                 *p = 0.0;
             }
@@ -187,6 +191,16 @@ impl World {
 /// A burning particle counts as touching the air if fewer than this many solid or liquid
 /// neighbours surround it (a packed one has six), or nothing sits just above it.
 const AIR_NEIGHBOURS: u32 = 6;
+
+/// Liquid fuel spread out as a mist (a droplet with at most `MIST_CROWD` others touching it,
+/// out in the air) catches at `MIST_IGNITE` of its usual ignition heat, burns `MIST_FAST`
+/// times as fast and gives off `MIST_GAS` times the gas (fuel mixed through air goes up all
+/// at once, like a dust explosion), and sets off the mist within `MIST_REACH` diameters of it.
+const MIST_CROWD: u32 = 1;
+const MIST_IGNITE: f32 = 0.4;
+const MIST_FAST: f32 = 20.0;
+const MIST_GAS: f32 = 150.0;
+const MIST_REACH: f32 = 4.0;
 
 /// Soot put into the air per second by each burning particle (it shows as smoke).
 const SOOT: f32 = 0.6;
@@ -218,8 +232,27 @@ impl World {
         let warm = 1.0 - (-1.5 * dt).exp();
         let mut sparks = Vec::new();
         let mut burnt = Vec::new();
+        // Liquid fuel spread out through the air: a mist (see `MIST_CROWD`).
+        let mist: Vec<bool> = (0..n)
+            .map(|i| {
+                if !(self.mat[i].props().burn.is_some() && self.mat[i].is_fluid()) {
+                    return false;
+                }
+                let crowd = self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize]
+                    .iter()
+                    .filter(|&&j| (j as usize) < n && !self.mat[j as usize].is_gas() && sp.d(self.pos[j as usize] - self.pos[i]).length_squared() < near2)
+                    .count() as u32;
+                crowd <= MIST_CROWD
+            })
+            .collect();
+        let mut lit_mist = Vec::new();
         for i in 0..n {
-            let Some(b) = self.mat[i].props().burn else { continue };
+            let Some(mut b) = self.mat[i].props().burn else { continue };
+            if mist[i] {
+                b.ignite *= MIST_IGNITE;
+                b.seconds /= MIST_FAST;
+                b.gas *= MIST_GAS;
+            }
             // A blast strong enough sets off a charge, cold or not.
             if b.shock.is_finite() && self.air.peak_pressure_near(self.pos[i]) >= b.shock {
                 self.temp[i] = self.temp[i].max(b.ignite);
@@ -263,7 +296,10 @@ impl World {
             self.progress[i] += dt / b.seconds;
             let released = b.gas * (self.progress[i].min(1.0) - before.min(1.0));
             self.air.add_pressure(self.pos[i], released);
-            self.burn_sound(i, b.own_air, released);
+            self.burn_sound(i, b.own_air || mist[i], released);
+            if mist[i] {
+                lit_mist.push(i);
+            }
             if b.own_air {
                 // An explosive burns at full heat at once, so the burning runs on through it.
                 self.temp[i] = self.temp[i].max(b.heat);
@@ -285,6 +321,35 @@ impl World {
             }
             if self.progress[i] >= 1.0 {
                 burnt.push((i, b.into));
+            }
+        }
+        // Burning mist sets off the mist around it: the flame runs through the cloud.
+        if !lit_mist.is_empty() {
+            let reach = MIST_REACH * DIAMETER;
+            let cell = |p: Vec2| ((p.x / reach).floor() as i32, (p.y / reach).floor() as i32);
+            let mut cells: std::collections::HashMap<(i32, i32), Vec<usize>> = std::collections::HashMap::new();
+            for j in (0..n).filter(|&j| mist[j]) {
+                cells.entry(cell(self.pos[j])).or_default().push(j);
+            }
+            let mut catch = Vec::new();
+            for &i in &lit_mist {
+                let (cx, cy) = cell(self.pos[i]);
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        for &j in cells.get(&(cx + dx, cy + dy)).map_or(&[][..], |v| &v[..]) {
+                            if sp.d(self.pos[j] - self.pos[i]).length_squared() < reach * reach {
+                                catch.push(j);
+                            }
+                        }
+                    }
+                }
+            }
+            for j in catch {
+                if let Some(b) = self.mat[j].props().burn {
+                    // (Well over what lights mist, so the air cooling it a little doesn't put
+                    // it out before it catches.)
+                    self.temp[j] = self.temp[j].max(b.ignite);
+                }
             }
         }
         let mut unbond = false;

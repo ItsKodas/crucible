@@ -1,7 +1,9 @@
 [package]
-name = "particles"
+name = "crucible"
 version = "0.1.0"
 edition = "2024"
+description = "Crucible: a 2D physics sandbox where everything is made of particles. Melt, mix, break, build."
+license = "MIT"
 
 [dependencies]
 glam = "0.27"

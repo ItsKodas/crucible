@@ -2,13 +2,18 @@ mod air;
 mod app;
 mod audio;
 mod bench;
+mod brand;
 mod brush;
 mod catalog;
+mod clip;
+mod creations;
 mod flame;
+mod frame;
 mod grid;
 mod history;
 mod icons;
 mod machines;
+mod mesh;
 mod render;
 mod rigid;
 mod scene;
@@ -30,6 +35,7 @@ fn main() {
         bench::record_wav(&args);
     } else if args.iter().any(|a| a == "--snapshot") {
         bench::snapshots();
+
     } else {
         macroquad::Window::from_config(app::window_conf(), app::run());
     }

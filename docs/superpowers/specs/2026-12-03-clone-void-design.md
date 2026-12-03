@@ -54,6 +54,16 @@ under it:
 
 **Hover card.** Over a clone or void, the card names what it makes or eats.
 
+## Added after: flow
+
+The user asked for "a flow rate option to make it jet out particles from unobstructed sides".
+- **Flow slider:** under Makes, from 1 to 60 particles a second from each open side (default
+  20). Each block keeps the flow it was painted with.
+- **Direction:** a clone particle sends particles out away from the fixed things around it
+  (its own block and walls), with a little spread, so they never go into what it sits against.
+- **Speed:** they leave at flow × spacing units a second, so a stream keeps about a particle
+  apart. A high flow is a solid jet, and a low one oozes.
+
 ## Left to the builder
 
 The exact rate, the colours and the grid layout.
