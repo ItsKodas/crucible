@@ -26,6 +26,8 @@ use crate::sim::{
 use glam::Vec2;
 use rayon::prelude::*;
 
+/// The share of what burns to ash (wood, fabric) that is left as ash.
+const ASH_LEFT: f32 = 0.15;
 /// Heat conduction is integrated in this many small steps per frame, for stability.
 const HEAT_STEPS: usize = 8;
 /// A liquid that freezes from a seed (water) freezes anywhere once this far below its
@@ -369,6 +371,8 @@ impl World {
         for &(i, into) in &burnt {
             unbond |= self.mat[i].is_bondable() || self.mat[i].props().link.is_some();
             match into {
+                // Only a little of what burns is left as ash; the rest goes up as smoke and gas.
+                Some(Material::Ash) if self.rand() > ASH_LEFT => gone[i] = true,
                 Some(m) => self.mat[i] = m,
                 None => gone[i] = true,
             }

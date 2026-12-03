@@ -230,10 +230,9 @@ struct Actions {
     delete_creation: Option<usize>,
     /// From Settings: a new density (see `DENSITIES`).
     density: Option<usize>,
-    /// From Settings: check for an update, download it, restart into it.
+    /// From Settings: check for an update, open the page to get it from.
     update_check: bool,
-    update_download: bool,
-    update_restart: bool,
+    update_open: bool,
 }
 
 fn tool_name(t: Tool) -> &'static str {
@@ -415,7 +414,7 @@ pub async fn run() {
     }
     // `--no-ui` hides the sidebar (for screenshots of the world alone).
     let show_ui = !args.iter().any(|a| a == "--no-ui");
-    let (left, top, bottom) = if show_ui { (hud::RAIL, hud::top(), hud::BOTTOM) } else { (0.0, 0.0, 0.0) };
+    let (left, bottom) = if show_ui { (hud::RAIL, hud::BOTTOM) } else { (0.0, 0.0) };
     let mut hud = hud::Hud::default();
     // For screenshots of the UI: `--open N` opens rail panel N (0..5), `--settings`,
     // `--scenes` and `--search text` open those.
@@ -454,6 +453,9 @@ pub async fn run() {
 
     loop {
         let frame_dt = get_frame_time();
+        // (The top is measured each frame: Crucible's own frame, which adds the title strip,
+        // only goes on once the window is up.)
+        let top = if show_ui { hud::top() } else { 0.0 };
         let view = View::fit(&world, left, top, bottom);
         ui.begin();
         // Typing into the search takes the keyboard (every shortcut is off meanwhile).
@@ -791,13 +793,8 @@ pub async fn run() {
             if act.update_check {
                 updater.check();
             }
-            if act.update_download {
-                updater.download();
-            }
-            if act.update_restart {
-                if let Err(e) = updater.restart() {
-                    eprintln!("update: {e}");
-                }
+            if act.update_open {
+                crate::update::open_release_page();
             }
         }
         if undo {

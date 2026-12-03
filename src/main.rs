@@ -67,8 +67,7 @@ fn main() {
     } else if args.iter().any(|a| a == "--version") {
         println!("Crucible v{}", update::VERSION);
     } else if args.iter().any(|a| a == "--update") {
-        update::update_now();
-
+        update::check_now();
     } else {
         macroquad::Window::from_config(app::window_conf(), app::run());
     }

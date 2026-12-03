@@ -3258,6 +3258,20 @@ mod tests {
     }
 
     #[test]
+    fn burnt_wood_leaves_only_a_little_ash() {
+        let mut w = World::new(80.0, 80.0);
+        w.fill_rect(Vec2::new(30.0, 60.0), Vec2::new(50.0, 80.0), Material::Wood);
+        let wood0 = w.count(Material::Wood);
+        w.heat_in(&Area::Rect { a: Vec2::new(30.0, 58.0), b: Vec2::new(50.0, 62.0) }, 600.0);
+        run(&mut w, 1500);
+        let burnt = wood0 - w.count(Material::Wood);
+        let ash = w.count(Material::Ash);
+        assert!(burnt > wood0 / 3, "a good part of it burnt ({burnt} of {wood0})");
+        assert!(ash > 0, "some ash is left");
+        assert!((ash as f32) < burnt as f32 * 0.25, "most of what burnt is gone, not ash ({ash} ash from {burnt} burnt)");
+    }
+
+    #[test]
     fn water_puts_a_fire_out() {
         let mut w = World::new(80.0, 80.0);
         w.fill_rect(Vec2::new(30.0, 60.0), Vec2::new(50.0, 80.0), Material::Wood);

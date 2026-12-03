@@ -514,10 +514,10 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         hud.popover = if hud.popover == Popover::Settings { Popover::None } else { Popover::Settings };
     }
     // An update waiting: a dot on the settings button (it is offered in there).
-    if matches!(info.update, crate::update::State::Available { .. } | crate::update::State::Ready { .. }) {
+    if matches!(info.update, crate::update::State::Available { .. }) {
         draw_circle(t.gear.x + t.gear.w - 5.0, t.gear.y + 5.0, 4.0, Color::new(0.95, 0.48, 0.06, 1.0));
         if ui.over(t.gear) {
-            hud.tip("An update for Crucible is ready: see Settings", vec2(t.gear.x - 120.0, t.gear.y + t.gear.h + 26.0));
+            hud.tip("A newer Crucible is out: see Settings", vec2(t.gear.x - 120.0, t.gear.y + t.gear.h + 26.0));
         }
     }
     if ui.button(t.scenes, "     Scenes", hud.popover == Popover::Scenes) {
@@ -1042,7 +1042,7 @@ fn settings(ui: &mut Ui, c: &mut Controls, params: &mut Params, audio: AudioStat
     if ui.button(Rect::new(x, y, w, row), "Stats  (F3)", c.debug) {
         c.debug = !c.debug;
     }
-    // Updates: this version, and checking, downloading and installing the latest release.
+    // Updates: this version, and checking for a newer one (got from its release page).
     y += row + 12.0;
     use crate::update::State;
     ui.heading(x, y + 12.0, &format!("CRUCIBLE v{}", crate::update::VERSION));
@@ -1066,22 +1066,10 @@ fn settings(ui: &mut Ui, c: &mut Controls, params: &mut Params, audio: AudioStat
                 act.update_check = true;
             }
         }
-        State::Available { version, size, .. } => {
-            note(&format!("v{version} is out  ({:.1} MB)", *size as f32 / 1e6), Color::new(0.98, 0.62, 0.2, 1.0));
-            if ui.button(button, "Download", true) {
-                act.update_download = true;
-            }
-        }
-        State::Downloading { done, total, .. } => {
-            let f = if *total > 0 { (*done as f32 / *total as f32).clamp(0.0, 1.0) } else { 0.0 };
-            draw_rectangle(x, y + 8.0, w, 10.0, ui::BUTTON);
-            draw_rectangle(x, y + 8.0, w * f, 10.0, Color::new(0.95, 0.48, 0.06, 1.0));
-            draw_text(&format!("{:.0}%", f * 100.0), x + w - 34.0, y + 4.0, 14.0, ui::MUTED);
-        }
-        State::Ready { version } => {
-            note(&format!("v{version} downloaded"), ui::TEXT);
-            if ui.button(button, "Restart to update", true) {
-                act.update_restart = true;
+        State::Available { version } => {
+            note(&format!("v{version} is out"), Color::new(0.98, 0.62, 0.2, 1.0));
+            if ui.button(button, "Get it", true) {
+                act.update_open = true;
             }
         }
         State::Failed(why) => {
