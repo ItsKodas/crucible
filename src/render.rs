@@ -409,6 +409,78 @@ void main() {
 }
 "#;
 
+/// The newer materials, one pass each (see `GENERIC`): the field's red is where the material
+/// is, `base` its colour, and `kind` how it looks: 0 metal (brushed, with a bright bevel), 1
+/// rubber (matte), 2 fabric (a woven check), 3 string (fibrous), 4 wax (creamy, a little
+/// see-through), 5 powder (gritty), 6 molten metal (glossy, with highlights drifting over it;
+/// its heat glow comes from the glow pass).
+const GENERIC_FRAG: &str = r#"
+uniform vec3 base;
+uniform float kind;
+
+uniform sampler2D Detail;
+
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    float k = f.r;
+    float body = smoothstep(T - 0.04, T + 0.04, k);
+    if (body <= 0.001) discard;
+    vec2 wp = world_pos();
+    // The texture each particle stamped (it moves with the material); 0.5 where none did.
+    vec4 d = texture2D(Detail, uv);
+    float grain = d.a > 0.02 ? clamp(d.r / d.a, 0.0, 1.0) : 0.5;
+    vec2 g = gradient(0);
+    float gl = length(g);
+    float lit = gl > 1e-5 ? dot(-g / gl, normalize(vec2(-1.0, -1.0))) : 0.0;
+    float edge = 1.0 - smoothstep(T, T + 0.45, k);
+    vec3 col = base;
+    float a = body;
+    if (kind < 0.5) {
+        col *= 0.82 + 0.34 * grain;
+        col *= 1.0 + 0.6 * lit * edge;
+        col += vec3(0.3) * pow(max(lit, 0.0), 4.0) * edge;
+    } else if (kind < 1.5) {
+        col *= 1.0 + 0.25 * lit * edge;
+    } else if (kind < 2.5) {
+        col *= 0.8 + 0.3 * grain;
+        col *= 1.0 + 0.2 * lit * edge;
+    } else if (kind < 3.5) {
+        col *= 0.88 + 0.24 * vnoise(wp * 4.0);
+    } else if (kind < 4.5) {
+        col *= 0.95 + 0.08 * smoothstep(T, 1.0, k);
+        col *= 1.0 + 0.15 * lit * edge;
+        a *= 0.93;
+    } else if (kind < 5.5) {
+        col *= 0.74 + 0.5 * grain;
+    } else {
+        float n = vnoise(vec2(wp.x * 0.4 + time * 0.6, wp.y * 0.4));
+        col *= 0.9 + 0.2 * n;
+        col += vec3(0.35) * pow(max(lit, 0.0), 3.0) * edge;
+    }
+    gl_FragColor = vec4(min(col, vec3(1.0)), a);
+}
+"#;
+
+/// The materials drawn by `GENERIC_FRAG`: (material, look, blob size).
+const GENERIC: [(Material, f32, f32); 16] = [
+    (Material::String, 3.0, 1.8),
+    (Material::Fabric, 2.0, 2.6),
+    (Material::Rubber, 1.0, 3.0),
+    (Material::Wax, 4.0, 3.0),
+    (Material::MoltenWax, 4.0, 2.8),
+    (Material::Iron, 0.0, 3.0),
+    (Material::Steel, 0.0, 3.0),
+    (Material::Copper, 0.0, 3.0),
+    (Material::Tin, 0.0, 3.0),
+    (Material::Bronze, 0.0, 3.0),
+    (Material::MoltenIron, 6.0, 2.8),
+    (Material::MoltenSteel, 6.0, 2.8),
+    (Material::MoltenCopper, 6.0, 2.8),
+    (Material::MoltenTin, 6.0, 2.8),
+    (Material::MoltenBronze, 6.0, 2.8),
+    (Material::Rust, 5.0, 2.6),
+];
+
 /// Gunpowder, TNT and the pumps. Sixth field: red = gunpowder, green = TNT, blue = pump or
 /// vacuum, alpha = how much of that is a pump (the rest is a vacuum).
 const BLAST_FRAG: &str = r#"
@@ -587,6 +659,7 @@ pub struct Renderer {
     oil_mat: Shader,
     ash_mat: Shader,
     blast_mat: Shader,
+    generic_mat: Shader,
     fire_mat: Shader,
     air_smoke_mat: Shader,
     smoke_mat: Shader,
@@ -603,6 +676,8 @@ pub struct Renderer {
     field5: Option<(RenderTarget, u32, u32)>,
     /// Sixth field: red = gunpowder, green = TNT, blue = pumps, alpha = pump (not vacuum).
     field6: Option<(RenderTarget, u32, u32)>,
+    /// Scratch field for the newer materials, one at a time (see `GENERIC`).
+    field7: Option<(RenderTarget, u32, u32)>,
     /// Fire field: red = flame, green = flame weighted by its heat.
     /// The air field uploaded as a texture each frame (red flame, green smoke, blue heat).
     air_tex: Option<(Texture2D, Image)>,
@@ -793,6 +868,17 @@ impl Renderer {
             oil_mat: material(&format!("{COMMON}{OIL_FRAG}"), over, uniforms(), &[]),
             ash_mat: material(&format!("{COMMON}{ASH_FRAG}"), over, uniforms(), &["Detail"]),
             blast_mat: material(&format!("{COMMON}{BLAST_FRAG}"), over, uniforms(), &["Detail"]),
+            generic_mat: material(
+                &format!("{COMMON}{GENERIC_FRAG}"),
+                over,
+                {
+                    let mut u = uniforms();
+                    u.push(UniformDesc::new("base", UniformType::Float3));
+                    u.push(UniformDesc::new("kind", UniformType::Float1));
+                    u
+                },
+                &["Detail"],
+            ),
             fire_mat: material(&format!("{COMMON}{FLAME_FRAG}"), glow_blend, uniforms(), &[]),
             air_smoke_mat: material(&format!("{COMMON}{AIR_SMOKE_FRAG}"), over, uniforms(), &[]),
             smoke_mat: material(&format!("{COMMON}{SMOKE_FRAG}"), over, uniforms(), &[]),
@@ -804,6 +890,7 @@ impl Renderer {
             field4: None,
             field5: None,
             field6: None,
+            field7: None,
             air_tex: None,
             detail: None,
             style: Style::Smooth,
@@ -883,12 +970,41 @@ impl Renderer {
         set_camera(&world_cam(&rt));
         clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
         gl_use_material(&self.splat_mat);
+        // In a looped world a particle near an edge is also drawn where it shows on the far
+        // side, so nothing looks cut off at the join.
+        let looped = world.params.edges == crate::sim::Edges::Loop;
+        let (ww, wh) = (world.width, world.height);
+        let images = move |p: Vec2, reach: f32| -> ([Vec2; 4], usize) {
+            let mut out = [p; 4];
+            if !looped {
+                return (out, 1);
+            }
+            let dx = if p.x < reach { ww } else if p.x > ww - reach { -ww } else { 0.0 };
+            let dy = if p.y < reach { wh } else if p.y > wh - reach { -wh } else { 0.0 };
+            let mut n = 1;
+            if dx != 0.0 {
+                out[n] = p + vec2(dx, 0.0);
+                n += 1;
+            }
+            if dy != 0.0 {
+                out[n] = p + vec2(0.0, dy);
+                n += 1;
+            }
+            if dx != 0.0 && dy != 0.0 {
+                out[n] = p + vec2(dx, dy);
+                n += 1;
+            }
+            (out, n)
+        };
         let stamp = |size: f32, color: Color, p: Vec2| {
             let s = size * DIAMETER;
-            draw_texture_ex(&self.splat, p.x - s * 0.5, p.y - s * 0.5, color, DrawTextureParams {
-                dest_size: Some(vec2(s, s)),
-                ..Default::default()
-            });
+            let (at, n) = images(p, s * 0.5);
+            for q in &at[..n] {
+                draw_texture_ex(&self.splat, q.x - s * 0.5, q.y - s * 0.5, color, DrawTextureParams {
+                    dest_size: Some(vec2(s, s)),
+                    ..Default::default()
+                });
+            }
         };
         let k = SPLAT_INTENSITY;
         for i in 0..world.len() {
@@ -1013,31 +1129,55 @@ impl Renderer {
         let ds = DETAIL_SIZE * DIAMETER;
         // Wood stamps long streaks along its grain instead, so the grain shows and turns with it.
         let grain = if world.mat.contains(&Material::Wood) { world.grain_dirs() } else { Vec::new() };
+        // Metal stamps short brushed streaks, turned as its piece has turned (and bent).
+        let metal = |m: Material| matches!(m, Material::Iron | Material::Steel | Material::Copper | Material::Tin | Material::Bronze);
+        let turns = if world.mat.iter().any(|&m| metal(m)) { world.turns() } else { Vec::new() };
         for i in 0..world.len() {
+            if metal(world.mat[i]) {
+                let p = world.pos[i];
+                let t = world.tint[i];
+                let angle = turns.get(i).copied().unwrap_or(0.0);
+                let (gw, gh) = (ds * 2.6, ds * 0.8);
+                let (at, n) = images(vec2(p.x, p.y), gw * 0.5);
+                for q in &at[..n] {
+                    draw_texture_ex(&self.grain, q.x - gw * 0.5, q.y - gh * 0.5, Color::new(1.0, 0.15 + 0.85 * t, 1.0, 1.0), DrawTextureParams {
+                        dest_size: Some(vec2(gw, gh)),
+                        rotation: angle,
+                        ..Default::default()
+                    });
+                }
+                continue;
+            }
             if world.mat[i] == Material::Wood {
                 let p = world.pos[i];
                 let t = world.tint[i];
                 let g = grain.get(i).copied().unwrap_or(Vec2::ZERO);
                 let angle = if g == Vec2::ZERO { 0.0 } else { g.y.atan2(g.x) };
                 let (gw, gh) = (ds * 2.2, ds * 0.9);
-                draw_texture_ex(&self.grain, p.x - gw * 0.5, p.y - gh * 0.5, Color::new(1.0, 0.15 + 0.85 * t, 1.0, 1.0), DrawTextureParams {
-                    dest_size: Some(vec2(gw, gh)),
-                    rotation: angle,
-                    ..Default::default()
-                });
+                let (at, n) = images(vec2(p.x, p.y), gw * 0.5);
+                for q in &at[..n] {
+                    draw_texture_ex(&self.grain, q.x - gw * 0.5, q.y - gh * 0.5, Color::new(1.0, 0.15 + 0.85 * t, 1.0, 1.0), DrawTextureParams {
+                        dest_size: Some(vec2(gw, gh)),
+                        rotation: angle,
+                        ..Default::default()
+                    });
+                }
                 continue;
             }
             let sandy = world.mat[i] == Material::Glass && world.wear(i) > 0.0;
-            if !matches!(world.mat[i], Material::Sand | Material::Stone | Material::Ash | Material::Gunpowder) && !snow[i] && !sandy {
+            if !matches!(world.mat[i], Material::Sand | Material::Stone | Material::Ash | Material::Gunpowder | Material::Rust | Material::Fabric | Material::Wax) && !snow[i] && !sandy {
                 continue;
             }
             let p = world.pos[i];
             let t = world.tint[i];
-            draw_texture_ex(&self.speckle, p.x - ds * 0.5, p.y - ds * 0.5, Color::new(1.0, 0.15 + 0.85 * t, 1.0, 1.0), DrawTextureParams {
-                dest_size: Some(vec2(ds, ds)),
-                rotation: t * std::f32::consts::TAU * 7.0,
-                ..Default::default()
-            });
+            let (at, n) = images(vec2(p.x, p.y), ds * 0.5);
+            for q in &at[..n] {
+                draw_texture_ex(&self.speckle, q.x - ds * 0.5, q.y - ds * 0.5, Color::new(1.0, 0.15 + 0.85 * t, 1.0, 1.0), DrawTextureParams {
+                    dest_size: Some(vec2(ds, ds)),
+                    rotation: t * std::f32::consts::TAU * 7.0,
+                    ..Default::default()
+                });
+            }
         }
         gl_use_default_material();
         set_default_camera();
@@ -1072,6 +1212,46 @@ impl Renderer {
         composite(&self.wood_mat, &rt5);
         self.blast_mat.set_texture("Detail", detail.texture.clone());
         composite(&self.blast_mat, &rt6);
+        // The newer materials, one pass each, through a scratch field.
+        let rt7 = ensure_target(&mut self.field7, fw, fh);
+        for &(m, kind, size) in GENERIC.iter() {
+            if !world.mat.contains(&m) {
+                continue;
+            }
+            set_camera(&world_cam(&rt7));
+            clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+            gl_use_material(&self.splat_mat);
+            for i in 0..world.len() {
+                if world.mat[i] == m {
+                    stamp(size, Color::new(k, 0.0, 0.0, 0.0), vec2(world.pos[i].x, world.pos[i].y));
+                }
+            }
+            gl_use_default_material();
+            set_default_camera();
+            let [mut r, mut g, mut b] = crate::scene::color(m, 0.5, 0.0, m.spawn_temp());
+            if kind > 5.5 {
+                // Molten metal: towards a white-hot orange, by how hot it melts (tin, melting
+                // at a low heat, stays silvery).
+                let t = glow(m.spawn_temp()).sqrt();
+                r += (1.0 - r) * t;
+                g += (0.72 - g) * t;
+                b += (0.38 - b) * t;
+            }
+            self.generic_mat.set_uniform("base", vec3(r, g, b));
+            self.generic_mat.set_uniform("kind", kind);
+            self.generic_mat.set_texture("Detail", detail.texture.clone());
+            composite(&self.generic_mat, &rt7);
+        }
+        // String as a cord along its links.
+        if world.mat.contains(&Material::String) {
+            let [r, g, b] = crate::scene::color(Material::String, 0.3, 0.0, 20.0);
+            let col = Color::new(r * 0.85, g * 0.85, b * 0.85, 1.0);
+            for (a, b) in world.link_segments() {
+                if a.distance(b) < 2.0 * DIAMETER {
+                    draw_line(ox + a.x * scale, oy + a.y * scale, ox + b.x * scale, oy + b.y * scale, (0.5 * DIAMETER * scale).max(1.0), col);
+                }
+            }
+        }
         self.snow_mat.set_texture("Detail", detail.texture.clone());
         composite(&self.snow_mat, &rt3);
         composite(&self.ice_mat, &rt2);
@@ -1132,6 +1312,10 @@ fn draw_stress(world: &World, ox: f32, oy: f32, scale: f32) {
         let k = load.abs().min(1.0).sqrt();
         let (r, g, bl) = if load >= 0.0 { (1.0, 0.25 + 0.5 * (1.0 - k), 0.2) } else { (0.25, 0.55 + 0.3 * (1.0 - k), 1.0) };
         let (pa, pb) = (world.pos[a], world.pos[b]);
+        // (A bond across the join of a looped world would be drawn right across it.)
+        if pa.distance(pb) > 4.0 * DIAMETER {
+            continue;
+        }
         draw_line(
             ox + pa.x * scale,
             oy + pa.y * scale,

@@ -27,6 +27,43 @@
 //! paths. Pieces that break off are bodies of their own: each particle keeps its rest-shape
 //! position, so any subset of a body is still a valid rigid shape.
 
+/// A metal bond stretched this far past its (bent) length in one go tears whatever its
+/// ductility: pulled apart, not bent.
+const METAL_WRENCH: f32 = 1.0;
+/// Cold metal pushed further out of its place in its piece's rigid fit than its `plastic`
+/// (less when hot) moves its place in the rest shape by this share of the excess per round,
+/// so a knock dents it and a drag bends it, and it keeps the shape.
+const PLASTIC_FLOW: f32 = 0.5;
+/// Metal is held in shape by a blend of two fits: its whole piece's rigid fit, and the fit of
+/// each particle's own small cluster (itself and what it is bonded to), which only keeps the
+/// shape locally, so the piece can flex. How much the rigid fit counts: `W_COLD` for cold
+/// metal, down to `W_HOT` near its melting point (hot metal is floppy).
+const W_COLD: f32 = 0.4;
+const W_HOT: f32 = 0.0;
+/// A metal bond strained (stretched or squeezed) past this share of its length yields: it
+/// takes on `FLOW` of the excess as its new length each frame, and the piece's rest shape is
+/// relaxed to the new lengths, so the piece keeps the bend. Hot metal yields sooner (the
+/// strain scales with `metal_strength_at`).
+const YIELD_STRAIN: f32 = 0.02;
+const FLOW: f32 = 1.0;
+/// Passes relaxing a yielded piece's rest shape to its bonds' new lengths.
+const RESHAPE_PASSES: usize = 12;
+
+/// How much a metal particle at `temp` holds to its piece's rigid shape (see `W_COLD`).
+fn metal_rigidity(props: &crate::sim::MaterialProps, temp: f32) -> f32 {
+    W_HOT + (W_COLD - W_HOT) * metal_strength_at(props, temp)
+}
+
+
+/// How much of its cold strength a metal keeps at `temp`: all of it when cold, falling away
+/// towards its melting point, so hot metal bends easily (red-hot steel sags under its own
+/// weight; just below melting it barely holds its shape).
+fn metal_strength_at(props: &crate::sim::MaterialProps, temp: f32) -> f32 {
+    let melt = props.melt.map_or(1500.0, |m| m.at);
+    let x = ((temp - 20.0) / (melt - 20.0)).clamp(0.0, 1.0);
+    ((1.0 - x) * (1.0 - x)).max(0.02)
+}
+
 use crate::sim::{DIAMETER, MAX_NEIGHBORS, Material, RADIUS, SharedSlice, World};
 use glam::Vec2;
 use rayon::prelude::*;
@@ -102,6 +139,8 @@ pub struct Bond {
     pub a: u32,
     pub b: u32,
     pub rest: f32,
+    /// Metal: the length it has been bent to (it starts at `rest`; see `solve_stress`).
+    pub len: f32,
     /// This bond's strength relative to the material's (0.7..1.3).
     pub strength: f32,
     /// Load as a fraction of what breaks it: positive = tension, negative = compression.
@@ -118,7 +157,8 @@ impl Bond {
         h = h.wrapping_mul(0x2C1B_3C6D);
         h ^= h >> 12;
         let r = (h & 0xFFFF) as f32 / 65535.0;
-        Bond { a: a as u32, b: b as u32, rest: rest.max(0.5 * DIAMETER), strength: 0.7 + 0.6 * r, stress: 0.0, along: false }
+        let rest = rest.max(0.5 * DIAMETER);
+        Bond { a: a as u32, b: b as u32, rest, len: rest, strength: 0.7 + 0.6 * r, stress: 0.0, along: false }
     }
 }
 
@@ -185,6 +225,7 @@ impl World {
             b.b = c;
             true
         });
+        self.remap_links(new_index);
         self.rebase.retain_mut(|i| {
             let n = new_index[*i as usize];
             *i = n;
@@ -197,6 +238,7 @@ impl World {
     /// particle of the same material they touch, old or new. Used when ice, stone or glass
     /// is painted.
     pub fn bond_new(&mut self, first: usize) {
+        let sp = self.space();
         self.grid.build(&self.pos);
         self.grid_valid = true;
         let r2 = BOND_RANGE * BOND_RANGE;
@@ -212,7 +254,7 @@ impl World {
                 if j == i || self.mat[j] != m || (j >= first && j < i) {
                     return;
                 }
-                let d2 = pi.distance_squared(self.pos[j]);
+                let d2 = sp.d(pi - self.pos[j]).length_squared();
                 if d2 < r2 {
                     fresh.push(Bond::new(i, j, d2.sqrt()));
                 }
@@ -230,9 +272,10 @@ impl World {
     /// it are weak, so cracks open between the fibres and run along the grain: wood splits and
     /// splinters into long pieces instead of cracking into chunks like stone.
     fn apply_grain(&self, first: usize, fresh: &mut [Bond]) {
+        let sp = self.space();
         for m in Material::ALL {
             let Some((along, across)) = m.props().grain else { continue };
-            let pts: Vec<Vec2> = (first..self.len()).filter(|&i| self.mat[i] == m).map(|i| self.pos[i]).collect();
+            let pts: Vec<Vec2> = (first..self.len()).filter(|&i| self.mat[i] == m).map(|i| self.pos[first] + sp.d(self.pos[i] - self.pos[first])).collect();
             if pts.is_empty() {
                 continue;
             }
@@ -241,7 +284,7 @@ impl World {
                 if self.mat[b.a as usize] != m {
                     continue;
                 }
-                let d = (self.pos[b.b as usize] - self.pos[b.a as usize]).normalize_or_zero();
+                let d = sp.d(self.pos[b.b as usize] - self.pos[b.a as usize]).normalize_or_zero();
                 b.along = d.dot(axis).abs() > GRAIN_COS;
                 b.strength *= if b.along { along } else { across };
             }
@@ -252,6 +295,7 @@ impl World {
     /// stone, molten glass to glass) to the same solid around them, using the current
     /// neighbour lists. `frozen` must be sorted.
     pub(crate) fn bond_set(&mut self, frozen: &[usize]) {
+        let sp = self.space();
         let r2 = BOND_RANGE * BOND_RANGE;
         let mut is_new = vec![false; self.len()];
         for &i in frozen {
@@ -264,7 +308,7 @@ impl World {
                 if self.mat[j] != self.mat[i] || (is_new[j] && j < i) {
                     continue;
                 }
-                let d2 = self.pos[i].distance_squared(self.pos[j]);
+                let d2 = sp.d(self.pos[i] - self.pos[j]).length_squared();
                 if d2 < r2 {
                     self.bonds.push(Bond::new(i, j, d2.sqrt()));
                 }
@@ -327,6 +371,7 @@ impl World {
     /// crack cut loose) re-freezes quickly. Once there, a particle bonds to the solid ice
     /// and ready snow it touches. Runs once per frame on the last substep's neighbour lists.
     pub(crate) fn sinter_snow(&mut self, dt: f32) {
+        let sp = self.space();
         let n = self.len();
         if n == 0 || self.neighbor_count.len() != n || self.progress.len() != n || self.bodies.body_of.len() != n {
             return;
@@ -351,7 +396,7 @@ impl World {
             let (mut touching, mut solid) = (0u32, 0u32);
             for &j in &nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize] {
                 let j = j as usize;
-                if mat[j] == Material::Ice && pos[i].distance_squared(pos[j]) < touch2 {
+                if mat[j] == Material::Ice && sp.d(pos[i] - pos[j]).length_squared() < touch2 {
                     touching += 1;
                     if !bodies.is_loose(j, Material::Ice) {
                         solid += 1;
@@ -385,7 +430,7 @@ impl World {
             let list = &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize];
             for &j in list {
                 let j = j as usize;
-                if self.mat[j] != Material::Ice || self.pos[i].distance_squared(self.pos[j]) >= bond2 {
+                if self.mat[j] != Material::Ice || sp.d(self.pos[i] - self.pos[j]).length_squared() >= bond2 {
                     continue;
                 }
                 let j_ready = self.progress[j] >= 1.0;
@@ -397,7 +442,7 @@ impl World {
                 if pairs.binary_search(&(i.min(j) as u32, i.max(j) as u32)).is_ok() {
                     continue;
                 }
-                fresh.push(Bond::new(i, j, self.pos[i].distance(self.pos[j])));
+                fresh.push(Bond::new(i, j, sp.d(self.pos[i] - self.pos[j]).length()));
             }
         }
         if fresh.is_empty() {
@@ -416,6 +461,7 @@ impl World {
     /// molten glass set in patches here and there; without welding, patches that grew into
     /// each other stayed separate pieces with a seam (drawn as a crack) between them.
     pub(crate) fn weld_hot(&mut self) {
+        let sp = self.space();
         let n = self.len();
         if n == 0 || self.neighbor_count.len() != n {
             return;
@@ -438,7 +484,7 @@ impl World {
                         if j >= n || self.mat[j] != self.mat[i] || (j < i && soft(j)) {
                             continue;
                         }
-                        let d2 = self.pos[i].distance_squared(self.pos[j]);
+                        let d2 = sp.d(self.pos[i] - self.pos[j]).length_squared();
                         if d2 < r2 && pairs.binary_search(&(i.min(j) as u32, i.max(j) as u32)).is_err() {
                             out.push((i, j, d2.sqrt()));
                         }
@@ -466,6 +512,7 @@ impl World {
     /// left alone: the first drops of molten glass to set have no glass to bond to yet, and
     /// the glass that sets next to them bonds them in.
     pub(crate) fn wear_loose(&mut self, dt: f32) {
+        let sp = self.space();
         let n = self.len();
         if n == 0 || self.neighbor_count.len() != n || self.bodies.body_of.len() != n || self.progress.len() != n {
             return;
@@ -493,7 +540,7 @@ impl World {
             let (mut fastest, mut setting) = (-1.0f32, false);
             for &j in &nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize] {
                 let j = j as usize;
-                if pos[i].distance_squared(pos[j]) < touch2 {
+                if sp.d(pos[i] - pos[j]).length_squared() < touch2 {
                     fastest = fastest.max((vel[i] - vel[j]).length());
                     setting |= mat[j].props().freeze.is_some_and(|f| f.to == m);
                 }
@@ -528,6 +575,7 @@ impl World {
     /// Loose bits tumbling in the flow wear twice as fast and become the material's
     /// `erodes_to` (sand), which the water carries on.
     pub(crate) fn erode(&mut self, dt: f32) {
+        let sp = self.space();
         let n = self.len();
         if n == 0 || self.neighbor_count.len() != n || self.bodies.body_of.len() != n || self.progress.len() != n {
             return;
@@ -546,7 +594,7 @@ impl World {
             let flow = nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize]
                 .iter()
                 .map(|&j| j as usize)
-                .filter(|&j| mat[j].is_fluid() && pos[i].distance_squared(pos[j]) < wet2)
+                .filter(|&j| mat[j].is_fluid() && sp.d(pos[i] - pos[j]).length_squared() < wet2)
                 .map(|j| (vel[j] - vel[i]).length())
                 .fold(0.0f32, f32::max);
             let rub = flow - ERODE_TRICKLE;
@@ -599,6 +647,7 @@ impl World {
             let (ma, mb) = (mat[b.a as usize], mat[b.b as usize]);
             ma == mb && ma.is_bondable()
         });
+        self.drop_stale_links();
         self.bodies_dirty = true;
     }
 
@@ -606,6 +655,7 @@ impl World {
     /// particles take their current shape as the new rest shape; bodies that only split keep
     /// their rest shapes.
     pub(crate) fn rebuild_bodies(&mut self) {
+        let sp = self.space();
         let n = self.len();
         let mut parent: Vec<u32> = (0..n as u32).collect();
         let mut bonded = vec![false; n];
@@ -679,8 +729,10 @@ impl World {
         }
         for (k, &(s, e)) in ranges.iter().enumerate() {
             if rebase_body[k] {
+                // (Taken whole, across the join of a looped world.)
+                let o = self.pos[members[s as usize] as usize];
                 for &i in &members[s as usize..e as usize] {
-                    self.rest[i as usize] = self.pos[i as usize];
+                    self.rest[i as usize] = o + sp.d(self.pos[i as usize] - o);
                 }
             }
         }
@@ -694,19 +746,34 @@ impl World {
     /// by more than `ice_strength` of their rest length. Normal breaking is stress-based (see
     /// `solve_stress`). Returns true if any broke.
     pub(crate) fn break_bonds(&mut self) -> bool {
+        let sp = self.space();
         let limit = self.params.ice_strength;
-        let pos = &self.pos;
+        let (pos, rest, mat) = (&self.pos, &self.rest, &self.mat);
         let broken: Vec<bool> = self
             .bonds
             .par_iter()
             .with_min_len(4096)
             .map(|b| {
-                let d = pos[b.a as usize].distance(pos[b.b as usize]);
+                let d = sp.d(pos[b.a as usize] - pos[b.b as usize]).length();
+                let props = mat[b.a as usize].props();
+                if props.ductility > 0.0 {
+                    // Metal gives rather than snapping when knocked out of shape: it tears only
+                    // once bent further than it can take, or wrenched apart outright.
+                    let r0 = (rest[b.a as usize] - rest[b.b as usize]).length().max(0.5);
+                    let bent = (b.len / b.rest - 1.0).abs();
+                    return bent > props.ductility || (d - r0) / r0 > METAL_WRENCH;
+                }
                 ((d - b.rest) / b.rest).abs() > limit
             })
             .collect();
         if !broken.iter().any(|&x| x) {
             return false;
+        }
+        if self.sound.listening() {
+            let snapped: Vec<(usize, usize)> = self.bonds.iter().zip(&broken).filter(|(_, x)| **x).map(|(b, _)| (b.a as usize, b.b as usize)).collect();
+            for (a, b) in snapped {
+                self.snap_sound(a, b);
+            }
         }
         let mut k = broken.iter();
         self.bonds.retain(|_| !*k.next().unwrap());
@@ -739,8 +806,8 @@ impl World {
     /// counted as force (a beam set down on two pillars read as ten times its weight).
     /// Called after `rigidify_velocities`, before friction.
     pub(crate) fn commit_outside_push(&mut self, h: f32) {
-        let gravity = self.params.gravity;
-        let (members, vel, v_start, mat) = (&self.bodies.members, &self.vel, &self.v_start, &self.mat);
+        let sp = self.space();
+        let (members, vel, v_start, mat, pos) = (&self.bodies.members, &self.vel, &self.v_start, &self.mat, &self.pos);
         let wind = &self.wind;
         let push = &self.sub_push;
         let outside = SharedSlice::new(&mut self.outside);
@@ -750,17 +817,18 @@ impl World {
                 return;
             }
             // A body is all one material (bonds only join equals).
-            let g = gravity * mat[m[0] as usize].props().gravity_scale;
-            let (mut dv, mut raw, mut air) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO);
+            let scale = mat[m[0] as usize].props().gravity_scale;
+            let (mut dv, mut raw, mut air, mut g) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, Vec2::ZERO);
             for &i in m {
                 let i = i as usize;
+                g += sp.gravity_at(pos[i]) * scale;
                 dv += vel[i] - v_start[i];
                 raw += push[i];
                 air += wind.get(i).map_or(Vec2::ZERO, |w| w.push);
             }
             // Total outside displacement the momentum change calls for, in push units (less
             // gravity and the air's pressure, which are counted as forces of their own).
-            let wanted = dv * h - (g * m.len() as f32 + air) * (h * h);
+            let wanted = dv * h - (g + air) * (h * h);
             let r2 = raw.length_squared();
             let scale = if r2 > 1e-12 { (wanted.dot(raw) / r2).clamp(0.0, 1.0) } else { 0.0 };
             for &i in m {
@@ -781,30 +849,72 @@ impl World {
     /// shape every substep, made bodies bounce). The pushes back are the floor holding the
     /// body up, so they are recorded as outside pushes for the stress solve.
     pub(crate) fn match_shapes(&mut self) {
+        let sp = self.space();
         let stiffness = self.params.ice_stiffness;
         let rounds = self.params.box_fit_rounds.max(1);
-        let (members, rest) = (&self.bodies.members, &self.rest);
-        let lo = Vec2::splat(RADIUS);
-        let hi = Vec2::new(self.width, self.height) - lo;
+        let members = &self.bodies.members;
+        let (mat, temp, bonds, local) = (&self.mat, &self.temp, &self.bonds, &self.bodies.local);
+        let bond_order = &self.bodies.bond_order;
+        let (lo, hi) = sp.inner(RADIUS);
+        let rest = SharedSlice::new(&mut self.rest);
         let pos = SharedSlice::new(&mut self.pos);
         let outside = SharedSlice::new(&mut self.sub_push);
         // The box holding a body up also gives it friction (see `apply_friction`).
         let wall_push = SharedSlice::new(&mut self.wall_push);
-        self.bodies.ranges.par_iter().for_each(|&(s, e)| {
+        self.bodies.ranges.par_iter().zip(self.bodies.bond_ranges.par_iter()).for_each(|(&(s, e), &(bs, be))| {
             let m = &members[s as usize..e as usize];
             if m.len() < 2 {
                 return;
             }
+            // Metal: each particle's cluster (itself and what it is bonded to, by place in the
+            // body), and how much the whole piece's rigid fit counts for it.
+            let props = mat[m[0] as usize].props();
+            let ductile = props.ductility > 0.0;
+            // Clusters as flat lists: cluster k is `cl[start[k]..start[k + 1]]`.
+            let (start, cl, rigid): (Vec<u32>, Vec<u32>, Vec<f32>) = if ductile {
+                let order = &bond_order[bs as usize..be as usize];
+                let ends = |k: u32| {
+                    let b = &bonds[k as usize];
+                    (local[b.a as usize], local[b.b as usize])
+                };
+                let mut count = vec![1u32; m.len() + 1];
+                for &k in order {
+                    let (la, lb) = ends(k);
+                    count[la as usize] += 1;
+                    count[lb as usize] += 1;
+                }
+                let mut start = vec![0u32; m.len() + 1];
+                for k in 0..m.len() {
+                    start[k + 1] = start[k] + count[k];
+                }
+                let mut fill: Vec<u32> = start[..m.len()].to_vec();
+                let mut cl = vec![0u32; start[m.len()] as usize];
+                for k in 0..m.len() {
+                    cl[fill[k] as usize] = k as u32;
+                    fill[k] += 1;
+                }
+                for &k in order {
+                    let (la, lb) = ends(k);
+                    cl[fill[la as usize] as usize] = lb;
+                    fill[la as usize] += 1;
+                    cl[fill[lb as usize] as usize] = la;
+                    fill[lb as usize] += 1;
+                }
+                (start, cl, m.iter().map(|&i| metal_rigidity(props, temp[i as usize])).collect())
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
+            let mut local_goal = vec![Vec2::ZERO; if ductile { m.len() } else { 0 }];
             for _ in 0..rounds {
                 // Centres are averaged relative to the body's first particle, in f64: summing
                 // raw world positions of a large body in f32 loses about as much precision as
                 // one substep of falling, which held long bodies in mid-air.
                 // SAFETY: bodies are disjoint sets of particles, so each task owns its own.
-                let (o, o0) = (unsafe { pos.get(m[0] as usize) }, rest[m[0] as usize]);
+                let (o, o0) = (unsafe { pos.get(m[0] as usize) }, unsafe { rest.get(m[0] as usize) });
                 let (mut sx, mut sy, mut rx, mut ry) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
                 for &i in m {
-                    let p = unsafe { pos.get(i as usize) } - o;
-                    let q = rest[i as usize] - o0;
+                    let p = sp.d(unsafe { pos.get(i as usize) } - o);
+                    let q = unsafe { rest.get(i as usize) } - o0;
                     sx += p.x as f64;
                     sy += p.y as f64;
                     rx += q.x as f64;
@@ -816,16 +926,60 @@ impl World {
                 // Best-fit rotation: maximise sum p . (R q) over the body.
                 let (mut dot, mut cross) = (0.0f64, 0.0f64);
                 for &i in m {
-                    let p = unsafe { pos.get(i as usize) } - c;
-                    let q = rest[i as usize] - c0;
+                    let p = sp.d(unsafe { pos.get(i as usize) } - c);
+                    let q = unsafe { rest.get(i as usize) } - c0;
                     dot += (p.x * q.x + p.y * q.y) as f64;
                     cross += (p.y * q.x - p.x * q.y) as f64;
                 }
                 let (sin, cos) = (cross.atan2(dot) as f32).sin_cos();
+                // Metal: every cluster's own best fit, all from the same positions.
+                if ductile {
+                    for k in 0..m.len() {
+                        let cl = &cl[start[k] as usize..start[k + 1] as usize];
+                        // Relative to the cluster's own particle (for wrapping and precision).
+                        let o = unsafe { pos.get(m[k] as usize) };
+                        let o0 = unsafe { rest.get(m[k] as usize) };
+                        let (mut cp, mut cq) = (Vec2::ZERO, Vec2::ZERO);
+                        for &l in cl {
+                            let j = m[l as usize] as usize;
+                            cp += sp.d(unsafe { pos.get(j) } - o);
+                            cq += unsafe { rest.get(j) } - o0;
+                        }
+                        let inv = 1.0 / cl.len() as f32;
+                        let (cp, cq) = (cp * inv, cq * inv);
+                        let (mut d, mut x) = (0.0f32, 0.0f32);
+                        for &l in cl {
+                            let j = m[l as usize] as usize;
+                            let p = sp.d(unsafe { pos.get(j) } - o) - cp;
+                            let q = unsafe { rest.get(j) } - o0 - cq;
+                            d += p.x * q.x + p.y * q.y;
+                            x += p.y * q.x - p.x * q.y;
+                        }
+                        let (ls, lc) = x.atan2(d).sin_cos();
+                        let q = -cq;
+                        local_goal[k] = o + cp + Vec2::new(lc * q.x - ls * q.y, ls * q.x + lc * q.y);
+                    }
+                }
                 let mut pushed = false;
-                for &i in m {
-                    let q = rest[i as usize] - c0;
-                    let goal = c + Vec2::new(cos * q.x - sin * q.y, sin * q.x + cos * q.y);
+                for (k, &i) in m.iter().enumerate() {
+                    let q = unsafe { rest.get(i as usize) } - c0;
+                    let mut goal = c + Vec2::new(cos * q.x - sin * q.y, sin * q.x + cos * q.y);
+                    if ductile {
+                        // Pushed well out of its place: the dent or bend is kept.
+                        let give_at = props.plastic * metal_strength_at(props, temp[i as usize]);
+                        let dev = sp.d(unsafe { pos.get(i as usize) } - goal);
+                        let l = dev.length();
+                        if l > give_at {
+                            let give = dev * ((1.0 - give_at / l) * PLASTIC_FLOW);
+                            // Into the rest shape's frame (the inverse of the fit's rotation).
+                            let back = Vec2::new(cos * give.x + sin * give.y, -sin * give.x + cos * give.y);
+                            // SAFETY: bodies are disjoint sets of particles.
+                            unsafe { rest.set(i as usize, rest.get(i as usize) + back) };
+                            goal += give;
+                        }
+                        let w = rigid[k];
+                        goal = local_goal[k] + sp.d(goal - local_goal[k]) * w;
+                    }
                     let inside = goal.clamp(lo, hi);
                     // SAFETY: as above.
                     unsafe {
@@ -835,7 +989,7 @@ impl World {
                             wall_push.set(i as usize, wall_push.get(i as usize) + (inside - goal).abs());
                         }
                         let x = pos.get(i as usize);
-                        pos.set(i as usize, x + (inside - x) * stiffness);
+                        pos.set(i as usize, x + sp.d(inside - x) * stiffness);
                     }
                 }
                 if !pushed {
@@ -854,11 +1008,12 @@ impl World {
     /// of the floor would otherwise turn into a bounce; this way a body landing tilted pivots
     /// down onto the floor. Speed away from the wall that it already had (a fling) is kept.
     pub(crate) fn rigidify_velocities(&mut self, h: f32) {
+        let sp = self.space();
         let (members, pos, prev, free) = (&self.bodies.members, &self.pos, &self.prev, &self.free);
         let (mat, body_of, ranges) = (&self.mat, &self.bodies.body_of, &self.bodies.ranges);
+        let temp = &self.temp;
         let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
-        let lo = Vec2::splat(RADIUS) + Vec2::splat(0.05);
-        let hi = Vec2::new(self.width, self.height) - lo;
+        let (lo, hi) = sp.inner(RADIUS + 0.05);
         let inv_h = 1.0 / h;
         let vel = SharedSlice::new(&mut self.vel);
         self.bodies.ranges.par_iter().for_each(|&(s, e)| {
@@ -871,7 +1026,7 @@ impl World {
             let o = pos[m[0] as usize];
             let (mut c, mut v) = (Vec2::ZERO, Vec2::ZERO);
             for &i in m {
-                c += pos[i as usize] - o;
+                c += sp.d(pos[i as usize] - o);
                 // SAFETY: bodies are disjoint sets of particles, so each task owns its own.
                 v += unsafe { vel.get(i as usize) };
             }
@@ -879,7 +1034,7 @@ impl World {
             v *= inv;
             let (mut spin, mut inertia) = (0.0f32, 0.0f32);
             for &i in m {
-                let r = pos[i as usize] - c;
+                let r = sp.d(pos[i as usize] - c);
                 let u = unsafe { vel.get(i as usize) } - v;
                 spin += r.x * u.y - r.y * u.x;
                 inertia += r.length_squared();
@@ -916,7 +1071,7 @@ impl World {
                     if body_of[j] == body || mat[j].is_fluid() || mat[j].is_gas() {
                         continue;
                     }
-                    let d = p - pos[j];
+                    let d = sp.d(p - pos[j]);
                     let dist = d.length();
                     if dist < 1e-6 || dist > DIAMETER * 1.02 {
                         continue;
@@ -947,7 +1102,7 @@ impl World {
                 let mut acc = vec![0.0f32; contacts.len()];
                 for _ in 0..8 {
                     for (k, &(i, n, other, inv_other)) in contacts.iter().enumerate() {
-                        let r = pos[i] - c;
+                        let r = sp.d(pos[i] - c);
                         let vn = (v + Vec2::new(-w * r.y, w * r.x) - other).dot(n);
                         let rn = r.x * n.y - r.y * n.x;
                         let total = (acc[k] - vn / (1.0 / mass + rn * rn / inertia + inv_other * unit)).min(0.0);
@@ -958,10 +1113,92 @@ impl World {
                     }
                 }
             }
+            // Metal flexes: only part of its motion is made rigid (see `metal_rigidity`).
+            let props = mat[m[0] as usize].props();
+            let ductile = props.ductility > 0.0;
             for &i in m {
-                let r = pos[i as usize] - c;
+                let r = sp.d(pos[i as usize] - c);
+                let rigid_v = v + Vec2::new(-w * r.y, w * r.x);
                 // SAFETY: as above.
-                unsafe { vel.set(i as usize, v + Vec2::new(-w * r.y, w * r.x)) };
+                unsafe {
+                    if ductile {
+                        let k = metal_rigidity(props, temp[i as usize]);
+                        let own = vel.get(i as usize);
+                        vel.set(i as usize, own + (rigid_v - own) * k);
+                    } else {
+                        vel.set(i as usize, rigid_v);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Metal yields: every bond strained past the metal's yield (less when hot) takes on part
+    /// of its new length (`reshape` false: every substep, cheap). Once a frame (`reshape`
+    /// true) a piece whose bonds changed has its rest shape relaxed to their lengths, so it
+    /// keeps the dent or the bend, and every bond's length is then taken from the rest shape
+    /// again (which also picks up dents from `match_shapes`).
+    pub(crate) fn yield_metal(&mut self, reshape: bool) {
+        let sp = self.space();
+        let (members, bond_order, mat, temp, pos) = (&self.bodies.members, &self.bodies.bond_order, &self.mat, &self.temp, &self.pos);
+        if !members.iter().any(|&i| mat[i as usize].props().ductility > 0.0) {
+            return;
+        }
+        let bonds = SharedSlice::new(&mut self.bonds);
+        let rest = SharedSlice::new(&mut self.rest);
+        self.bodies.ranges.par_iter().zip(self.bodies.bond_ranges.par_iter()).for_each(|(&(s, e), &(bs, be))| {
+            let m = &members[s as usize..e as usize];
+            if m.len() < 2 {
+                return;
+            }
+            let props = mat[m[0] as usize].props();
+            if props.ductility <= 0.0 {
+                return;
+            }
+            let order = &bond_order[bs as usize..be as usize];
+            // SAFETY (all below): bonds and particles are grouped by body, one task each.
+            let rest_len = |b: &Bond| unsafe { (rest.get(b.b as usize) - rest.get(b.a as usize)).length() }.max(1e-3);
+            if !reshape {
+                for &k in order {
+                    let mut b = unsafe { bonds.get(k as usize) };
+                    let (a, c) = (b.a as usize, b.b as usize);
+                    let now = sp.d(pos[c] - pos[a]).length();
+                    let strain = (now - b.len) / b.len;
+                    let limit = YIELD_STRAIN * metal_strength_at(props, 0.5 * (temp[a] + temp[c]));
+                    if strain.abs() > limit {
+                        b.len += (now - b.len) * (1.0 - limit / strain.abs()) * FLOW;
+                        unsafe { bonds.set(k as usize, b) };
+                    }
+                }
+                return;
+            }
+            let yielded = order.iter().any(|&k| {
+                let b = unsafe { bonds.get(k as usize) };
+                (b.len - rest_len(&b)).abs() > 1e-4
+            });
+            if yielded {
+                for pass in 0..RESHAPE_PASSES {
+                    let fwd = pass % 2 == 0;
+                    for k in 0..order.len() {
+                        let bi = order[if fwd { k } else { order.len() - 1 - k }] as usize;
+                        unsafe {
+                            let b = bonds.get(bi);
+                            let (ra, rb) = (rest.get(b.a as usize), rest.get(b.b as usize));
+                            let d = rb - ra;
+                            let l = d.length();
+                            if l > 1e-5 {
+                                let fix = d * ((l - b.len) / l * 0.5);
+                                rest.set(b.a as usize, ra + fix);
+                                rest.set(b.b as usize, rb - fix);
+                            }
+                        }
+                    }
+                }
+            }
+            for &k in order {
+                let mut b = unsafe { bonds.get(k as usize) };
+                b.len = rest_len(&b);
+                unsafe { bonds.set(k as usize, b) };
             }
         });
     }
@@ -986,11 +1223,11 @@ impl World {
     /// `crack_rounds x crack_speed` of them, so cracks in brittle glass can run further in one
     /// frame than in ice or stone.
     pub(crate) fn solve_stress(&mut self, dt: f32, h: f32, round: u32) -> bool {
+        let sp = self.space();
         let n = self.len();
         if self.bonds.is_empty() || self.bodies.body_of.len() != n {
             return false;
         }
-        let g = self.params.gravity;
         let strength_scale = self.params.strength_scale;
         let iterations = self.params.stress_iterations;
         let crack_rate = self.params.crack_rate;
@@ -1024,8 +1261,11 @@ impl World {
                 // the solve is skipped. Soft bonds can't snap, and a thin cooled crust on a mostly
                 // molten slab isn't worth it: a big setting slab would otherwise run the full
                 // solve every frame (it changes shape as it sets, so it never settles).
+                // (Not metal: hot metal doesn't crack anyway, but it does bend, more easily the
+                // hotter it is.)
+                let ductile = props.ductility > 0.0;
                 let soft_count = m.iter().filter(|&&i| temp[i as usize] > props.soft_above).count();
-                let all_soft = soft_count * 2 > count;
+                let all_soft = !ductile && soft_count * 2 > count;
                 if count < 3 || order.is_empty() || all_soft {
                     for &k in order {
                         // SAFETY: bonds are grouped by body, so each task writes its own.
@@ -1052,10 +1292,10 @@ impl World {
                     let mi = 1.0 / props.inv_mass;
                     // Gravity, what touches it, and the air's pressure on its surface.
                     let air = wind.get(i).map_or(Vec2::ZERO, |w| w.push);
-                    let f = mi * (g * props.gravity_scale + load[i] + air);
+                    let f = mi * (sp.gravity_at(pos[i]) * props.gravity_scale + load[i] + air);
                     force.push(f);
                     mass.push(mi);
-                    c += (pos[i] - o) * mi;
+                    c += sp.d(pos[i] - o) * mi;
                     total_m += mi;
                     total_f += f;
                 }
@@ -1063,7 +1303,7 @@ impl World {
                 let accel = total_f / total_m;
                 let (mut torque, mut inertia) = (0.0f32, 0.0f32);
                 for (k, &i) in m.iter().enumerate() {
-                    let r = pos[i as usize] - c;
+                    let r = sp.d(pos[i as usize] - c);
                     torque += r.x * force[k].y - r.y * force[k].x;
                     inertia += mass[k] * r.length_squared();
                 }
@@ -1073,14 +1313,14 @@ impl World {
                 //    bond problem K u = -f_internal is solved for spring displacements u.
                 let mut rhs = Vec::with_capacity(count);
                 for (k, &i) in m.iter().enumerate() {
-                    let r = pos[i as usize] - c;
+                    let r = sp.d(pos[i as usize] - c);
                     let a = accel + Vec2::new(-spin_accel * r.y, spin_accel * r.x);
                     rhs.push(-(mass[k] * a - force[k]));
                 }
                 // The springs can't resist sliding or turning the whole body, so any leftover
                 // net force or torque in the right-hand side (rounding) would make the solve
                 // drift without bound. Remove it, and the same motions from the solution.
-                let offsets: Vec<Vec2> = m.iter().map(|&i| pos[i as usize] - c).collect();
+                let offsets: Vec<Vec2> = m.iter().map(|&i| sp.d(pos[i as usize] - c)).collect();
                 let remove_rigid = |v: &mut [Vec2]| {
                     let mean = v.iter().fold(Vec2::ZERO, |a, b| a + *b) / count as f32;
                     let (mut turn, mut norm) = (0.0f32, 0.0f32);
@@ -1103,7 +1343,7 @@ impl World {
                     .map(|&k| {
                         // SAFETY: bonds are grouped by body, so each task reads its own.
                         let b = unsafe { bonds.get(k as usize) };
-                        let d = pos[b.b as usize] - pos[b.a as usize];
+                        let d = sp.d(pos[b.b as usize] - pos[b.a as usize]);
                         (local(b.a), local(b.b), d / d.length().max(1e-6))
                     })
                     .collect();
@@ -1223,14 +1463,24 @@ impl World {
                             ratio = slip;
                         }
                     }
+                    // Hot metal is weaker (and so bends sooner).
+                    if ductile {
+                        ratio /= metal_strength_at(props, 0.5 * (temp[bond.a as usize] + temp[bond.b as usize]));
+                    }
                     bond.stress = ratio;
                     unsafe { bonds.set(bi as usize, bond) };
                     // Stress concentrates at the tip of a crack.
                     let tips = (contacts[bond.a as usize].1 > 0) as u32 + (contacts[bond.b as usize].1 > 0) as u32;
                     let felt = ratio.abs() * (1.0 + CRACK_TIP * tips as f32);
                     // Too hot to be brittle: it has only just set (see `soft_above`).
-                    let soft = temp[bond.a as usize].max(temp[bond.b as usize]) > soft_above;
-                    if felt > 1.0 && converged && !soft {
+                    let soft = !ductile && temp[bond.a as usize].max(temp[bond.b as usize]) > soft_above;
+                    // Metal bends instead of cracking (see `yield_metal`): it tears only once bent
+                    // past its ductility.
+                    let mut tough = false;
+                    if ductile {
+                        tough = (bond.len / bond.rest - 1.0).abs() < props.ductility;
+                    }
+                    if felt > 1.0 && converged && !soft && !tough {
                         over.push((felt, bi));
                     }
                 }
@@ -1268,6 +1518,12 @@ impl World {
         for k in breaks {
             gone[k as usize] = true;
         }
+        if self.sound.listening() {
+            let snapped: Vec<(usize, usize)> = self.bonds.iter().zip(&gone).filter(|(_, x)| **x).map(|(b, _)| (b.a as usize, b.b as usize)).collect();
+            for (a, b) in snapped {
+                self.snap_sound(a, b);
+            }
+        }
         let mut k = gone.iter();
         self.bonds.retain(|_| !*k.next().unwrap());
         self.bodies_dirty = true;
@@ -1290,6 +1546,7 @@ impl World {
     /// For drawing: which particles show as snow. Loose ice does, except bits sealed inside
     /// solid ice (see `SEALED`), which show as the ice around them.
     pub fn snow_mask(&self) -> Vec<bool> {
+        let sp = self.space();
         let n = self.len();
         let lists = self.neighbor_count.len() == n && self.bodies.body_of.len() == n;
         let touch2 = (CRACK_TOUCH * DIAMETER).powi(2);
@@ -1307,7 +1564,7 @@ impl World {
                     .iter()
                     .filter(|&&j| {
                         let j = j as usize;
-                        j < n && self.is_solid_ice(j) && self.pos[i].distance_squared(self.pos[j]) < touch2
+                        j < n && self.is_solid_ice(j) && sp.d(self.pos[i] - self.pos[j]).length_squared() < touch2
                     })
                     .count() as u32;
                 solid < SEALED
@@ -1337,6 +1594,7 @@ impl World {
     /// ones it is not bonded to). The second is non-zero along crack faces: where a body has split, or where two
     /// pieces rest against each other. Uses the last substep's neighbour lists.
     fn crack_contacts(&self, pairs: &[(u32, u32)]) -> Vec<(u8, u8)> {
+        let sp = self.space();
         let n = self.len();
         if self.neighbor_count.len() != n || self.bodies.body_of.len() != n {
             return vec![(0, 0); n];
@@ -1354,7 +1612,7 @@ impl World {
                 let (mut touching, mut open) = (0u8, 0u8);
                 for &j in &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize] {
                     let j = j as usize;
-                    if j >= n || self.mat[j] != m || self.pos[i].distance_squared(self.pos[j]) > touch2 {
+                    if j >= n || self.mat[j] != m || sp.d(self.pos[i] - self.pos[j]).length_squared() > touch2 {
                         continue;
                     }
                     touching += 1;
@@ -1373,6 +1631,7 @@ impl World {
     /// bond between them, the stretch of boundary between
     /// the two (the edge of their cells in the packing, square to the line joining them).
     pub fn crack_faces(&self) -> Vec<(Vec2, Vec2, Material)> {
+        let sp = self.space();
         let n = self.len();
         if self.bonds.is_empty() || self.neighbor_count.len() != n || self.bodies.body_of.len() != n {
             return Vec::new();
@@ -1392,11 +1651,11 @@ impl World {
                         if j <= i || j >= n || self.mat[j] != self.mat[i] || !self.is_solid(j) {
                             continue;
                         }
-                        let d = self.pos[j] - self.pos[i];
+                        let d = sp.d(self.pos[j] - self.pos[i]);
                         if d.length_squared() > touch2 || pairs.binary_search(&(i as u32, j as u32)).is_ok() {
                             continue;
                         }
-                        let mid = (self.pos[i] + self.pos[j]) * 0.5;
+                        let mid = self.pos[i] + d * 0.5;
                         let side = Vec2::new(-d.y, d.x).normalize_or_zero() * half;
                         out.push((mid - side, mid + side, self.mat[i]));
                     }
@@ -1409,6 +1668,7 @@ impl World {
     /// For drawing: each particle's grain direction (from its fibre bonds, averaged as an
     /// orientation, since a fibre has no front or back), or zero if it has no grain.
     pub fn grain_dirs(&self) -> Vec<Vec2> {
+        let sp = self.space();
         let n = self.len();
         let mut acc = vec![Vec2::ZERO; n];
         for b in self.bonds.iter().filter(|b| b.along) {
@@ -1416,7 +1676,7 @@ impl World {
             if a >= n || c >= n {
                 continue;
             }
-            let d = (self.pos[c] - self.pos[a]).normalize_or_zero();
+            let d = sp.d(self.pos[c] - self.pos[a]).normalize_or_zero();
             // Doubled angle: d and -d count as the same direction.
             let o = Vec2::new(d.x * d.x - d.y * d.y, 2.0 * d.x * d.y);
             acc[a] += o;
@@ -1425,6 +1685,28 @@ impl World {
         acc.into_iter()
             .map(|o| if o.length_squared() < 1e-8 { Vec2::ZERO } else { Vec2::from_angle(o.y.atan2(o.x) * 0.5) })
             .collect()
+    }
+
+    /// How far each bonded particle has turned from its rest shape (radians; 0 if unbonded),
+    /// from the bonds around it, so a texture drawn at that angle turns with its piece and
+    /// follows a bend.
+    pub fn turns(&self) -> Vec<f32> {
+        let sp = self.space();
+        let n = self.len();
+        let mut acc = vec![Vec2::ZERO; n];
+        for b in &self.bonds {
+            let (a, c) = (b.a as usize, b.b as usize);
+            if a >= n || c >= n {
+                continue;
+            }
+            let now = sp.d(self.pos[c] - self.pos[a]);
+            let was = self.rest[c] - self.rest[a];
+            // The turn from `was` to `now`, as a unit complex number.
+            let t = Vec2::new(was.dot(now), was.perp_dot(now)).normalize_or_zero();
+            acc[a] += t;
+            acc[c] += t;
+        }
+        acc.into_iter().map(|t| if t.length_squared() < 1e-8 { 0.0 } else { t.y.atan2(t.x) }).collect()
     }
 
     /// Every bond as (particle a, particle b, load fraction: + tension, - compression).

@@ -54,6 +54,7 @@ const BOIL_GAS: f32 = 1500.0;
 
 impl World {
     pub(crate) fn conduct_heat(&mut self, dt: f32) {
+        let sp = self.space();
         let n = self.len();
         if n == 0 || self.neighbor_count.len() != n {
             return;
@@ -79,7 +80,7 @@ impl World {
                 let mut coupling = 0.0f32;
                 for &j in &nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize] {
                     let j = j as usize;
-                    let r2 = (pos[i] - pos[j]).length_squared();
+                    let r2 = sp.d(pos[i] - pos[j]).length_squared();
                     if r2 >= h2 {
                         continue;
                     }
@@ -108,6 +109,7 @@ impl World {
     }
 
     pub(crate) fn change_phases(&mut self) {
+        let sp = self.space();
         let n = self.len();
         if n == 0 || self.neighbor_count.len() != n {
             return;
@@ -132,11 +134,11 @@ impl World {
             } else if let Some(freeze) = p.freeze.filter(|ph| t < ph.at) {
                 if p.seeded && t >= freeze.at - SEED_FREE_COLD {
                     let x = self.pos[i];
-                    let at_box = x.x < lo || x.y < lo || x.x > hi.0 || x.y > hi.1;
+                    let at_box = sp.edges == crate::sim::Edges::Walls && (x.x < lo || x.y < lo || x.x > hi.0 || x.y > hi.1);
                     let list = &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize];
                     let touches_solid = list.iter().any(|&j| {
                         let j = j as usize;
-                        !before[j].is_fluid() && !before[j].is_gas() && self.pos[j].distance_squared(x) < touch2
+                        !before[j].is_fluid() && !before[j].is_gas() && sp.d(self.pos[j] - x).length_squared() < touch2
                     });
                     if !at_box && !touches_solid {
                         continue;
@@ -146,7 +148,7 @@ impl World {
             } else {
                 continue;
             };
-            if m.is_bondable() {
+            if m.is_bondable() || m.props().link.is_some() {
                 unset = true;
             }
             if next.is_bondable() {
@@ -155,6 +157,10 @@ impl World {
             if next.is_gas() != m.is_gas() {
                 let gas = if next.is_gas() { BOIL_GAS } else { -BOIL_GAS };
                 self.air.add_pressure(self.pos[i], gas);
+                // A liquid boiling hisses.
+                if next.is_gas() && m.is_fluid() {
+                    self.sound.emit(self.pos[i], crate::sound::HISS, crate::sound::BOIL);
+                }
             }
             self.mat[i] = next;
             self.still[i] = 0;
@@ -191,6 +197,7 @@ impl World {
     /// smoke (a phase change), and smoke thins out and is gone after a few seconds (`fades`). Runs
     /// once per frame on the last substep's neighbour lists.
     pub(crate) fn burn(&mut self, dt: f32) {
+        let sp = self.space();
         let n = self.len();
         if n == 0 || self.neighbor_count.len() != n || self.progress.len() != n {
             return;
@@ -212,25 +219,26 @@ impl World {
             if self.temp[i] < b.ignite {
                 continue;
             }
-            let up = self.pos[i] - Vec2::new(0.0, DIAMETER);
+            let rise = sp.up_at(self.pos[i]);
+            let up = self.pos[i] + rise * DIAMETER;
             let (mut near, mut room_above, mut quenched) = (0u32, true, false);
             // Which way the open air is: away from the solid and liquid around it.
             let mut away = Vec2::ZERO;
             for &j in &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize] {
                 let j = j as usize;
                 // Wet: touching water quenches it (held below boiling, and it can't burn).
-                if j < n && self.mat[j] == Material::Water && self.pos[j].distance_squared(self.pos[i]) < near2 {
+                if j < n && self.mat[j] == Material::Water && sp.d(self.pos[j] - self.pos[i]).length_squared() < near2 {
                     quenched = true;
                 }
                 // Gas and porous ash let air through.
                 if j >= n || self.mat[j].is_gas() || self.mat[j].props().porous {
                     continue;
                 }
-                if self.pos[j].distance_squared(self.pos[i]) < near2 {
+                if sp.d(self.pos[j] - self.pos[i]).length_squared() < near2 {
                     near += 1;
-                    away += self.pos[i] - self.pos[j];
+                    away += sp.d(self.pos[i] - self.pos[j]);
                 }
-                if self.pos[j].distance_squared(up) < room2 {
+                if sp.d(self.pos[j] - up).length_squared() < room2 {
                     room_above = false;
                 }
             }
@@ -245,7 +253,9 @@ impl World {
             // The gas it gives off as it burns goes into the air as pressure.
             let before = self.progress[i];
             self.progress[i] += dt / b.seconds;
-            self.air.add_pressure(self.pos[i], b.gas * (self.progress[i].min(1.0) - before.min(1.0)));
+            let released = b.gas * (self.progress[i].min(1.0) - before.min(1.0));
+            self.air.add_pressure(self.pos[i], released);
+            self.burn_sound(i, b.own_air, released);
             if b.own_air {
                 // An explosive burns at full heat at once, so the burning runs on through it.
                 self.temp[i] = self.temp[i].max(b.heat);
@@ -255,7 +265,8 @@ impl World {
             {
                 // Flame and heat into the air on its open side (the air field carries them up
                 // as flames, and a little soot as smoke), and now and then a spark.
-                let open = if room_above { Vec2::new(0.0, -1.0) } else { away.normalize_or(Vec2::new(0.0, -1.0)) };
+                let skyward = if rise == Vec2::ZERO { Vec2::new(0.0, -1.0) } else { rise };
+                let open = if room_above { skyward } else { away.normalize_or(skyward) };
                 // (The more gas it gives off, the bigger the fireball.)
                 let r = 1.2 * DIAMETER * (1.0 + b.gas / 5000.0);
                 self.flame.feed(self.pos[i] + open * DIAMETER, r, 1.0, b.heat - AMBIENT_TEMP, SOOT * dt);
@@ -271,7 +282,7 @@ impl World {
         let mut unbond = false;
         let mut gone = vec![false; n];
         for &(i, into) in &burnt {
-            unbond |= self.mat[i].is_bondable();
+            unbond |= self.mat[i].is_bondable() || self.mat[i].props().link.is_some();
             match into {
                 Some(m) => self.mat[i] = m,
                 None => gone[i] = true,
@@ -292,8 +303,9 @@ impl World {
             (0..n).map(|i| !gone[i] && (self.mat[i].props().fades.is_none() || self.progress[i] < 1.0)).collect();
         self.retain_particles(&keep);
         for p in sparks {
-            if p.x > RADIUS && p.y > RADIUS && p.x < self.width - RADIUS && p.y < self.height - RADIUS {
-                let v = Vec2::new((self.rand() - 0.5) * 30.0, -30.0 - 30.0 * self.rand());
+            if sp.edges != crate::sim::Edges::Walls || (p.x > RADIUS && p.y > RADIUS && p.x < self.width - RADIUS && p.y < self.height - RADIUS) {
+                let p = sp.wrap(p);
+                let v = Vec2::new((self.rand() - 0.5) * 30.0, (self.rand() - 0.5) * 30.0) + skyward_at(sp, p) * (30.0 + 30.0 * self.rand());
                 self.add(p, Material::Fire, v);
             }
         }
@@ -303,6 +315,7 @@ impl World {
     /// step it, and let it heat the particles it washes over, so flames climb what is above
     /// them and lava sends up a plume of hot air.
     pub(crate) fn update_air(&mut self, dt: f32) {
+        let sp = self.space();
         let n = self.len();
         let hot = |m: Material, t: f32| !m.is_gas() && t > AIR_WARM_ABOVE;
         if !self.flame.active && !(0..n).any(|i| self.mat[i] == Material::Fire || hot(self.mat[i], self.temp[i])) {
@@ -330,7 +343,7 @@ impl World {
             if m == Material::Fire {
                 self.flame.feed(p, 0.6 * DIAMETER, 0.6, t - AMBIENT_TEMP, 0.0);
             } else if hot(m, t) {
-                self.flame.warm(p - Vec2::new(0.0, DIAMETER), (t - AMBIENT_TEMP) * 0.3);
+                self.flame.warm(p + skyward_at(sp, p) * DIAMETER, (t - AMBIENT_TEMP) * 0.3);
             }
         }
         self.flame.step(dt);
@@ -347,6 +360,73 @@ impl World {
                     self.temp[i] += (air - self.temp[i]) * k;
                 }
             }
+        }
+    }
+}
+
+/// Which way sparks fly and hot air leaves a surface: up, or straight up without gravity.
+fn skyward_at(sp: crate::sim::Space, p: Vec2) -> Vec2 {
+    let up = sp.up_at(p);
+    if up == Vec2::ZERO { Vec2::new(0.0, -1.0) } else { up }
+}
+
+/// Iron in water rusts through in about this many seconds.
+const RUST_SECONDS: f32 = 30.0;
+/// Chance per second that touching molten metals (or molten iron and carbon) mix.
+const ALLOY_RATE: f32 = 12.0;
+/// Alloys: (one, the other, what they make) when the first touches the second.
+const ALLOYS: [(Material, Material, Material); 2] = [
+    // Steel: carbon (ash, here) dissolved in molten iron.
+    (Material::MoltenIron, Material::Ash, Material::MoltenSteel),
+    (Material::MoltenCopper, Material::MoltenTin, Material::MoltenBronze),
+];
+
+impl World {
+    /// Slow chemistry, once a frame: iron rusts where it touches water, and molten metals that
+    /// touch mix into alloys (both particles become the alloy, at the hotter one's heat).
+    pub(crate) fn react(&mut self, dt: f32) {
+        let n = self.len();
+        if n == 0 || self.neighbor_count.len() != n || self.progress.len() != n {
+            return;
+        }
+        if !self.mat.iter().any(|&m| m == Material::Iron || ALLOYS.iter().any(|a| a.0 == m)) {
+            return;
+        }
+        let sp = self.space();
+        let touch2 = (1.3 * DIAMETER).powi(2);
+        let mut rusted = false;
+        for i in 0..n {
+            let m = self.mat[i];
+            let list: Vec<usize> = self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize]
+                .iter()
+                .map(|&j| j as usize)
+                .filter(|&j| j < n && sp.d(self.pos[j] - self.pos[i]).length_squared() < touch2)
+                .collect();
+            if m == Material::Iron {
+                if list.iter().any(|&j| self.mat[j] == Material::Water) {
+                    self.progress[i] += dt / RUST_SECONDS;
+                    if self.progress[i] >= 1.0 {
+                        self.mat[i] = Material::Rust;
+                        self.progress[i] = 0.0;
+                        rusted = true;
+                    }
+                }
+                continue;
+            }
+            let Some(&(_, other, alloy)) = ALLOYS.iter().find(|a| a.0 == m) else { continue };
+            if let Some(&j) = list.iter().find(|&&j| self.mat[j] == other) {
+                if self.rand() < ALLOY_RATE * dt {
+                    let t = self.temp[i].max(self.temp[j]);
+                    for k in [i, j] {
+                        self.mat[k] = alloy;
+                        self.temp[k] = t;
+                        self.still[k] = 0;
+                    }
+                }
+            }
+        }
+        if rusted {
+            self.drop_stale_bonds();
         }
     }
 }

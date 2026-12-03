@@ -1,5 +1,6 @@
 mod air;
 mod app;
+mod audio;
 mod bench;
 mod brush;
 mod flame;
@@ -9,6 +10,8 @@ mod render;
 mod rigid;
 mod scene;
 mod sim;
+mod soft;
+mod sound;
 mod thermal;
 mod ui;
 

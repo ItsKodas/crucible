@@ -1,8 +1,9 @@
 # Particles
 
 A 2D physics sandbox prototype in Rust. Sand, water, ice, steam, lava, stone, glass, molten glass,
-wood, oil, fire, smoke, ash, gunpowder and TNT are position-based dynamics particles with real mass, momentum and temperature. Every
-material has a temperature and a molten or frozen form.
+wood, oil, fire, smoke, ash, gunpowder, TNT, string, fabric, rubber, wax and metals (iron, steel, copper, tin, bronze) are
+position-based dynamics particles with real mass, momentum and temperature. Every material has a temperature and a molten or
+frozen form.
 
 ## Run
 
@@ -22,6 +23,7 @@ The sidebar on the left has clickable buttons for everything: the material palet
 | 1-9 | Paint sand / water / wall / ice / steam / lava / stone / glass / molten glass (wood, oil, fire, smoke and ash from the palette) |
 | H / F / E / G / D | Heat / freeze / erase / fling / drag tool (drag carries whatever is in the brush and holds it up) |
 | W / B | Wind tool (blows air along your stroke, and keeps blowing that way while held still) / blast tool (a burst of pressure on each click, which spreads out as a blast wave) |
+| M | Mic tool: click to place the microphone (click or drag again to move it) and hear the world |
 | Mouse wheel | Brush size |
 | Up / Down | Substeps (quality vs speed) |
 | Space | Pause (`.` steps one frame while paused) |
@@ -31,7 +33,30 @@ The sidebar on the left has clickable buttons for everything: the material palet
 | S | Stress view (every bond in ice, stone and glass: red = tension, blue = compression, brighter = nearer breaking) |
 | A | Air view (pressure tinted red above the open air's and blue below, and the wind as streaks, longer and brighter where it is faster) |
 
-Start in a test scene with `--scene smash|steam|beam|snow|stone|glass|erosion|fire|wood|wind|pressure` (add `--air` to start in the Air view).
+**World options** (the WORLD section of the sidebar):
+- **Edges:** *Walls* (a solid box, as before), *No edge* (no border: whatever leaves the world is gone, and the air is open all round) or *Loop* (the world wraps round: leave one side and come back on the other). Air, wind, pressure waves and heat all carry on across the join, and solid pieces cross it in one piece.
+- **Gravity:** *Gravity* (down), *Floating* (none: things stay where they are put and drift) or *Radial* (everything falls towards the middle, like a little planet). Hot air, steam and smoke rise against whichever way gravity pulls.
+- **Pump power:** how hard Pump and Vacuum blocks work, from a tenth to ten times the usual (both the pressure they reach and how fast they get there).
+- **Sound:** on or off, the volume, and a level meter (see Sound below).
+- **Time:** how fast the world runs, from 0.05× (slow motion) to 2×. Below 1× each frame takes a smaller step, so slow motion is the same physics in finer steps, not a stutter; above 1× extra steps run each frame.
+
+Start with `--loop` or `--void` edges, or `--radial` or `--floating` gravity, too.
+
+Start in a test scene with `--scene smash|steam|beam|snow|stone|glass|erosion|fire|wood|wind|pressure|workshop|foundry` (add `--air` to start in the Air view).
+
+**Palette.** The materials are in six tabs: Powder, Liquid, Gas, Solid, Metal and Special. A tab with a material on one of the mouse buttons is marked.
+
+**String, fabric and rubber** (`src/soft.rs`). These are tied together by links rather than set solid. String ties each bit to at most two others, so it hangs as a rope or chain; fabric ties in a woven pattern, so it drapes and folds; rubber is tied every way, so it squashes and bounces back. String and fabric only pull (they go slack instead of pushing). Every link snaps if stretched too far, so a hard enough jerk breaks a rope. Tied to a wall, string and fabric hang from it, and a solid piece tied to a hanging rope hangs from the rope. They burn and melt like anything else.
+
+**Metals.** Iron, steel, copper, tin and bronze are heavy solids that bend instead of cracking. Each particle is held both by its piece's rigid shape and by its own small cluster (itself and what it is bonded to), so a metal piece can flex; strained past its yield, a bond takes on its new length and the piece keeps the dent or the bend. A knock dents it, a weight landing on a beam bends it, a bar dropped across a post folds over it, and the Drag tool bends metal instead of carrying it whole: grab the middle of a bar and pull. Copper and tin bend most, steel least. Hot metal is softer: as it nears its melting point it holds its rigid shape less and yields sooner, so red-hot steel sags under its own weight and is easy to bend. Metal tears only once it has been bent further than it can take (copper and tin take a lot, iron and bronze less) or is wrenched apart. The brushed texture is stamped per particle and turns with the piece, following a bend. Copper conducts heat fastest. Each melts into its molten form (glowing, glossy) and casts again when it cools. Molten copper and molten tin that meet make bronze; molten iron with ash (carbon) makes steel. Iron left in water slowly rusts into a red-brown powder.
+
+**Wax** melts at about 62 °C into a liquid that floats on water, and sets again as it cools.
+
+**Surface tension.** Liquids pull on each other where they meet (water, lava, molten glass and molten metal most strongly; oil not at all), so drops round up, thin streams bead into droplets and small puddles hold together instead of spreading to a film.
+
+**Sound** (`src/sound.rs`, `src/audio.rs`). Place a microphone with the Mic tool and the world comes out of your speakers. Things make sound where they happen: impacts by what hit (a thud for stone, sand and wood, a clang for metal, a tink for glass and ice, a splash for liquids), bonds cracking and ropes snapping, blasts and explosives, fire crackling, liquids boiling and pumps humming. The sound travels to the mic over a grid of its own (the air's cells) as waves at the simulation's speed of sound, the same as the visible blast waves: far things arrive late and quiet, solids reflect sound and muffle what goes through them, it leaks through gaps and rings round sealed spaces, and the mic hears in stereo by the way the sound arrives. What reaches the mic drives a synthesizer (noise through resonators tuned to each material, then a soft limiter, so nothing clips). Slow motion slows the sound and lowers its pitch, as does a heavy scene that slows the game down; pausing fades it out. With no mic placed none of this runs. Start with a mic in place with `--mic x,y` (world units).
+
+The Workshop scene has a weight on a rope, a fabric banner, a rubber ball, steel and copper beams struck by stones and a copper bar over lava. The Foundry scene has pools of molten copper and tin, molten iron and ash, molten wax and iron in water.
 
 **Fire.** Wood and oil burn where they touch air once they are hot enough (oil catches more easily). Burning, they heat themselves, use up their fuel and feed flame and heat into the air on their open side: wood chars, weakens and crumbles to ash, oil burns away. The flames are a real flame simulation: the air over the world is a grid fluid (`src/flame.rs`) carrying heat, flame and a little smoke, where hot air rises and swirls (vorticity confinement), stays incompressible (a pressure solve) and flows around solids and liquids. Hot air heats what it flows over, so fire climbs; lava sends up heat without flames. Fire eats into wood from the outside, buried fuel only smoulders, and water puts fires out (boiling soaks up a lot of heat, and wet wood can't burn). Wood floats, and oil floats on water as a slick.
 
@@ -129,5 +154,12 @@ Environment variables override parameters for experiments: `P_SUB`, `P_ITERS`, `
 - Ice is lighter than real ice (0.8 instead of 0.92 of water's density), because buoyancy in this model is otherwise too weak to lift it.
 - Freezing doesn't release latent heat (only melting absorbs it).
 - The air grid is coarse (two units to a cell), so it can't resolve the thin squeeze of air under a block landing on dust: a landing pushes the air around it but doesn't puff dust off the floor. Rising steam and smoke follow the air but don't drive it (only heat does).
+- In a looped world the flames (the fine flame grid) stop at the join, though the heat, air and smoke carry on across it. With gravity down as well, whatever falls through the floor comes back in at the top and keeps on falling.
+- Snow packs down by the weight of what is above it in straight-down columns, even under radial gravity.
 - Moving solids push the wind but don't squeeze pressure: a piston pushed into a sealed box doesn't raise its pressure. Walls need to be about two cells (4 units) thick to seal reliably.
 - Stone is much stronger squeezed than stretched, so a blast tends to throw a stone wall whole rather than shatter it. Thin glass can't span much under its own weight.
+- Surface tension is cohesion only (liquid pulling on liquid), with no curvature term, which made still pools churn. A long thin strip of water beads up into a row of droplets, as it should.
+- Ropes and fabric don't catch the wind (a rope swinging a weight would otherwise drag the air along with it and flail itself to pieces).
+- Cold metal is a little springy (it flexes slightly under a hard knock before springing back), since its stiffness comes from how many solver passes run rather than a real elastic modulus.
+- Only two alloys: bronze (copper + tin) and steel (iron + ash). There is no zinc, so no brass.
+- Sound isn't a real waveform: the sound grid is as coarse as the air's, so it carries how loud each kind of sound is (thud, clang, tink, hiss) and the synthesizer makes the tone. One microphone at a time.

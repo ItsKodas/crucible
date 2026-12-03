@@ -124,8 +124,12 @@ impl Ui {
         let s = r.h - 12.0;
         draw_rectangle(r.x + 7.0, r.y + 6.0, s, s, swatch);
         draw_rectangle_lines(r.x + 7.0, r.y + 6.0, s, s, 1.0, Color::new(0.0, 0.0, 0.0, 0.45));
-        let m = measure_text(label, None, 16, 1.0);
-        draw_text(label, r.x + 13.0 + s, r.y + (r.h + m.offset_y) * 0.5 - 1.0, 16.0, TEXT);
+        // Shrink the label to fit a narrow cell.
+        let room = r.w - 13.0 - s - 4.0;
+        let full = measure_text(label, None, 16, 1.0).width;
+        let size = (16.0 * (room / full).min(1.0)).max(10.0).floor();
+        let m = measure_text(label, None, size as u16, 1.0);
+        draw_text(label, r.x + 13.0 + s, r.y + (r.h + m.offset_y) * 0.5 - 1.0, size, TEXT);
         self.picked(r)
     }
 
@@ -140,6 +144,24 @@ impl Ui {
             *value = (lo.ln() + (hi.ln() - lo.ln()) * t).exp();
         }
         let t = ((value.ln() - lo.ln()) / (hi.ln() - lo.ln())).clamp(0.0, 1.0);
+        let mid = r.y + r.h * 0.5;
+        draw_rectangle(r.x, mid - 2.0, r.w, 4.0, BUTTON);
+        draw_rectangle(r.x, mid - 2.0, r.w * t, 4.0, ACCENT);
+        let knob = if self.over(r) || self.drag == Some(id) { 8.0 } else { 7.0 };
+        draw_circle(r.x + r.w * t, mid, knob, TEXT);
+    }
+
+    /// A horizontal slider over `lo..=hi`, evenly spaced. Drags that start on it keep control
+    /// until the button is released.
+    pub fn slider(&mut self, id: u32, r: Rect, value: &mut f32, lo: f32, hi: f32) {
+        if self.pressed && self.over(r) {
+            self.drag = Some(id);
+        }
+        if self.drag == Some(id) && self.down {
+            let t = ((self.mx - r.x) / r.w).clamp(0.0, 1.0);
+            *value = lo + (hi - lo) * t;
+        }
+        let t = ((*value - lo) / (hi - lo)).clamp(0.0, 1.0);
         let mid = r.y + r.h * 0.5;
         draw_rectangle(r.x, mid - 2.0, r.w, 4.0, BUTTON);
         draw_rectangle(r.x, mid - 2.0, r.w * t, 4.0, ACCENT);

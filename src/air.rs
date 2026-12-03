@@ -34,6 +34,7 @@
 //!     flames with it, so wind bends them.
 //! Tools put wind in (blow air along the drag) or a blast (a burst of pressure).
 
+use crate::sim::Edges;
 use glam::Vec2;
 use rayon::prelude::*;
 
@@ -79,7 +80,7 @@ const SPONGE_TAKE: f32 = 0.25;
 const PRESSURE_ITERS: usize = 14;
 const SOR: f32 = 1.7;
 /// Pressure limits. Below `-VACUUM` there is no air left to take out.
-pub const VACUUM: f32 = 10000.0;
+pub const VACUUM: f32 = 50000.0;
 const MAX_PRESSURE: f32 = 1_000_000.0;
 /// Upward push on the air per degree of heat in it (world units/s^2 per deg C).
 const BUOYANCY: f32 = 0.2;
@@ -102,7 +103,7 @@ pub struct Air {
     pub vx: Vec<f32>,
     pub vy: Vec<f32>,
     /// What keeps the flow from being squeezed (last frame's, to start the next solve from).
-    flow_p: Vec<f32>,
+    pub(crate) flow_p: Vec<f32>,
     /// Pressure, relative to the open air outside. In an obstacle cell it is gas held in it,
     /// waiting to leak out.
     pub p: Vec<f32>,
@@ -122,6 +123,9 @@ pub struct Air {
     pub solid_v: Vec<Vec2>,
     /// Pumps working this frame: (where, the pressure they hold, how fast per second).
     pub pumps: Vec<(Vec2, f32, f32)>,
+    /// The world's edges (see `Edges`): with walls the floor is closed and the sides and top
+    /// open to the sky; with none it is open all round; looped, the air wraps round too.
+    pub edges: Edges,
     scratch: [Vec<f32>; 2],
 }
 
@@ -156,6 +160,7 @@ impl Air {
             solid: vec![false; n],
             solid_v: vec![Vec2::ZERO; n],
             pumps: Vec::new(),
+            edges: Edges::Walls,
             scratch: std::array::from_fn(|_| vec![0.0; n]),
         }
     }
@@ -175,9 +180,10 @@ impl Air {
     /// The cell a world point is in (clamped to the grid).
     #[inline]
     pub fn cell_of(&self, p: Vec2) -> usize {
-        let x = ((p.x / CELL).max(0.0) as usize).min(self.nx - 1);
-        let y = ((p.y / CELL).max(0.0) as usize).min(self.ny - 1);
-        y * self.nx + x
+        let (nx, ny) = (self.nx as isize, self.ny as isize);
+        let (x, y) = ((p.x / CELL).floor() as isize, (p.y / CELL).floor() as isize);
+        let (x, y) = if self.edges == Edges::Loop { (x.rem_euclid(nx), y.rem_euclid(ny)) } else { (x.clamp(0, nx - 1), y.clamp(0, ny - 1)) };
+        (y * nx + x) as usize
     }
 
     /// The four neighbours of cell `i`: left, right, up, down.
@@ -185,12 +191,29 @@ impl Air {
     fn around(&self, i: usize) -> [Edge; 4] {
         let (nx, ny) = (self.nx, self.ny);
         let (x, y) = (i % nx, i / nx);
+        if self.edges == Edges::Loop {
+            let row = y * nx;
+            return [
+                Edge::Inside(row + (x + nx - 1) % nx),
+                Edge::Inside(row + (x + 1) % nx),
+                Edge::Inside(((y + ny - 1) % ny) * nx + x),
+                Edge::Inside(((y + 1) % ny) * nx + x),
+            ];
+        }
+        let below = if self.edges == Edges::Walls { Edge::Floor } else { Edge::Sky };
         [
             if x > 0 { Edge::Inside(i - 1) } else { Edge::Sky },
             if x + 1 < nx { Edge::Inside(i + 1) } else { Edge::Sky },
             if y > 0 { Edge::Inside(i - nx) } else { Edge::Sky },
-            if y + 1 < ny { Edge::Inside(i + nx) } else { Edge::Floor },
+            if y + 1 < ny { Edge::Inside(i + nx) } else { below },
         ]
+    }
+
+    /// Bilinear sample of a field at fractional cell coordinates (cell centres at integers),
+    /// wrapping round in a looped world.
+    #[inline]
+    fn sample(&self, f: &[f32], x: f32, y: f32) -> f32 {
+        if self.edges == Edges::Loop { bilinear_wrap(f, self.nx, self.ny, x, y) } else { bilinear(f, self.nx, self.ny, x, y) }
     }
 
     /// A neighbour's pressure as seen from open cell `i`: an obstacle or the floor reflects
@@ -207,11 +230,7 @@ impl Air {
     /// The air velocity at a world point (bilinear): the flow plus what pressure drives.
     pub fn velocity_at(&self, p: Vec2) -> Vec2 {
         let (x, y) = Self::coords(p);
-        let (nx, ny) = (self.nx, self.ny);
-        Vec2::new(
-            bilinear(&self.vx, nx, ny, x, y) + bilinear(&self.ax, nx, ny, x, y),
-            bilinear(&self.vy, nx, ny, x, y) + bilinear(&self.ay, nx, ny, x, y),
-        )
+        Vec2::new(self.sample(&self.vx, x, y) + self.sample(&self.ax, x, y), self.sample(&self.vy, x, y) + self.sample(&self.ay, x, y))
     }
 
     /// The air velocity in cell `i` (flow plus pressure-driven).
@@ -337,7 +356,7 @@ impl Air {
             }
             return;
         }
-        let (nx, ny) = (self.nx, self.ny);
+        let nx = self.nx;
         let calm = (-CALM * dt).exp();
         // Forces: buoyancy from heat, calming, and obstacles moving with their particles.
         {
@@ -358,15 +377,11 @@ impl Air {
             });
         }
         self.advect(dt);
-        self.project();
-        // Box walls: the flow doesn't pass through them.
-        for x in 0..nx {
-            self.vy[x] = self.vy[x].max(0.0);
-            self.vy[(ny - 1) * nx + x] = self.vy[(ny - 1) * nx + x].min(0.0);
-        }
-        for y in 0..ny {
-            self.vx[y * nx] = self.vx[y * nx].max(0.0);
-            self.vx[y * nx + nx - 1] = self.vx[y * nx + nx - 1].min(0.0);
+        if self.edges != Edges::Walls {
+            self.project_open();
+        } else {
+            self.project();
+            self.box_walls();
         }
         // Pressure, in small steps (a wave may only cross part of a cell per step).
         let h = dt / SOUND_STEPS as f32;
@@ -402,15 +417,20 @@ impl Air {
             let loss = if near { AIR_DRAG + WALL_LOSS + JET_LOSS * f.abs() } else { AIR_DRAG };
             (-loss * dt).exp()
         };
+        let looped = self.edges == Edges::Loop;
         self.fx.par_chunks_mut(nx + 1).enumerate().with_min_len(ROWS).for_each(|(y, row)| {
             for (x, f) in row.iter_mut().enumerate() {
-                let near = (x > 0 && near_wall[y * nx + x - 1]) || (x < nx && near_wall[y * nx + x]);
+                let left = if x > 0 { Some(x - 1) } else if looped { Some(nx - 1) } else { None };
+                let right = if x < nx { Some(x) } else if looped { Some(0) } else { None };
+                let near = [left, right].iter().flatten().any(|&c| near_wall[y * nx + c]);
                 *f *= keep(*f, near);
             }
         });
         self.fy.par_chunks_mut(nx).enumerate().with_min_len(ROWS).for_each(|(y, row)| {
             for (x, f) in row.iter_mut().enumerate() {
-                let near = (y > 0 && near_wall[(y - 1) * nx + x]) || (y < ny && near_wall[y * nx + x]);
+                let up = if y > 0 { Some(y - 1) } else if looped { Some(ny - 1) } else { None };
+                let down = if y < ny { Some(y) } else if looped { Some(0) } else { None };
+                let near = [up, down].iter().flatten().any(|&r| near_wall[r * nx + x]);
                 *f *= keep(*f, near);
             }
         });
@@ -433,27 +453,201 @@ impl Air {
         });
     }
 
+    /// Box walls: the flow doesn't pass through them.
+    fn box_walls(&mut self) {
+        let (nx, ny) = (self.nx, self.ny);
+        for x in 0..nx {
+            self.vy[x] = self.vy[x].max(0.0);
+            self.vy[(ny - 1) * nx + x] = self.vy[(ny - 1) * nx + x].min(0.0);
+        }
+        for y in 0..ny {
+            self.vx[y * nx] = self.vx[y * nx].max(0.0);
+            self.vx[y * nx + nx - 1] = self.vx[y * nx + nx - 1].min(0.0);
+        }
+    }
+
+    /// The flow made incompressible without walls: past an open edge is still air (its
+    /// pressure 0, and air may leave or come in at whatever speed it has); in a looped world
+    /// every cell's neighbours wrap round.
+    fn project_open(&mut self) {
+        let (nx, ny) = (self.nx, self.ny);
+        let h = CELL;
+        let mut div = std::mem::take(&mut self.scratch[0]);
+        let mut p = std::mem::take(&mut self.flow_p);
+        {
+            let this = &*self;
+            let vel = |e: Edge, i: usize, f: &[f32]| match e {
+                Edge::Inside(j) => f[j],
+                Edge::Sky => f[i],
+                Edge::Floor => 0.0,
+            };
+            div.par_chunks_mut(nx).enumerate().with_min_len(ROWS).for_each(|(y, row)| {
+                for x in 0..nx {
+                    let i = y * nx + x;
+                    if this.solid[i] {
+                        row[x] = 0.0;
+                        continue;
+                    }
+                    let [l, r, u, d] = this.around(i);
+                    row[x] = (vel(r, i, &this.vx) - vel(l, i, &this.vx) + vel(d, i, &this.vy) - vel(u, i, &this.vy)) / (2.0 * h);
+                }
+            });
+        }
+        // Pockets of air walled in all round (see `settle_pockets`); open to the sky is
+        // anything beside an open edge.
+        self.settle_pockets(&mut div, &mut p, |air, i| air.around(i).iter().any(|e| *e == Edge::Sky));
+        {
+            let this = &*self;
+            let div = &div;
+            // Red-black Gauss-Seidel. Wrapping round, an odd number of cells across (or down)
+            // would put two cells of one colour side by side at the join, so then it runs on one
+            // thread.
+            let parallel = this.edges != Edges::Loop || (nx % 2 == 0 && ny % 2 == 0);
+            let shared = crate::sim::SharedSlice::new(&mut p);
+            let relax = |y: usize, colour: usize| {
+                for x in ((y + colour) % 2..nx).step_by(2) {
+                    let i = y * nx + x;
+                    if this.solid[i] {
+                        continue;
+                    }
+                    let (mut sum, mut n) = (0.0, 0.0);
+                    for e in this.around(i) {
+                        match e {
+                            // Safety: cells of one colour only read the other colour.
+                            Edge::Inside(j) if !this.solid[j] => {
+                                sum += unsafe { shared.get(j) };
+                                n += 1.0;
+                            }
+                            Edge::Sky => n += 1.0,
+                            _ => {}
+                        }
+                    }
+                    if n > 0.0 {
+                        let old = unsafe { shared.get(i) };
+                        let gs = (sum - div[i] * h * h) / n;
+                        unsafe { shared.set(i, old + SOR * (gs - old)) };
+                    }
+                }
+            };
+            for _ in 0..PRESSURE_ITERS {
+                for colour in 0..2 {
+                    if parallel {
+                        (0..ny).into_par_iter().with_min_len(ROWS).for_each(|y| relax(y, colour));
+                    } else {
+                        (0..ny).for_each(|y| relax(y, colour));
+                    }
+                }
+            }
+        }
+        self.flow_p = p;
+        self.scratch[0] = div;
+        let this_p = std::mem::take(&mut self.flow_p);
+        let (mut vx, mut vy) = (std::mem::take(&mut self.vx), std::mem::take(&mut self.vy));
+        {
+            let this = &*self;
+            let side = |i: usize, e: Edge| match e {
+                Edge::Inside(j) if !this.solid[j] => this_p[j],
+                Edge::Sky => 0.0,
+                _ => this_p[i],
+            };
+            vx.par_chunks_mut(nx).zip(vy.par_chunks_mut(nx)).enumerate().with_min_len(ROWS).for_each(|(y, (rx, ry))| {
+                for x in 0..nx {
+                    let i = y * nx + x;
+                    if this.solid[i] {
+                        continue;
+                    }
+                    let [l, r, u, d] = this.around(i);
+                    let v = Vec2::new(rx[x] - (side(i, r) - side(i, l)) / (2.0 * h), ry[x] - (side(i, d) - side(i, u)) / (2.0 * h))
+                        .clamp_length_max(MAX_SPEED);
+                    rx[x] = v.x;
+                    ry[x] = v.y;
+                }
+            });
+        }
+        self.vx = vx;
+        self.vy = vy;
+        self.flow_p = this_p;
+    }
+
+    /// Air walled in on every side, out of reach of the open air: a pocket in boiling water,
+    /// a sealed box. Air can't get into or out of it, so whatever its moving walls do, the air
+    /// inside can't be made to flow in or out in total (the solve would have no answer, and
+    /// its pressure ran away to hundreds of millions, flinging the water round it about). So
+    /// each such pocket's walls are taken to let in, all told, nothing: the net of what they
+    /// push in is shared out evenly and taken away, and its pressure is kept centred on zero.
+    /// Obstacle cells keep no pressure of their own (a cell that opens up again starts afresh).
+    /// `open(air, i)`: cell `i` is held at the open air's pressure.
+    fn settle_pockets(&self, div: &mut [f32], p: &mut [f32], open: impl Fn(&Self, usize) -> bool) {
+        let n = self.nx * self.ny;
+        let mut seen = vec![false; n];
+        let (mut stack, mut members) = (Vec::new(), Vec::new());
+        for start in 0..n {
+            if self.solid[start] {
+                p[start] = 0.0;
+                continue;
+            }
+            if seen[start] {
+                continue;
+            }
+            seen[start] = true;
+            stack.push(start);
+            members.clear();
+            let mut anchored = false;
+            while let Some(i) = stack.pop() {
+                members.push(i);
+                anchored |= open(self, i);
+                for e in self.around(i) {
+                    if let Edge::Inside(j) = e {
+                        if !self.solid[j] && !seen[j] {
+                            seen[j] = true;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+            if !anchored {
+                let m = members.len() as f32;
+                let (dm, pm) = members.iter().fold((0.0f32, 0.0f32), |a, &i| (a.0 + div[i], a.1 + p[i]));
+                for &i in &members {
+                    div[i] -= dm / m;
+                    p[i] -= pm / m;
+                }
+            }
+        }
+    }
+
     /// Make the flow incompressible. Obstacle cells keep their own (particle) velocity, so a
     /// moving block pushes air ahead of it and draws air in behind it.
     fn project(&mut self) {
         let (nx, ny) = (self.nx, self.ny);
         let h = CELL;
-        let solid = &self.solid;
-        let (vx, vy) = (&self.vx, &self.vy);
-        let [div, _] = &mut self.scratch;
-        div.par_chunks_mut(nx).enumerate().with_min_len(ROWS).for_each(|(y, row)| {
-            for x in 0..nx {
-                let i = y * nx + x;
-                row[x] = if solid[i] || x == 0 || y == 0 || x == nx - 1 || y == ny - 1 {
-                    0.0
-                } else {
-                    (vx[i + 1] - vx[i - 1] + vy[i + nx] - vy[i - nx]) / (2.0 * h)
-                };
-            }
+        let mut div = std::mem::take(&mut self.scratch[0]);
+        {
+            let (solid, vx, vy) = (&self.solid, &self.vx, &self.vy);
+            div.par_chunks_mut(nx).enumerate().with_min_len(ROWS).for_each(|(y, row)| {
+                for x in 0..nx {
+                    let i = y * nx + x;
+                    row[x] = if solid[i] || x == 0 || y == 0 || x == nx - 1 || y == ny - 1 {
+                        0.0
+                    } else {
+                        (vx[i + 1] - vx[i - 1] + vy[i + nx] - vy[i - nx]) / (2.0 * h)
+                    };
+                }
+            });
+        }
+        // Pockets of air walled in all round (see `settle_pockets`); the box edge is held at
+        // the open air's pressure.
+        let mut flow_p = std::mem::take(&mut self.flow_p);
+        self.settle_pockets(&mut div, &mut flow_p, |air, i| {
+            let (x, y) = (i % air.nx, i / air.nx);
+            x == 0 || y == 0 || x == air.nx - 1 || y == air.ny - 1
         });
+        self.flow_p = flow_p;
+        self.scratch[0] = div;
+        let solid = &self.solid;
         // Warm start from last frame's solution (the flow changes slowly). The box edge holds
         // 0; obstacles let no air through (their side is left out).
-        let div = &*div;
+        let div = &self.scratch[0];
         let p = crate::sim::SharedSlice::new(&mut self.flow_p);
         for _ in 0..PRESSURE_ITERS {
             for colour in 0..2 {
@@ -494,8 +688,10 @@ impl Air {
                 }
                 let pc = p[i];
                 let side = |j: usize| if solid[j] { pc } else { p[j] };
-                rx[x] -= (side(i + 1) - side(i - 1)) / (2.0 * h);
-                ry[x] -= (side(i + nx) - side(i - nx)) / (2.0 * h);
+                let v = Vec2::new(rx[x] - (side(i + 1) - side(i - 1)) / (2.0 * h), ry[x] - (side(i + nx) - side(i - nx)) / (2.0 * h))
+                    .clamp_length_max(MAX_SPEED);
+                rx[x] = v.x;
+                ry[x] = v.y;
             }
         });
     }
@@ -503,8 +699,10 @@ impl Air {
     fn advect(&mut self, dt: f32) {
         let (nx, ny) = (self.nx, self.ny);
         let s = dt / CELL;
-        let (vx, vy, solid, solid_v) = (&self.vx, &self.vy, &self.solid, &self.solid_v);
-        let [a, b] = &mut self.scratch;
+        let (mut a, mut b) = (std::mem::take(&mut self.scratch[0]), std::mem::take(&mut self.scratch[1]));
+        let this = &*self;
+        let (vx, vy, solid, solid_v) = (&this.vx, &this.vy, &this.solid, &this.solid_v);
+        let _ = ny;
         a.par_chunks_mut(nx).zip(b.par_chunks_mut(nx)).enumerate().with_min_len(ROWS).for_each(|(y, (ra, rb))| {
             for x in 0..nx {
                 let i = y * nx + x;
@@ -515,22 +713,26 @@ impl Air {
                 }
                 let px = x as f32 - vx[i] * s;
                 let py = y as f32 - vy[i] * s;
-                let (u, v) = (bilinear(vx, nx, ny, px, py), bilinear(vy, nx, ny, px, py));
+                let (u, v) = (this.sample(vx, px, py), this.sample(vy, px, py));
                 let l = (u * u + v * v).sqrt();
                 let k = if l > MAX_SPEED { MAX_SPEED / l } else { 1.0 };
                 ra[x] = u * k;
                 rb[x] = v * k;
             }
         });
-        std::mem::swap(&mut self.vx, &mut self.scratch[0]);
-        std::mem::swap(&mut self.vy, &mut self.scratch[1]);
+        self.scratch[0] = std::mem::replace(&mut self.vx, a);
+        self.scratch[1] = std::mem::replace(&mut self.vy, b);
     }
 
     /// Soak up pressure waves that reach the open sky: near the sides and top, pressure and the
     /// motion it drives fade, more strongly nearer the edge. (The flow is left alone: a steady
     /// wind blows out of the world unhindered.)
     fn soak_edges(&mut self) {
-        let nx = self.nx;
+        if self.edges == Edges::Loop {
+            return;
+        }
+        let (nx, ny) = (self.nx, self.ny);
+        let open_floor = self.edges == Edges::Void;
         // How much a cell `d` cells from the sky keeps.
         let keep = |d: usize| {
             if d >= SPONGE {
@@ -540,7 +742,10 @@ impl Air {
                 1.0 - SPONGE_TAKE * t * t
             }
         };
-        let depth = |x: usize, y: usize| x.min(nx - 1 - x).min(y);
+        let depth = |x: usize, y: usize| {
+            let d = x.min(nx - 1 - x).min(y);
+            if open_floor { d.min(ny - 1 - y.min(ny - 1)) } else { d }
+        };
         let solid = &self.solid;
         self.p.par_chunks_mut(nx).enumerate().with_min_len(ROWS).for_each(|(y, row)| {
             for x in 0..nx {
@@ -566,10 +771,15 @@ impl Air {
     pub fn outdoors(&self) -> Vec<bool> {
         let (nx, ny) = (self.nx, self.ny);
         let mut out = vec![false; nx * ny];
+        // A looped world has no outside: it is all one closed space.
+        if self.edges == Edges::Loop {
+            return out;
+        }
+        let open_floor = self.edges == Edges::Void;
         let mut stack: Vec<usize> = Vec::new();
         for i in 0..nx * ny {
             let (x, y) = (i % nx, i / nx);
-            if (x == 0 || x == nx - 1 || y == 0) && !self.solid[i] {
+            if (x == 0 || x == nx - 1 || y == 0 || (open_floor && y == ny - 1)) && !self.solid[i] {
                 out[i] = true;
                 stack.push(i);
             }
@@ -621,9 +831,12 @@ impl Air {
         let (nx, ny) = (self.nx, self.ny);
         let k = SOUND * SOUND;
         let (p, solid) = (&self.p, &self.solid);
+        let (looped, floor) = (self.edges == Edges::Loop, self.edges == Edges::Walls);
         // Pressure on either side of a face; None if it is an obstacle (the face is shut).
+        // Past an open edge is still air at 0; looped, the far side.
         let side = |x: isize, y: isize| -> Option<f32> {
-            if x < 0 || y < 0 || x >= nx as isize {
+            let (x, y) = if looped { (x.rem_euclid(nx as isize), y.rem_euclid(ny as isize)) } else { (x, y) };
+            if x < 0 || y < 0 || x >= nx as isize || y >= ny as isize {
                 Some(0.0)
             } else {
                 let i = y as usize * nx + x as usize;
@@ -647,7 +860,7 @@ impl Air {
         });
         self.fy.par_chunks_mut(nx).enumerate().with_min_len(ROWS).for_each(|(y, row)| {
             for (x, f) in row.iter_mut().enumerate() {
-                if y == ny {
+                if y == ny && floor {
                     *f = 0.0; // the floor
                     continue;
                 }
@@ -696,6 +909,17 @@ impl Air {
             -Vec2::new(self.side_p(i, r) - self.side_p(i, l), self.side_p(i, d) - self.side_p(i, u)) / (2.0 * CELL)
         }
     }
+}
+
+/// Bilinear sample that wraps round (a looped world).
+fn bilinear_wrap(f: &[f32], nx: usize, ny: usize, x: f32, y: f32) -> f32 {
+    let (fx, fy) = (x.floor(), y.floor());
+    let (tx, ty) = (x - fx, y - fy);
+    let (x0, y0) = ((fx as isize).rem_euclid(nx as isize) as usize, (fy as isize).rem_euclid(ny as isize) as usize);
+    let (x1, y1) = ((x0 + 1) % nx, (y0 + 1) % ny);
+    let a = f[y0 * nx + x0] * (1.0 - tx) + f[y0 * nx + x1] * tx;
+    let b = f[y1 * nx + x0] * (1.0 - tx) + f[y1 * nx + x1] * tx;
+    a * (1.0 - ty) + b * ty
 }
 
 fn bilinear(f: &[f32], nx: usize, ny: usize, x: f32, y: f32) -> f32 {
@@ -850,6 +1074,59 @@ mod tests {
     }
 
     #[test]
+    fn in_a_looped_world_wind_and_blasts_carry_on_round_the_join() {
+        let mut a = Air::new(100.0, 60.0);
+        a.edges = Edges::Loop;
+        for _ in 0..20 {
+            a.blow(Vec2::new(95.0, 30.0), 6.0, Vec2::new(80.0, 0.0));
+            a.step(1.0 / 60.0);
+        }
+        let came_round = a.velocity_at(Vec2::new(6.0, 30.0)).x;
+        assert!(came_round > 5.0, "wind blown off the right comes in on the left ({came_round})");
+        let mut b = Air::new(100.0, 60.0);
+        b.edges = Edges::Loop;
+        b.blast(Vec2::new(96.0, 30.0), 4.0, 20000.0);
+        let mut peak = 0.0f32;
+        for _ in 0..15 {
+            b.step(1.0 / 60.0);
+            peak = peak.max(b.pressure_at(Vec2::new(10.0, 30.0)));
+        }
+        assert!(peak > 200.0, "and the blast wave crosses the join ({peak})");
+    }
+
+    #[test]
+    fn a_pocket_of_air_shut_in_by_moving_walls_stays_calm() {
+        // Boiling water makes little pockets of air walled in by water that is moving, which
+        // open and close from frame to frame: the flow can't get in or out of them, whatever
+        // the walls do. It must stay put, not run away (it ran away to hundreds of thousands
+        // of units/s, which flung the water about).
+        for edges in [Edges::Walls, Edges::Void] {
+            let mut a = Air::new(100.0, 60.0);
+            a.edges = edges;
+            let mut fastest = 0.0f32;
+            for frame in 0..600 {
+                let mut cover = vec![(0.0, Vec2::ZERO); a.nx * a.ny];
+                for y in 10..17 {
+                    for x in 20..27 {
+                        // A two-cell pocket, its second cell now and then filled in.
+                        let open = y == 13 && (x == 23 || (x == 24 && frame % 7 != 0));
+                        if !open {
+                            let to = Vec2::new(23.5 - x as f32, 13.0 - y as f32).normalize_or_zero() * 50.0;
+                            cover[y * a.nx + x] = (1.0, to);
+                        }
+                    }
+                }
+                a.set_obstacles(&cover);
+                a.step(1.0 / 60.0);
+                fastest = fastest.max(a.velocity_at(Vec2::new(23.5 * CELL, 13.5 * CELL)).length());
+            }
+            assert!(fastest <= MAX_SPEED, "{edges:?}: the shut-in air stays within the speed limit ({fastest})");
+            let worst = a.flow_p.iter().map(|p| p.abs()).fold(0.0, f32::max);
+            assert!(worst < 1e5, "{edges:?}: and its pressure doesn't run away ({worst})");
+        }
+    }
+
+    #[test]
     fn a_vacuum_in_a_sealed_box_pulls_its_walls_in() {
         let mut a = Air::new(100.0, 60.0);
         a.set_obstacles(&walls(&a, (10, 30, 5, 20), 0));
@@ -881,8 +1158,9 @@ const FLAME_FOLLOW: f32 = 4.0;
 /// wall doesn't shove it.)
 const PRESSURE_PUSH: f32 = 1.0;
 /// How fast a pump brings the air around it to its pressure (per second, per particle of
-/// pump: a bigger pump works faster).
-const PUMP_RATE: f32 = 1.0;
+/// pump: a bigger pump works faster). Both its pressure and this are scaled by
+/// `Params::pump_power`.
+const PUMP_RATE: f32 = 3.0;
 
 /// What the air does to one particle this frame: the velocity it is dragged towards, how hard
 /// (per second), and the pressure's push on it (an acceleration).
@@ -901,10 +1179,23 @@ impl crate::sim::World {
         use crate::sim::Material;
         let n = self.len();
         let (nx, ny) = (self.air.nx, self.air.ny);
+        self.air.edges = self.params.edges;
+        if !self.params.air {
+            // No air: gases are only slowed (as if the air were still), nothing else feels it.
+            self.air.clear();
+            self.wind.clear();
+            let mat = &self.mat;
+            self.wind.extend(mat.iter().map(|m| Wind { k: if m.is_gas() { m.props().drag } else { 0.0 }, ..Default::default() }));
+            return;
+        }
         let mut cover = vec![(0.0f32, Vec2::ZERO); nx * ny];
         for i in 0..n {
             let m = self.mat[i];
-            if m.is_gas() {
+            // Gases, and string and cloth (air goes through and round them: counted as
+            // filling the air, a rope's bits set the air's speed by their own and were dragged
+            // after it, which fed on itself until the rope flailed and snapped), don't block it.
+            let thin = m.props().link.is_some_and(|k| k.weave != crate::soft::Weave::Solid);
+            if m.is_gas() || thin {
                 continue;
             }
             let c = &mut cover[self.air.cell_of(self.pos[i])];
@@ -916,7 +1207,8 @@ impl crate::sim::World {
         self.air.pumps.clear();
         for i in 0..n {
             if let Some(target) = self.mat[i].props().pressure {
-                self.air.pumps.push((self.pos[i], target, PUMP_RATE));
+                let power = self.params.pump_power.max(0.0);
+                self.air.pumps.push((self.pos[i], (target * power).clamp(-VACUUM, 200_000.0), PUMP_RATE * power));
             }
         }
         // Heat from the flame grid (finer), averaged over each air cell.

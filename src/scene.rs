@@ -164,6 +164,75 @@ pub fn pressure(w: &mut World) {
     w.fill_rect(Vec2::new(280.0, WORLD_H - 34.0), Vec2::new(296.0, WORLD_H - 20.0), Material::Sand);
 }
 
+/// String, fabric and rubber, and metals: a stone weight hanging on a rope from a beam, a
+/// fabric banner hung from a rail, a rubber ball to drop, a steel beam and a copper one on
+/// posts with heavy blocks about to fall on them (steel dents a little, copper bends), and a
+/// copper bar with lava under one end (feel the heat travel along it with the Heat view).
+pub fn workshop(w: &mut World) {
+    w.clear();
+    let floor = WORLD_H;
+    // The beam the rope hangs from, the weight, then the rope (painted last, so it ties to both).
+    w.fill_rect(Vec2::new(20.0, 20.0), Vec2::new(60.0, 24.0), Material::Wall);
+    w.fill_rect(Vec2::new(32.0, 62.0), Vec2::new(44.0, 72.0), Material::Stone);
+    let first = w.len();
+    for k in 0..38 {
+        w.add(Vec2::new(38.0, 24.3 + k as f32), Material::String, Vec2::ZERO);
+    }
+    w.link_new(first);
+    // A banner of fabric hung from a rail.
+    w.fill_rect(Vec2::new(70.0, 20.0), Vec2::new(110.0, 23.0), Material::Wall);
+    w.fill_rect(Vec2::new(74.0, 23.2), Vec2::new(106.0, 26.0), Material::Fabric);
+    // A rubber ball high up.
+    let c = Vec2::new(130.0, 30.0);
+    for p in World::lattice_points_pub(c - Vec2::splat(6.0), c + Vec2::splat(6.0)) {
+        if p.distance(c) < 6.0 {
+            w.add(p, Material::Rubber, Vec2::ZERO);
+        }
+    }
+    let first = w.len() - World::lattice_points_pub(c - Vec2::splat(6.0), c + Vec2::splat(6.0)).iter().filter(|p| p.distance(c) < 6.0).count();
+    w.link_new(first);
+    // Steel and copper beams on posts, with blocks about to land on them.
+    for (x0, m) in [(155.0, Material::Steel), (215.0, Material::Copper)] {
+        w.fill_rect(Vec2::new(x0, floor - 30.0), Vec2::new(x0 + 5.0, floor), Material::Wall);
+        w.fill_rect(Vec2::new(x0 + 45.0, floor - 30.0), Vec2::new(x0 + 50.0, floor), Material::Wall);
+        w.fill_rect(Vec2::new(x0 - 2.0, floor - 34.0), Vec2::new(x0 + 52.0, floor - 30.0), m);
+        w.fill_rect(Vec2::new(x0 + 17.0, 20.0), Vec2::new(x0 + 33.0, 34.0), Material::Stone);
+    }
+    // A copper bar along the floor with lava under its far end.
+    w.add_segment(Vec2::new(276.0, floor - 8.0), Vec2::new(276.0, floor), 2.0, Material::Wall);
+    w.fill_rect(Vec2::new(278.0, floor - 6.0), Vec2::new(318.0, floor), Material::Lava);
+    w.fill_rect(Vec2::new(250.0, floor - 12.0), Vec2::new(316.0, floor - 8.0), Material::Copper);
+}
+
+/// Molten metals: pools of molten copper and molten tin side by side (where they meet they
+/// mix into bronze), molten iron with ash (carbon) sprinkled on it (it turns to steel), a pool
+/// of molten wax, and a block of iron standing in water (it rusts, slowly).
+pub fn foundry(w: &mut World) {
+    w.clear();
+    let floor = WORLD_H;
+    // Crucibles of wall.
+    for (x0, x1) in [(20.0, 110.0), (130.0, 200.0), (220.0, 260.0)] {
+        w.fill_rect(Vec2::new(x0, floor - 30.0), Vec2::new(x0 + 4.0, floor), Material::Wall);
+        w.fill_rect(Vec2::new(x1 - 4.0, floor - 30.0), Vec2::new(x1, floor), Material::Wall);
+    }
+    w.fill_rect(Vec2::new(24.0, floor - 16.0), Vec2::new(66.0, floor), Material::MoltenCopper);
+    w.fill_rect(Vec2::new(66.0, floor - 16.0), Vec2::new(106.0, floor), Material::MoltenTin);
+    w.fill_rect(Vec2::new(134.0, floor - 16.0), Vec2::new(196.0, floor), Material::MoltenIron);
+    w.fill_rect(Vec2::new(150.0, floor - 40.0), Vec2::new(180.0, floor - 37.0), Material::Ash);
+    w.fill_rect(Vec2::new(224.0, floor - 12.0), Vec2::new(256.0, floor), Material::MoltenWax);
+    // Iron standing in water.
+    w.fill_rect(Vec2::new(272.0, floor - 30.0), Vec2::new(276.0, floor), Material::Wall);
+    w.fill_rect(Vec2::new(314.0, floor - 30.0), Vec2::new(318.0, floor), Material::Wall);
+    w.fill_rect(Vec2::new(288.0, floor - 18.0), Vec2::new(302.0, floor), Material::Iron);
+    w.fill_rect(Vec2::new(276.0, floor - 24.0), Vec2::new(314.0, floor), Material::Water);
+    // Keep the tin as hot as the copper, so neither sets where they meet.
+    for i in 0..w.len() {
+        if w.mat[i] == Material::MoltenTin {
+            w.temp[i] = 1150.0;
+        }
+    }
+}
+
 /// A long ice bar resting on two stone pillars, with a block of sand about to drop onto it.
 pub fn ice_beam(w: &mut World) {
     w.clear();
@@ -303,5 +372,24 @@ pub fn color(m: Material, tint: f32, speed: f32, temp: f32) -> [f32; 3] {
         // Machines: wall-grey with a coloured face (red pumps air in, blue sucks it out).
         Material::Pump => [0.72, 0.30, 0.26],
         Material::Vacuum => [0.26, 0.42, 0.75],
+        Material::String => {
+            let k = 0.85 + 0.15 * tint;
+            [0.86 * k, 0.80 * k, 0.64 * k]
+        }
+        Material::Fabric => {
+            let k = 0.85 + 0.15 * tint;
+            [0.62 * k, 0.22 * k, 0.28 * k]
+        }
+        Material::Rubber => [0.16, 0.15, 0.17],
+        Material::Wax | Material::MoltenWax => [0.94, 0.88, 0.72],
+        Material::Iron | Material::MoltenIron => [0.46, 0.46, 0.49],
+        Material::Steel | Material::MoltenSteel => [0.64, 0.67, 0.72],
+        Material::Copper | Material::MoltenCopper => [0.80, 0.47, 0.27],
+        Material::Tin | Material::MoltenTin => [0.76, 0.77, 0.80],
+        Material::Bronze | Material::MoltenBronze => [0.72, 0.52, 0.26],
+        Material::Rust => {
+            let k = 0.8 + 0.2 * tint;
+            [0.58 * k, 0.27 * k, 0.12 * k]
+        }
     }
 }
