@@ -17,7 +17,8 @@ Set-Content Cargo.toml $toml -NoNewline
 
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw "The build failed" }
-$built = & .\target\release\crucible.exe --version
+# (Piped, so PowerShell waits for it and keeps what it prints: it is a windowed program.)
+$built = (& .\target\release\crucible.exe --version | Out-String).Trim()
 if ($built -ne "Crucible v$Version") { throw "Built $built, expected v$Version" }
 
 git add Cargo.toml Cargo.lock

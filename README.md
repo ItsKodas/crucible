@@ -9,7 +9,7 @@ everything behaves like what it is.
 
 ## Download
 
-Get `crucible.exe` from the [latest release](https://github.com/ItsKodas/crucible/releases/latest) and run it (Windows; nothing to install). It keeps itself up to date: on startup it checks for a newer release, and if there is one, the settings button (⚙) gets a dot and Settings offers it: **Download**, then **Restart to update**. From a terminal, `crucible.exe --update` does the same, and `crucible.exe --version` says which you have. `--no-update-check` skips the check.
+Get `crucible.exe` from the [latest release](https://github.com/ItsKodas/crucible/releases/latest) and run it (Windows; nothing to install). It keeps itself up to date: on startup it checks for a newer release, and if there is one, the settings button (⚙) gets a dot and Settings offers it: **Download**, then **Restart to update**. From a terminal, `crucible.exe --update` does the same, and `crucible.exe --version` says which you have (it opens as a window, so in PowerShell or cmd pipe it, as in `crucible.exe --update | Out-Host`, to have the terminal wait for it). `--no-update-check` skips the check.
 
 A 2D physics sandbox prototype in Rust. Sand, water, ice, steam, lava, stone, glass, molten glass,
 wood, oil, fire, smoke, ash, gunpowder, TNT, string, fabric, rubber, wax and metals (iron, steel, copper, tin, bronze) are
@@ -195,7 +195,8 @@ Environment variables override parameters for experiments: `P_SUB`, `P_ITERS`, `
 Commit your work, then:
 
 ```
-.\scriptselease.ps1 0.2.0 "What's new"
+.\scripts
+elease.ps1 0.2.0 "What's new"
 ```
 
 It sets the version in `Cargo.toml`, builds, tags `v0.2.0`, pushes, and publishes a GitHub release with `crucible.exe` attached. Every copy of Crucible older than that offers the update (`src/update.rs`).
