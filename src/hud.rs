@@ -315,7 +315,7 @@ const PANEL_W: f32 = 236.0;
 const MAX_RESULTS: usize = 8;
 /// Settings pop-up width and height, and the scenes pop-up's grid.
 const SETTINGS_W: f32 = 300.0;
-const SETTINGS_H: f32 = 330.0;
+const SETTINGS_H: f32 = 392.0;
 const SCENE_W: f32 = 96.0;
 
 /// Where the top bar's controls sit (shared by drawing and by hit-testing).
@@ -407,6 +407,8 @@ pub(super) struct Info {
     pub probe: String,
     /// The world's rectangle on screen.
     pub world: Rect,
+    /// Where updating Crucible is at (see update.rs).
+    pub update: crate::update::State,
 }
 
 /// Draw and handle the whole UI for this frame.
@@ -491,6 +493,13 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     }
     if icon_button(ui, hud, t.gear, Icon::Gear, "World and sound settings", hud.popover == Popover::Settings, true) {
         hud.popover = if hud.popover == Popover::Settings { Popover::None } else { Popover::Settings };
+    }
+    // An update waiting: a dot on the settings button (it is offered in there).
+    if matches!(info.update, crate::update::State::Available { .. } | crate::update::State::Ready { .. }) {
+        draw_circle(t.gear.x + t.gear.w - 5.0, t.gear.y + 5.0, 4.0, Color::new(0.95, 0.48, 0.06, 1.0));
+        if ui.over(t.gear) {
+            hud.tip("An update for Crucible is ready: see Settings", vec2(t.gear.x - 120.0, t.gear.y + t.gear.h + 26.0));
+        }
     }
     if ui.button(t.scenes, "     Scenes", hud.popover == Popover::Scenes) {
         hud.popover = if hud.popover == Popover::Scenes { Popover::None } else { Popover::Scenes };
@@ -662,7 +671,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
                     if !void {
                         draw_text("Flow", x + 16.0, y + 16.0, 15.0, ui::MUTED);
                         let sr = Rect::new(x + 14.0 + cw + 3.0, y + 3.0, inner - 14.0 - cw - 3.0 - 44.0, CHIP_H - 6.0);
-                        ui.slider_log(4, sr, &mut c.flow, machines::FLOW_MIN, machines::FLOW_MAX);
+                        ui.slider_log(5, sr, &mut c.flow, machines::FLOW_MIN, machines::FLOW_MAX);
                         draw_text(&format!("{:.0}/s", c.flow), sr.x + sr.w + 6.0, y + 16.0, 15.0, ui::TEXT);
                         if ui.over(Rect::new(x, y, inner, CHIP_H)) {
                             hud.tip("Particles a second from each open side: low oozes, high jets out", vec2(x, y + CHIP_H + 4.0));
@@ -762,7 +771,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
 
     // --- Pop-ups ---
     match hud.popover {
-        Popover::Settings => settings(ui, c, params, audio, &mut act),
+        Popover::Settings => settings(ui, c, params, audio, &info.update, &mut act),
         Popover::Scenes => {
             let r = scenes_rect();
             panel(r);
@@ -860,8 +869,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
 }
 
 /// The settings pop-up: the world (edges, gravity, pumps, quality), sound and stats.
-fn settings(ui: &mut Ui, c: &mut Controls, params: &mut Params, audio: AudioState, act: &mut Actions) {
-    let _ = act;
+fn settings(ui: &mut Ui, c: &mut Controls, params: &mut Params, audio: AudioState, update: &crate::update::State, act: &mut Actions) {
     let r = settings_rect();
     panel(r);
     let (x, w) = (r.x + 12.0, r.w - 24.0);
@@ -918,5 +926,54 @@ fn settings(ui: &mut Ui, c: &mut Controls, params: &mut Params, audio: AudioStat
     y += row + 14.0;
     if ui.button(Rect::new(x, y, w, row), "Stats  (F3)", c.debug) {
         c.debug = !c.debug;
+    }
+    // Updates: this version, and checking, downloading and installing the latest release.
+    y += row + 12.0;
+    use crate::update::State;
+    ui.heading(x, y + 12.0, &format!("CRUCIBLE v{}", crate::update::VERSION));
+    y += 18.0;
+    let note = |text: &str, col: Color| draw_text(text, x, y + 18.0, 15.0, col);
+    let half = (w - gap) * 0.5;
+    let button = Rect::new(x + w - half, y, half, row);
+    match update {
+        State::Idle => {
+            note("Updates", ui::MUTED);
+            if ui.button(button, "Check now", false) {
+                act.update_check = true;
+            }
+        }
+        State::Checking => {
+            note("Checking for updates...", ui::MUTED);
+        }
+        State::UpToDate => {
+            note("Up to date", ui::TEXT);
+            if ui.button(button, "Check again", false) {
+                act.update_check = true;
+            }
+        }
+        State::Available { version, size, .. } => {
+            note(&format!("v{version} is out  ({:.1} MB)", *size as f32 / 1e6), Color::new(0.98, 0.62, 0.2, 1.0));
+            if ui.button(button, "Download", true) {
+                act.update_download = true;
+            }
+        }
+        State::Downloading { done, total, .. } => {
+            let f = if *total > 0 { (*done as f32 / *total as f32).clamp(0.0, 1.0) } else { 0.0 };
+            draw_rectangle(x, y + 8.0, w, 10.0, ui::BUTTON);
+            draw_rectangle(x, y + 8.0, w * f, 10.0, Color::new(0.95, 0.48, 0.06, 1.0));
+            draw_text(&format!("{:.0}%", f * 100.0), x + w - 34.0, y + 4.0, 14.0, ui::MUTED);
+        }
+        State::Ready { version } => {
+            note(&format!("v{version} downloaded"), ui::TEXT);
+            if ui.button(button, "Restart to update", true) {
+                act.update_restart = true;
+            }
+        }
+        State::Failed(why) => {
+            note(why, Color::new(1.0, 0.5, 0.45, 1.0));
+            if ui.button(button, "Try again", false) {
+                act.update_check = true;
+            }
+        }
     }
 }

@@ -195,6 +195,10 @@ struct Actions {
     pick_creation: Option<usize>,
     save_creation: Option<String>,
     delete_creation: Option<usize>,
+    /// From Settings: check for an update, download it, restart into it.
+    update_check: bool,
+    update_download: bool,
+    update_restart: bool,
 }
 
 fn tool_name(t: Tool) -> &'static str {
@@ -380,6 +384,13 @@ pub async fn run() {
     // Crucible's own window frame (see frame.rs), put on once the window is up;
     // `--native-frame` keeps the system's.
     let mut frame_due = !args.iter().any(|a| a == "--native-frame");
+    // Updates (see update.rs): what the last one left behind goes, and the latest release is
+    // looked up in the background (not for screenshots, nor with `--no-update-check`).
+    crate::update::clean_up();
+    let updater = crate::update::Updater::new();
+    if shot.is_none() && !args.iter().any(|a| a == "--no-update-check") {
+        updater.check();
+    }
 
     loop {
         let frame_dt = get_frame_time();
@@ -692,6 +703,7 @@ pub async fn run() {
                 particles: world.len(),
                 probe,
                 world: Rect::new(view.ox, view.oy, world.width * view.scale, world.height * view.scale),
+                update: updater.state(),
             };
             hud.creations = library.items.iter().map(|k| (k.name.clone(), k.builtin)).collect();
             hud.has_clip = clipboard.as_ref().is_some_and(|k| !k.is_empty());
@@ -712,6 +724,17 @@ pub async fn run() {
             }
             if let Some(k) = act.delete_creation {
                 library.delete(k);
+            }
+            if act.update_check {
+                updater.check();
+            }
+            if act.update_download {
+                updater.download();
+            }
+            if act.update_restart {
+                if let Err(e) = updater.restart() {
+                    eprintln!("update: {e}");
+                }
             }
         }
         if undo {

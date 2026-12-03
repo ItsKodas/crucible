@@ -22,6 +22,7 @@ mod soft;
 mod sound;
 mod thermal;
 mod ui;
+mod update;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -35,6 +36,10 @@ fn main() {
         bench::record_wav(&args);
     } else if args.iter().any(|a| a == "--snapshot") {
         bench::snapshots();
+    } else if args.iter().any(|a| a == "--version") {
+        println!("Crucible v{}", update::VERSION);
+    } else if args.iter().any(|a| a == "--update") {
+        update::update_now();
 
     } else {
         macroquad::Window::from_config(app::window_conf(), app::run());
