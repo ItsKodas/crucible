@@ -56,6 +56,7 @@ impl Category {
                 Substance { name: "Smoke", states: &[Smoke] },
                 Substance { name: "Gunpowder", states: &[Gunpowder] },
                 Substance { name: "TNT", states: &[Tnt] },
+                Substance { name: "Plasma", states: &[Plasma] },
             ],
             Category::Soft => &[
                 Substance { name: "Wood", states: &[Wood] },

@@ -127,7 +127,18 @@ impl World {
             let t = self.temp[i];
             let m = before[i];
             let p = m.props();
-            let next = if let Some(melt) = p.melt.filter(|ph| t > ph.at + p.latent) {
+            let id = self.ids.get(i).copied().unwrap_or(u32::MAX);
+            let next = if m != Material::Plasma && t >= crate::sim::PLASMA_AT && p.inv_mass > 0.0 {
+                // So hot it comes apart: plasma (remembering what it was).
+                self.plasma_of.insert(id, m);
+                Material::Plasma
+            } else if m == Material::Plasma {
+                if t >= crate::sim::PLASMA_RECOMBINES {
+                    continue;
+                }
+                // Cooled enough to come together again: what it was (painted plasma: smoke).
+                self.plasma_of.remove(&id).unwrap_or(Material::Smoke)
+            } else if let Some(melt) = p.melt.filter(|ph| t > ph.at + p.latent) {
                 // Any stored latent heat went into melting: it starts just above the point.
                 if p.latent > 0.0 {
                     self.temp[i] = melt.at + 0.5;
@@ -392,7 +403,7 @@ impl World {
         let sp = self.space();
         let n = self.len();
         let hot = |m: Material, t: f32| !m.is_gas() && t > AIR_WARM_ABOVE;
-        if !self.flame.active && !(0..n).any(|i| self.mat[i] == Material::Fire || hot(self.mat[i], self.temp[i])) {
+        if !self.flame.active && !(0..n).any(|i| matches!(self.mat[i], Material::Fire | Material::Plasma) || hot(self.mat[i], self.temp[i])) {
             return;
         }
         // Obstacles: every cell a solid or liquid particle covers.
@@ -416,6 +427,10 @@ impl World {
             let (m, t, p) = (self.mat[i], self.temp[i], self.pos[i]);
             if m == Material::Fire {
                 self.flame.feed(p, 0.6 * DIAMETER, 0.6, t - self.params.ambient, 0.0);
+            } else if m == Material::Plasma {
+                // Plasma burns as a flame of its own colour, carried up by the air like fire.
+                // (Just above it, as a fire feeds its flame on its open side.)
+                self.flame.feed_plasma(p + skyward_at(sp, p) * (0.8 * DIAMETER), 0.8 * DIAMETER, 0.6, t - self.params.ambient);
             } else if hot(m, t) {
                 self.flame.warm(p + skyward_at(sp, p) * DIAMETER, (t - self.params.ambient) * 0.3);
             }

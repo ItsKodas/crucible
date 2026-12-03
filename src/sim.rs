@@ -30,6 +30,11 @@ pub const GAS_SPACING: f32 = 1.8 * DIAMETER;
 pub const ABSOLUTE_ZERO: f32 = -273.15;
 pub const HOTTEST: f32 = 15_000_000.0;
 
+/// Anything that moves, heated past this (deg C), comes apart into plasma; plasma cooling
+/// below `PLASMA_RECOMBINES` turns back into what it was (see `change_phases`).
+pub const PLASMA_AT: f32 = 8_000.0;
+pub const PLASMA_RECOMBINES: f32 = 7_000.0;
+
 /// The temperature tool: how fast it brings what it is held on to its target (a share of the
 /// way a second, from wherever it is: so a star's heat is seconds away, as is absolute zero).
 const TEMPERING: f32 = 2.0;
@@ -108,10 +113,11 @@ pub enum Material {
     Void = 36,
     Brick = 37,
     Mortar = 38,
+    Plasma = 39,
 }
 
 impl Material {
-    pub const ALL: [Material; 39] = [
+    pub const ALL: [Material; 40] = [
         Material::Sand,
         Material::Water,
         Material::Wall,
@@ -151,6 +157,7 @@ impl Material {
         Material::Void,
         Material::Brick,
         Material::Mortar,
+        Material::Plasma,
     ];
 
     pub fn name(self) -> &'static str {
@@ -194,6 +201,7 @@ impl Material {
             Material::Void => "Void",
             Material::Brick => "Brick",
             Material::Mortar => "Mortar",
+            Material::Plasma => "Plasma",
         }
     }
 
@@ -427,7 +435,7 @@ const fn metal_link(yield_strain: f32, ductility: f32) -> Option<crate::soft::Li
     })
 }
 
-const PROPS: [MaterialProps; 39] = [
+const PROPS: [MaterialProps; 40] = [
     // Sand: melts into molten glass.
     MaterialProps {
         inv_mass: 1.0 / 2.6, mu_static: 0.75, mu_kinetic: 0.55, sleep_speed: 2.0,
@@ -844,6 +852,15 @@ const PROPS: [MaterialProps; 39] = [
         air_drag: 0.3,
         ..BASE
     },
+    // Plasma: matter so hot its atoms come apart (see `PLASMA_AT`): a light, glowing gas that
+    // rises fast and sheds its heat quickly, recombining into what it was as it cools.
+    MaterialProps {
+        inv_mass: 1.0 / 0.02, conductivity: 0.4, heat_capacity: 0.3, gravity_scale: -0.6, drag: 2.0,
+        gas: true,
+        spawn_temp: 20_000.0,
+        air: 0.5,
+        ..BASE
+    },
 ];
 
 /// A liquid's XSPH viscosity coefficient at temperature `t` (deg C); 0 for non-liquids.
@@ -896,6 +913,7 @@ pub struct Snapshot {
     ids: Vec<u32>,
     kits: std::collections::HashMap<u32, crate::machines::Setting>,
     torn: std::collections::HashSet<u32>,
+    plasma_of: std::collections::HashMap<u32, Material>,
     rng: u64,
 }
 
@@ -1210,6 +1228,9 @@ pub struct World {
     /// Particles (by id) that a bond or link has torn off: the edge they are on is a break,
     /// drawn jagged (see mesh.rs).
     pub(crate) torn: std::collections::HashSet<u32>,
+    /// What each plasma particle (by id) was before it came apart: it turns back into that
+    /// when it cools (see `PLASMA_AT`). Painted plasma has none, and cools into smoke.
+    pub(crate) plasma_of: std::collections::HashMap<u32, Material>,
     /// The lists newly painted clones make and voids eat, and how fast new clones make it
     /// (particles a second from each open side).
     pub makes: crate::machines::Kit,
@@ -1386,6 +1407,7 @@ impl World {
             next_id: 0,
             kits: Default::default(),
             torn: Default::default(),
+            plasma_of: Default::default(),
             makes: crate::machines::bit(Material::Water),
             eats: crate::machines::ALL,
             flow: crate::machines::FLOW,
@@ -1475,6 +1497,7 @@ impl World {
             ids: self.ids.clone(),
             kits: self.kits.clone(),
             torn: self.torn.clone(),
+            plasma_of: self.plasma_of.clone(),
             rng: self.rng,
         }
     }
@@ -1497,6 +1520,7 @@ impl World {
         self.ids.clone_from(&s.ids);
         self.kits.clone_from(&s.kits);
         self.torn.clone_from(&s.torn);
+        self.plasma_of.clone_from(&s.plasma_of);
         self.next_id = self.next_id.max(s.ids.iter().copied().max().map_or(0, |m| m + 1));
         self.drag = None;
         self.flame.clear();
@@ -1769,6 +1793,16 @@ impl World {
         }
     }
 
+    /// The temperature tool set to Instant: everything under it is `target` (deg C) at once.
+    pub fn set_temperature_in(&mut self, area: &Area, target: f32) {
+        let target = target.clamp(ABSOLUTE_ZERO, HOTTEST);
+        for i in 0..self.pos.len() {
+            if area.contains(self.pos[i]) {
+                self.temp[i] = target;
+            }
+        }
+    }
+
     /// Add velocity to movable particles in `area`, fading towards the edge of a brush.
     pub fn push_in(&mut self, area: &Area, dv: Vec2) {
         for i in 0..self.pos.len() {
@@ -1971,6 +2005,9 @@ impl World {
 
             let t = Instant::now();
             self.grid.build(&self.pos);
+            // (Sound until something is added or taken away: burning, clone and void, and the
+            // rest after the substeps mark it stale again.)
+            self.grid_valid = true;
             self.stats.grid_ms += ms(t);
             let t = Instant::now();
             self.build_neighbors();
@@ -2055,9 +2092,10 @@ impl World {
         // Clone blocks make particles, void blocks take them away.
         self.clone_and_void(dt);
         // Forget breaks on particles that are gone (now and then).
-        if self.torn.len() > self.len() / 2 + 1024 {
+        if self.torn.len() + self.plasma_of.len() > self.len() / 2 + 1024 {
             let alive: std::collections::HashSet<u32> = self.ids.iter().copied().collect();
             self.torn.retain(|id| alive.contains(id));
+            self.plasma_of.retain(|id, _| alive.contains(id));
         }
         // No walls: what has left the world is gone.
         if self.params.edges == Edges::Void {
@@ -2072,7 +2110,6 @@ impl World {
         // Sound travels on to the mic.
         self.update_sound(dt);
 
-        self.grid_valid = true;
         self.stats.total_ms = ms(t_total);
     }
 
@@ -2763,6 +2800,8 @@ mod tests {
             let p = m.props();
             if p.inv_mass == 0.0 {
                 assert!(p.melt.is_none() && p.freeze.is_none(), "walls and pumps stay put");
+            } else if m == Material::Plasma {
+                // (Plasma's change is its own: back into what it was, see `PLASMA_AT`.)
             } else {
                 assert!(p.melt.is_some() || p.freeze.is_some() || p.burn.is_some() || p.fades.is_some(), "{} has no phase change", m.name());
             }
@@ -3076,6 +3115,91 @@ mod tests {
         let (mild, freezing) = (cooled(20.0), cooled(-40.0));
         eprintln!("a 200 C stone block after 20 s: {mild:.1} C in a 20 C world, {freezing:.1} C in a -40 C one");
         assert!(freezing < mild - 20.0, "it cools further towards the colder air ({mild:.1} vs {freezing:.1})");
+    }
+
+    #[test]
+    fn things_heated_past_ionising_turn_to_plasma_and_back_when_they_cool() {
+        let mut w = World::new(120.0, 100.0);
+        w.params.gravity_mode = GravityMode::Off;
+        w.fill_rect(Vec2::new(50.0, 40.0), Vec2::new(58.0, 48.0), Material::Copper);
+        w.fill_rect(Vec2::new(0.0, 96.0), Vec2::new(120.0, 100.0), Material::Wall);
+        let copper = w.count(Material::Copper);
+        let walls = w.count(Material::Wall);
+        for i in 0..w.len() {
+            if w.mat[i] == Material::Copper {
+                w.temp[i] = 30_000.0;
+            }
+        }
+        w.step(1.0 / 60.0);
+        w.step(1.0 / 60.0);
+        assert!(w.count(Material::Plasma) > copper / 2, "copper heated to 30,000 C ionises ({} of {copper})", w.count(Material::Plasma));
+        // Left to cool, it is copper again (molten at first, as copper that hot would be).
+        for _ in 0..600 {
+            w.step(1.0 / 60.0);
+        }
+        let back = w.count(Material::Copper) + w.count(Material::MoltenCopper);
+        eprintln!("copper: {copper}, plasma after 10 s {}, copper again {back}", w.count(Material::Plasma));
+        assert_eq!(w.count(Material::Plasma), 0, "all of it recombines as it cools");
+        assert!(back * 10 >= copper * 9, "back into copper ({back} of {copper})");
+        // Walls don't ionise, however hot.
+        for i in 0..w.len() {
+            if w.mat[i] == Material::Wall {
+                w.temp[i] = 100_000.0;
+            }
+        }
+        w.step(1.0 / 60.0);
+        assert_eq!(w.count(Material::Wall), walls, "walls stay walls");
+    }
+
+    #[test]
+    fn painted_plasma_rises_glowing_and_cools_into_smoke() {
+        let mut w = World::new(120.0, 120.0);
+        w.spawn_circle(Vec2::new(60.0, 100.0), 6.0, Material::Plasma);
+        let n = w.count(Material::Plasma);
+        assert!(n > 20 && w.temp.iter().all(|&t| t > 10_000.0), "painted at a plasma's heat");
+        let y0 = mean_y_of(&w, Material::Plasma);
+        for _ in 0..30 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(mean_y_of(&w, Material::Plasma) < y0 - 3.0, "it rises");
+        for _ in 0..300 {
+            w.step(1.0 / 60.0);
+        }
+        eprintln!("painted plasma: {n}, after 5.5 s {} plasma, {} smoke", w.count(Material::Plasma), w.count(Material::Smoke));
+        assert!(w.count(Material::Plasma) < n / 4, "within seconds most has cooled ({} left)", w.count(Material::Plasma));
+    }
+
+    #[test]
+    fn the_instant_temperature_tool_sets_what_it_is_on_at_once() {
+        let mut w = World::new(160.0, 100.0);
+        w.spawn_circle(Vec2::new(40.0, 40.0), 6.0, Material::Stone);
+        w.spawn_circle(Vec2::new(100.0, 40.0), 6.0, Material::Stone);
+        w.set_temperature_in(&Area::circle(Vec2::new(40.0, 40.0), 8.0), 2500.0);
+        for i in 0..w.len() {
+            let near = w.pos[i].distance(Vec2::new(40.0, 40.0)) < 7.0;
+            if near {
+                assert_eq!(w.temp[i], 2500.0, "under the tool: there at once");
+            } else {
+                assert!((w.temp[i] - 20.0).abs() < 1.0, "elsewhere: untouched ({})", w.temp[i]);
+            }
+        }
+        w.set_temperature_in(&Area::circle(Vec2::new(40.0, 40.0), 8.0), -1000.0);
+        assert!(w.temp.iter().all(|&t| t >= ABSOLUTE_ZERO), "never below absolute zero");
+    }
+
+    #[test]
+    fn painting_after_fire_burns_out_in_an_empty_world_does_not_crash() {
+        // Fire on its own burns out during a step; painting afterwards must not look up the
+        // particles that went.
+        let mut w = World::new(160.0, 100.0);
+        w.spawn_circle(Vec2::new(80.0, 60.0), 5.0, Material::Fire);
+        assert!(w.len() > 0);
+        for _ in 0..600 {
+            w.step(1.0 / 60.0);
+            w.spawn_circle(Vec2::new(40.0, 50.0), 1.0, Material::Fire);
+            w.spawn_circle(Vec2::new(120.0, 50.0), 2.0, Material::Sand);
+            w.erase_circle(Vec2::new(120.0, 50.0), 3.0);
+        }
     }
 
     #[test]

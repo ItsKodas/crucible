@@ -33,6 +33,12 @@ const SWIRL: f32 = 3.0;
 const FLAME_FADE: f32 = 2.2;
 const HEAT_FADE: f32 = 1.4;
 const SMOKE_FADE: f32 = 0.35;
+/// Plasma's flame fades as fire's does: each bit's flame lives only long enough to be drawn
+/// up into a pointed tongue.
+const PLASMA_FADE: f32 = 2.2;
+/// The most heat plasma puts into the air (deg C above ambient): a hot fire's, so its flames
+/// rise faster than the plasma itself does and point up off it, rather than trailing.
+const PLASMA_AIR_HEAT: f32 = 1500.0;
 /// Air speed limit (world units/s), for stability.
 const MAX_SPEED: f32 = 160.0;
 
@@ -49,6 +55,8 @@ pub struct Flame {
     pub flame: Vec<f32>,
     /// Smoke (soot) density.
     pub smoke: Vec<f32>,
+    /// Visible plasma flame (0..1): carried like the flame, drawn in plasma's colours.
+    pub plasma: Vec<f32>,
     /// Cells the air can't enter (covered by a solid or liquid particle).
     pub solid: Vec<bool>,
     scratch: [Vec<f32>; 4],
@@ -72,6 +80,7 @@ impl Flame {
             heat: vec![0.0; n],
             flame: vec![0.0; n],
             smoke: vec![0.0; n],
+            plasma: vec![0.0; n],
             solid: vec![false; n],
             scratch: std::array::from_fn(|_| vec![0.0; n]),
             active: false,
@@ -80,7 +89,7 @@ impl Flame {
     }
 
     pub fn clear(&mut self) {
-        for v in [&mut self.vx, &mut self.vy, &mut self.heat, &mut self.flame, &mut self.smoke] {
+        for v in [&mut self.vx, &mut self.vy, &mut self.heat, &mut self.flame, &mut self.smoke, &mut self.plasma] {
             v.iter_mut().for_each(|x| *x = 0.0);
         }
         self.active = false;
@@ -125,6 +134,32 @@ impl Flame {
         self.active = true;
     }
 
+    /// Feed plasma's flame at `p` (radius `r`, world units), as a fire feeds its own: the
+    /// cells there get at least `amount` plasma flame (softly less towards the edge), and the
+    /// air is heated (up to `PLASMA_AIR_HEAT`) so it rises, drawing each into a tongue.
+    pub fn feed_plasma(&mut self, p: Vec2, r: f32, amount: f32, heat: f32) {
+        let (cx, cy) = self.cell_of(p);
+        let k = (r / self.cell).ceil() as isize;
+        let r2 = (r / self.cell).powi(2);
+        let heat = heat.min(PLASMA_AIR_HEAT);
+        for dy in -k..=k {
+            for dx in -k..=k {
+                if ((dx * dx + dy * dy) as f32) > r2 {
+                    continue;
+                }
+                let (x, y) = (cx as isize + dx, cy as isize + dy);
+                if x < 0 || y < 0 || x >= self.nx as isize || y >= self.ny as isize {
+                    continue;
+                }
+                let i = self.idx(x as usize, y as usize);
+                let soft = 1.0 - (dx * dx + dy * dy) as f32 / r2.max(1.0);
+                self.plasma[i] = self.plasma[i].max(amount * soft);
+                self.heat[i] = self.heat[i].max(heat * soft);
+            }
+        }
+        self.active = true;
+    }
+
     /// Warm the air at `p` towards `heat` degrees above ambient (no flame): hot lava, embers.
     pub fn warm(&mut self, p: Vec2, heat: f32) {
         let (x, y) = self.cell_of(p);
@@ -142,14 +177,14 @@ impl Flame {
     pub fn follow(&mut self, wind: impl Fn(Vec2) -> Vec2 + Sync, k: f32) {
         let Some((x0, x1, y0, y1)) = self.last_box else { return };
         let (nx, h) = (self.nx, self.cell);
-        let (solid, heat, flame, smoke) = (&self.solid, &self.heat, &self.flame, &self.smoke);
+        let (solid, heat, flame, smoke, plasma) = (&self.solid, &self.heat, &self.flame, &self.smoke, &self.plasma);
         self.vx.par_chunks_mut(nx).zip(self.vy.par_chunks_mut(nx)).enumerate().for_each(|(y, (rx, ry))| {
             if y <= y0 || y >= y1 {
                 return;
             }
             for x in x0 + 1..x1 {
                 let i = y * nx + x;
-                if solid[i] || (heat[i] < 1.0 && flame[i] < 0.005 && smoke[i] < 0.002) {
+                if solid[i] || (heat[i] < 1.0 && flame[i] < 0.005 && smoke[i] < 0.002 && plasma[i] < 0.005) {
                     continue;
                 }
                 let w = wind(Vec2::new((x as f32 + 0.5) * h, (y as f32 + 0.5) * h));
@@ -192,6 +227,7 @@ impl Flame {
                     let busy = self.heat[i] > 1.0
                         || self.flame[i] > 0.005
                         || self.smoke[i] > 0.002
+                        || self.plasma[i] > 0.005
                         || self.vx[i].abs() + self.vy[i].abs() > 0.3;
                     if busy {
                         span = Some(span.map_or((x, x), |(a, _)| (a, x)));
@@ -279,13 +315,14 @@ impl Flame {
         self.advect_velocity(dt, bx);
         self.project(bx);
 
-        // Carry heat, flame and smoke along, and let them fade.
-        let fade = [(-HEAT_FADE * dt).exp(), (-FLAME_FADE * dt).exp(), (-SMOKE_FADE * dt).exp()];
-        for (k, f) in [0usize, 1, 2].into_iter().zip(fade) {
+        // Carry heat, flame, smoke and plasma along, and let them fade.
+        let fade = [(-HEAT_FADE * dt).exp(), (-FLAME_FADE * dt).exp(), (-SMOKE_FADE * dt).exp(), (-PLASMA_FADE * dt).exp()];
+        for (k, f) in [0usize, 1, 2, 3].into_iter().zip(fade) {
             let src = match k {
                 0 => std::mem::take(&mut self.heat),
                 1 => std::mem::take(&mut self.flame),
-                _ => std::mem::take(&mut self.smoke),
+                2 => std::mem::take(&mut self.smoke),
+                _ => std::mem::take(&mut self.plasma),
             };
             let mut out = std::mem::take(&mut self.scratch[1]);
             self.advect_scalar(&src, &mut out, dt, f, bx);
@@ -293,7 +330,8 @@ impl Flame {
             match k {
                 0 => self.heat = out,
                 1 => self.flame = out,
-                _ => self.smoke = out,
+                2 => self.smoke = out,
+                _ => self.plasma = out,
             }
         }
     }

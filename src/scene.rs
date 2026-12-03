@@ -477,6 +477,11 @@ pub fn color(m: Material, tint: f32, speed: f32, temp: f32) -> [f32; 3] {
         // Machines: wall-grey with a coloured face (red pumps air in, blue sucks it out).
         Material::Pump => [0.72, 0.30, 0.26],
         Material::Vacuum => [0.26, 0.42, 0.75],
+        // Plasma: violet-white, brighter the hotter.
+        Material::Plasma => {
+            let k = (0.85 + 0.15 * tint).min(1.0);
+            [0.82 * k, 0.70 * k, 1.0 * k]
+        }
         // Clone makes (yellow), void takes away (dark violet).
         Material::Clone => [0.86, 0.74, 0.22],
         Material::Void => [0.22, 0.12, 0.30],

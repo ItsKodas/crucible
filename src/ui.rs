@@ -24,7 +24,8 @@ pub const SLOT_BUTTONS: [MouseButton; 3] = [MouseButton::Left, MouseButton::Righ
 pub struct Ui {
     pub mx: f32,
     pub my: f32,
-    pressed: bool,
+    /// The left button went down this frame.
+    pub pressed: bool,
     /// Which buttons went down this frame, in slot order (left, right, middle).
     pressed_any: [bool; 3],
     down: bool,

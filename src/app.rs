@@ -95,12 +95,13 @@ enum ClipMode {
 }
 
 /// Apply a tool once over a whole line or rectangle (when a Shift or Ctrl stroke ends).
-fn apply_once(world: &mut World, tool: Tool, area: &Area, target: f32) {
+fn apply_once(world: &mut World, tool: Tool, area: &Area, target: f32, instant: bool) {
     match tool {
         Tool::Paint(m) => {
             world.spawn_in(area, m);
         }
         // A one-off dose, as a third of a second of the tool held.
+        Tool::Temperature if instant => world.set_temperature_in(area, target),
         Tool::Temperature => world.temper_in(area, target, 0.33),
         Tool::Erase => world.erase_in(area),
         Tool::Fling | Tool::Drag | Tool::Wind | Tool::Blast | Tool::Mic => {}
@@ -209,6 +210,9 @@ struct Controls {
     flow: f32,
     /// What the temperature tool heats or cools things to (deg C; set on its gauge).
     temperature: f32,
+    /// The temperature tool sets things to its temperature at once (rather than bringing them
+    /// there over a few seconds).
+    instant: bool,
     /// How finely the world is made (an index into `DENSITIES`).
     density: usize,
 }
@@ -278,6 +282,7 @@ pub async fn run() {
         eats: crate::machines::ALL,
         flow: crate::machines::FLOW,
         temperature: 1000.0,
+        instant: false,
         density: 1,
     };
     // The sound card, opened the first time a mic is placed (and whether that failed).
@@ -410,7 +415,7 @@ pub async fn run() {
     }
     // `--no-ui` hides the sidebar (for screenshots of the world alone).
     let show_ui = !args.iter().any(|a| a == "--no-ui");
-    let (left, top, bottom) = if show_ui { (hud::RAIL, hud::TOP, hud::BOTTOM) } else { (0.0, 0.0, 0.0) };
+    let (left, top, bottom) = if show_ui { (hud::RAIL, hud::top(), hud::BOTTOM) } else { (0.0, 0.0, 0.0) };
     let mut hud = hud::Hud::default();
     // For screenshots of the UI: `--open N` opens rail panel N (0..5), `--settings`,
     // `--scenes` and `--search text` open those.
@@ -597,7 +602,7 @@ pub async fn run() {
         let mut dragging = false;
         if let (Some((_, _, k)), Some(area)) = (shaped, &shaped_area) {
             if !down[k] {
-                apply_once(&mut world, c.tools[k], area, c.temperature);
+                apply_once(&mut world, c.tools[k], area, c.temperature, c.instant);
                 shaped = None;
             }
         } else {
@@ -609,6 +614,7 @@ pub async fn run() {
                     Tool::Paint(m) => {
                         world.spawn_in(&here, m);
                     }
+                    Tool::Temperature if c.instant => world.set_temperature_in(&here, c.temperature),
                     Tool::Temperature => world.temper_in(&here, c.temperature, frame_dt),
                     Tool::Erase => world.erase_in(&here),
                     // Fling particles with the mouse's velocity.
@@ -939,6 +945,13 @@ pub async fn run() {
                     let v: Vec<f32> = args.get(k + 1).map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
                     if v.len() >= 2 {
                         world.blast(SimVec::new(v[0], v[1]), 6.0, v.get(2).copied().unwrap_or(40000.0));
+                    }
+                }
+                // `--plasma x,y[,r]`: a ball of plasma there (to see it glow).
+                if let Some(k) = args.iter().position(|a| a == "--plasma") {
+                    let v: Vec<f32> = args.get(k + 1).map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+                    if v.len() >= 2 {
+                        world.spawn_in(&crate::brush::Area::circle(SimVec::new(v[0], v[1]), v.get(2).copied().unwrap_or(10.0)), Material::Plasma);
                     }
                 }
             }

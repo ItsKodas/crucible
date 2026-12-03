@@ -9,9 +9,22 @@ use crate::catalog::{self, Category};
 use crate::icons::{self, Icon};
 use crate::machines::{self, Kit};
 
-/// Bar sizes (pixels).
-pub(super) const TOP: f32 = 40.0;
+/// Bar sizes (pixels): the title strip (Crucible's own frame: its name and the window's
+/// buttons, the rest of it free to drag the window by), the toolbar under it, the bottom bar,
+/// and the rail.
+const TITLE: f32 = 30.0;
+const TOOLBAR: f32 = 40.0;
 pub(super) const BOTTOM: f32 = 38.0;
+
+/// The title strip's height (none with Windows' own frame, which has its own title bar).
+fn title() -> f32 {
+    if crate::frame::custom() { TITLE } else { 0.0 }
+}
+
+/// The height of everything along the top (the title strip and the toolbar).
+pub(super) fn top() -> f32 {
+    title() + TOOLBAR
+}
 pub(super) const RAIL: f32 = 48.0;
 
 /// The tools, with their keys and icons (always showing, down the bottom of the rail).
@@ -70,6 +83,8 @@ pub(super) struct Hud {
     mark: Option<Texture2D>,
     /// The temperature gauge's panel, while it shows (the temperature tool is on a button).
     gauge: Option<Rect>,
+    /// How much the gauge shows (1: all of it, while the mouse is on it; faint otherwise).
+    gauge_seen: f32,
 }
 
 /// One cell of a Makes or Eats row.
@@ -118,7 +133,7 @@ impl Hud {
     /// The screen areas the UI covers this frame (the mouse over them isn't in the world).
     pub fn covers(&self) -> Vec<Rect> {
         let (w, h) = (screen_width(), screen_height());
-        let mut r = vec![Rect::new(0.0, 0.0, w, TOP), Rect::new(0.0, h - BOTTOM, w, BOTTOM), Rect::new(0.0, TOP, RAIL, h - TOP - BOTTOM)];
+        let mut r = vec![Rect::new(0.0, 0.0, w, top()), Rect::new(0.0, h - BOTTOM, w, BOTTOM), Rect::new(0.0, top(), RAIL, h - top() - BOTTOM)];
         if let Some(k) = self.open {
             r.push(self.panel_rect(k));
         }
@@ -270,7 +285,7 @@ impl Hud {
         let t = top_layout();
         let w = 300.0;
         let rows = self.creations.len() as f32;
-        Rect::new((t.creations.x + t.creations.w - w).max(RAIL + 4.0), TOP + 4.0, w, 34.0 + rows * (ROW + 3.0) + 82.0)
+        Rect::new((t.creations.x + t.creations.w - w).max(RAIL + 4.0), top() + 4.0, w, 34.0 + rows * (ROW + 3.0) + 82.0)
     }
 
     fn results_rect(&self) -> Rect {
@@ -297,7 +312,7 @@ impl Hud {
                 _ => {}
             }
         }
-        Rect::new(RAIL + 6.0, TOP + 6.0, PANEL_W, 30.0 + rows * (ROW + 4.0) + chips as f32 * (CHIP_H + 3.0) + 6.0)
+        Rect::new(RAIL + 6.0, top() + 6.0, PANEL_W, 30.0 + rows * (ROW + 4.0) + chips as f32 * (CHIP_H + 3.0) + 6.0)
     }
 
     /// The material grid for a Makes or Eats list, beside the open panel.
@@ -346,10 +361,9 @@ const WINDOW_BUTTON: f32 = 46.0;
 
 fn top_layout() -> TopLayout {
     let w = screen_width();
-    let (y, bh) = (7.0, TOP - 14.0);
+    let (y, bh) = (title() + 7.0, TOOLBAR - 14.0);
     let b = |x: f32, w: f32| Rect::new(x, y, w, bh);
-    // (Crucible's mark first, over the rail.)
-    let o = RAIL;
+    let o = 0.0;
     let play = b(o + 8.0, 32.0);
     let step = b(o + 44.0, 32.0);
     let time_label = vec2(o + 86.0, y + bh * 0.5 + 5.0);
@@ -358,8 +372,8 @@ fn top_layout() -> TopLayout {
     let redo = b(o + 332.0, 32.0);
     let reset = b(o + 376.0, 32.0);
     let clear = b(o + 412.0, 32.0);
-    let window = crate::frame::custom().then(|| std::array::from_fn(|k| Rect::new(w - WINDOW_BUTTON * (3 - k) as f32, 0.0, WINDOW_BUTTON, TOP - 1.0)));
-    let right = if window.is_some() { w - 3.0 * WINDOW_BUTTON - 6.0 } else { w };
+    let window = crate::frame::custom().then(|| std::array::from_fn(|k| Rect::new(w - WINDOW_BUTTON * (3 - k) as f32, 0.0, WINDOW_BUTTON, TITLE)));
+    let right = w;
     let scenes = b(right - 96.0, 88.0);
     let creations = b(scenes.x - 112.0, 106.0);
     let gear = b(creations.x - 40.0, 34.0);
@@ -375,14 +389,14 @@ fn top_layout() -> TopLayout {
 
 fn settings_rect() -> Rect {
     let t = top_layout();
-    Rect::new((t.gear.x + t.gear.w - SETTINGS_W).max(RAIL + 4.0), TOP + 4.0, SETTINGS_W, SETTINGS_H)
+    Rect::new((t.gear.x + t.gear.w - SETTINGS_W).max(RAIL + 4.0), top() + 4.0, SETTINGS_W, SETTINGS_H)
 }
 
 fn scenes_rect() -> Rect {
     let t = top_layout();
     let rows = SCENES.len().div_ceil(3) as f32;
     let w = 3.0 * SCENE_W + 4.0 * 4.0;
-    Rect::new((t.scenes.x + t.scenes.w - w).max(RAIL + 4.0), TOP + 4.0, w, rows * (ROW + 4.0) + 8.0)
+    Rect::new((t.scenes.x + t.scenes.w - w).max(RAIL + 4.0), top() + 4.0, w, rows * (ROW + 4.0) + 8.0)
 }
 
 /// A button showing an icon (and its name when hovered). True when clicked.
@@ -430,21 +444,22 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     }
 
     // --- Top bar ---
-    draw_rectangle(0.0, 0.0, w, TOP, ui::PANEL);
-    draw_line(0.0, TOP, w, TOP, 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
-    // Crucible's mark, at the top of the rail.
-    let mark = hud.mark.get_or_insert_with(|| {
-        let (size, px) = crate::brand::mark(128);
-        let t = Texture2D::from_rgba8(size as u16, size as u16, &px);
-        t.set_filter(FilterMode::Linear);
-        t
-    });
-    let ms = TOP - 6.0;
-    let mr = Rect::new((RAIL - ms) * 0.5, 3.0, ms, ms);
-    draw_texture_ex(mark, mr.x, mr.y, WHITE, DrawTextureParams { dest_size: Some(vec2(ms, ms)), ..Default::default() });
-    draw_line(RAIL, 6.0, RAIL, TOP - 6.0, 1.0, Color::new(1.0, 1.0, 1.0, 0.06));
-    if ui.over(mr) {
-        hud.tip("Crucible", vec2(mr.x + 4.0, mr.y + mr.h + 4.0));
+    draw_rectangle(0.0, 0.0, w, top(), ui::PANEL);
+    draw_line(0.0, top(), w, top(), 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
+    // The title strip: Crucible's mark and name (the window's buttons come later), on a
+    // darker band; all of it but the buttons drags the window.
+    if title() > 0.0 {
+        draw_rectangle(0.0, 0.0, w, title(), Color::new(0.0, 0.0, 0.0, 0.22));
+        draw_line(0.0, title(), w, title(), 1.0, Color::new(1.0, 1.0, 1.0, 0.05));
+        let mark = hud.mark.get_or_insert_with(|| {
+            let (size, px) = crate::brand::mark(128);
+            let t = Texture2D::from_rgba8(size as u16, size as u16, &px);
+            t.set_filter(FilterMode::Linear);
+            t
+        });
+        let ms = title() - 8.0;
+        draw_texture_ex(mark, 12.0, 4.0, WHITE, DrawTextureParams { dest_size: Some(vec2(ms, ms)), ..Default::default() });
+        draw_text("Crucible", 12.0 + ms + 8.0, title() * 0.5 + 5.0, 17.0, ui::MUTED);
     }
     let t = top_layout();
     if icon_button(ui, hud, t.play, if c.paused { Icon::Play } else { Icon::Pause }, if c.paused { "Play  (Space)" } else { "Pause  (Space)" }, c.paused, true) {
@@ -555,13 +570,13 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
             .chain(t.views.iter())
             .map(|r| [r.x, r.y, r.w, r.h])
             .collect();
-        crate::frame::set_bar(TOP, controls);
+        crate::frame::set_bar(top(), controls);
     }
 
     // --- Rail ---
-    draw_rectangle(0.0, TOP, RAIL, h - TOP - BOTTOM, ui::PANEL);
-    draw_line(RAIL, TOP, RAIL, h - BOTTOM, 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
-    let slot_r = |k: usize| Rect::new(7.0, TOP + 8.0 + k as f32 * 42.0, RAIL - 14.0, 36.0);
+    draw_rectangle(0.0, top(), RAIL, h - top() - BOTTOM, ui::PANEL);
+    draw_line(RAIL, top(), RAIL, h - BOTTOM, 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
+    let slot_r = |k: usize| Rect::new(7.0, top() + 8.0 + k as f32 * 42.0, RAIL - 14.0, 36.0);
     for k in 0..RAIL_ICONS.len() {
         let r = slot_r(k);
         let (icon, name) = (RAIL_ICONS[k], Category::ALL[k].name());
@@ -730,15 +745,25 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     // scroll over it) to set what the tool heats or cools things to.
     hud.gauge = None;
     if c.tools.contains(&Tool::Temperature) {
-        let bar_h = (h - TOP - BOTTOM - 140.0).clamp(140.0, 320.0);
-        let bar = Rect::new(RAIL + 22.0, h - BOTTOM - 18.0 - bar_h, 22.0, bar_h);
+        let bar_h = (h - top() - BOTTOM - 140.0).clamp(140.0, 320.0);
+        // (Room under the bar for the Instant / Gradual switch.)
+        let bar = Rect::new(RAIL + 22.0, h - BOTTOM - 46.0 - bar_h, 22.0, bar_h);
         // As wide as what it shows: the marks beside the bar, and the temperature above it.
         let value = crate::scene::temperature_short(c.temperature);
         let marks_right = bar.x + bar.w + 8.0 + measure_text("100k", None, 14, 1.0).width;
         let value_right = bar.x + bar.w * 0.5 + 13.0 + measure_text(&value, None, 15, 1.0).width;
         let left = bar.x - 12.0;
-        let back = Rect::new(left, bar.y - 40.0, marks_right.max(value_right) + 10.0 - left, bar_h + 52.0);
-        panel(back);
+        let switch_right = left + 6.0 + measure_text("Gradual", None, 14, 1.0).width + 18.0;
+        let back = Rect::new(left, bar.y - 40.0, marks_right.max(value_right).max(switch_right) + 10.0 - left, bar_h + 80.0);
+        // Faint (to see the world behind it) unless the mouse is on it.
+        let near = ui.over(back) || ui.drag == Some(6);
+        let goal = if near { 1.0 } else { 0.2 };
+        hud.gauge_seen += (goal - hud.gauge_seen) * (1.0 - (-12.0 * get_frame_time()).exp());
+        let a = hud.gauge_seen;
+        let fade = |c: Color| Color::new(c.r, c.g, c.b, c.a * a);
+        draw_rectangle(back.x + 3.0, back.y + 4.0, back.w, back.h, fade(Color::new(0.0, 0.0, 0.0, 0.35)));
+        draw_rectangle(back.x, back.y, back.w, back.h, fade(Color::new(0.12, 0.13, 0.165, 0.97)));
+        draw_rectangle_lines(back.x, back.y, back.w, back.h, 1.0, fade(Color::new(1.0, 1.0, 1.0, 0.08)));
         hud.gauge = Some(back);
         let mut place = crate::sim::gauge_place(c.temperature);
         let grab = Rect::new(bar.x - 10.0, bar.y - 6.0, bar.w + 20.0, bar.h + 12.0);
@@ -757,23 +782,37 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
             let (s0, s1) = (k as f32 / SLICES as f32, (k + 1) as f32 / SLICES as f32);
             let [r, g, b] = crate::scene::heat_color(crate::sim::gauge_temperature((s0 + s1) * 0.5));
             let (y0, y1) = (bar.y + bar.h * (1.0 - s1), bar.y + bar.h * (1.0 - s0));
-            draw_rectangle(bar.x, y0, bar.w, y1 - y0 + 0.5, Color::new(r, g, b, 1.0));
+            draw_rectangle(bar.x, y0, bar.w, y1 - y0 + 0.5, Color::new(r, g, b, a));
         }
-        draw_rectangle_lines(bar.x, bar.y, bar.w, bar.h, 1.0, Color::new(1.0, 1.0, 1.0, 0.25));
+        draw_rectangle_lines(bar.x, bar.y, bar.w, bar.h, 1.0, fade(Color::new(1.0, 1.0, 1.0, 0.25)));
         // Marks along it.
         for (t, label) in [(crate::sim::ABSOLUTE_ZERO, "0 K"), (0.0, "0 C"), (100.0, "100"), (1000.0, "1k"), (100_000.0, "100k"), (crate::sim::HOTTEST, "15M")] {
             let y = bar.y + bar.h * (1.0 - crate::sim::gauge_place(t));
-            draw_line(bar.x + bar.w, y, bar.x + bar.w + 5.0, y, 1.0, ui::MUTED);
-            draw_text(label, bar.x + bar.w + 8.0, y + 5.0, 14.0, ui::MUTED);
+            draw_line(bar.x + bar.w, y, bar.x + bar.w + 5.0, y, 1.0, fade(ui::MUTED));
+            draw_text(label, bar.x + bar.w + 8.0, y + 5.0, 14.0, fade(ui::MUTED));
         }
         // Where it is set: a handle across it, and the temperature above.
         let y = bar.y + bar.h * (1.0 - place);
-        draw_rectangle(bar.x - 5.0, y - 2.0, bar.w + 10.0, 4.0, WHITE);
-        draw_triangle(vec2(bar.x - 11.0, y - 6.0), vec2(bar.x - 11.0, y + 6.0), vec2(bar.x - 4.0, y), WHITE);
+        draw_rectangle(bar.x - 5.0, y - 2.0, bar.w + 10.0, 4.0, fade(WHITE));
+        draw_triangle(vec2(bar.x - 11.0, y - 6.0), vec2(bar.x - 11.0, y + 6.0), vec2(bar.x - 4.0, y), fade(WHITE));
         let [r, g, b] = crate::scene::heat_color(c.temperature);
-        draw_circle(bar.x + bar.w * 0.5, back.y + 16.0, 7.0, Color::new(r, g, b, 1.0));
-        draw_text(&value, bar.x + bar.w * 0.5 + 13.0, back.y + 21.0, 15.0, ui::TEXT);
-        if ui.over(back) {
+        draw_circle(bar.x + bar.w * 0.5, back.y + 16.0, 7.0, Color::new(r, g, b, a));
+        draw_text(&value, bar.x + bar.w * 0.5 + 13.0, back.y + 21.0, 15.0, fade(ui::TEXT));
+        // Instant (straight to the temperature) or gradual (there over a few seconds).
+        let switch = Rect::new(back.x + 6.0, bar.y + bar.h + 12.0, back.w - 12.0, 22.0);
+        let hot = ui.over(switch);
+        let fill = if c.instant { ui::ACTIVE } else if hot { ui::HOVER } else { ui::BUTTON };
+        draw_rectangle(switch.x, switch.y, switch.w, switch.h, fade(fill));
+        let label = if c.instant { "Instant" } else { "Gradual" };
+        let lw = measure_text(label, None, 14, 1.0).width;
+        draw_text(label, switch.x + (switch.w - lw) * 0.5, switch.y + 15.0, 14.0, fade(ui::TEXT));
+        if hot && ui.pressed {
+            c.instant = !c.instant;
+        }
+        if hot {
+            let tip = if c.instant { "Instant: what the tool touches is that temperature at once (click for gradual)" } else { "Gradual: what the tool touches gets there over a few seconds (click for instant)" };
+            hud.tip(tip, vec2(back.x + back.w + 8.0, switch.y));
+        } else if ui.over(back) {
             hud.tip("What the Temperature tool heats or cools things to: drag, or scroll here", vec2(back.x + back.w + 8.0, back.y + 10.0));
         }
     }

@@ -40,6 +40,15 @@ void main() {
 }
 "#;
 
+/// Plain colour, for drawing lines additively (plasma's sparks): light added, scaled by alpha.
+const ADD_FRAG: &str = r#"#version 100
+precision mediump float;
+varying lowp vec4 color;
+void main() {
+    gl_FragColor = vec4(color.rgb * color.a, 1.0);
+}
+"#;
+
 /// Additive stamp: the blob texture times the per-particle channel colour.
 const SPLAT_FRAG: &str = r#"#version 100
 precision mediump float;
@@ -413,7 +422,7 @@ void main() {
 /// is, `base` its colour, and `kind` how it looks: 0 metal (brushed, with a bright bevel), 1
 /// rubber (matte), 2 fabric (a woven check), 3 string (fibrous), 4 wax (creamy, a little
 /// see-through), 5 powder (gritty), 6 molten metal (glossy, with highlights drifting over it;
-/// its heat glow comes from the glow pass).
+/// its heat glow comes from the glow pass), 7 clone, 8 void, 9 brick.
 const GENERIC_FRAG: &str = r#"
 uniform vec3 base;
 uniform float kind;
@@ -553,7 +562,8 @@ void main() {
 }
 "#;
 
-/// Fire, from the air field (see flame.rs): red = flame, green = smoke, blue = air heat. The
+/// Fire, from the air field (see flame.rs): red = flame, green = smoke, blue = air heat, alpha
+/// = plasma's flame (the same flicker, coloured violet to white-blue). The
 /// field is already one continuous, swirling flame; this adds fine flicker that rises through
 /// it and colours it by how much flame there is: a white-yellow core, yellow, orange, then a
 /// see-through deep red at the tips, with a warm glow from the hot air around it. Drawn
@@ -563,7 +573,14 @@ void main() {
     vec4 f = texture2D(Texture, uv);
     float d = f.r;
     float heat = f.b;
-    if (d < 0.003 && heat < 0.01) discard;
+    // (Plasma's flame, softened over its neighbours so it is smooth.)
+    vec2 o = texel * 0.75;
+    float pl = f.a * 0.25
+        + (texture2D(Texture, uv + vec2(o.x, 0.0)).a + texture2D(Texture, uv - vec2(o.x, 0.0)).a
+         + texture2D(Texture, uv + vec2(0.0, o.y)).a + texture2D(Texture, uv - vec2(0.0, o.y)).a) * 0.125
+        + (texture2D(Texture, uv + o).a + texture2D(Texture, uv - o).a
+         + texture2D(Texture, uv + vec2(o.x, -o.y)).a + texture2D(Texture, uv + vec2(-o.x, o.y)).a) * 0.0625;
+    if (d < 0.003 && heat < 0.01 && pl < 0.003) discard;
     vec2 wp = world_pos();
     float n = vnoise(vec2(wp.x * 0.6, wp.y * 0.35 + time * 6.0)) * 0.6
             + vnoise(vec2(wp.x * 1.6, wp.y * 1.0 + time * 11.0)) * 0.4;
@@ -573,8 +590,44 @@ void main() {
     col = mix(col, vec3(1.0, 0.75, 0.22), smoothstep(0.5, 0.95, v));
     col = mix(col, vec3(1.0, 0.96, 0.82), smoothstep(0.95, 1.4, v));
     float a = smoothstep(0.0, 0.35, v);
-    vec3 glow = vec3(1.0, 0.42, 0.10) * smoothstep(0.05, 0.9, heat) * 0.18;
-    gl_FragColor = vec4(col * a + glow, 1.0);
+    // Plasma's flame: the same flicker, from a see-through deep violet at its tips through
+    // violet and lavender to a blue-white core.
+    float pv = clamp(pl * (0.7 + 0.6 * n) * 1.5, 0.0, 1.6);
+    vec3 pc = vec3(0.30, 0.04, 0.55) * smoothstep(0.0, 0.2, pv);
+    pc = mix(pc, vec3(0.62, 0.25, 1.0), smoothstep(0.15, 0.5, pv));
+    pc = mix(pc, vec3(0.80, 0.62, 1.0), smoothstep(0.5, 0.95, pv));
+    pc = mix(pc, vec3(0.95, 0.78, 1.0), smoothstep(0.95, 1.4, pv));
+    float pa = smoothstep(0.0, 0.35, pv);
+    // The hot air glows warm, or violet around plasma.
+    vec3 tint = mix(vec3(1.0, 0.42, 0.10), vec3(0.55, 0.30, 1.0), smoothstep(0.0, 0.02, pl));
+    vec3 glow = tint * smoothstep(0.05, 0.9, heat) * 0.18;
+    gl_FragColor = vec4(col * a + pc * pa + glow, 1.0);
+}
+"#;
+
+/// Plasma's body (drawn additively, under its flame): a bright violet glow, brightest where
+/// it is thickest, with soft wavy bands of light flowing through it (ridged noise, gently
+/// warped). Red = how much plasma is here. Its flame comes from the air (see `FLAME_FRAG`).
+const PLASMA_FRAG: &str = r#"
+float ridge(vec2 p) { return 1.0 - abs(vnoise(p) * 2.0 - 1.0); }
+
+void main() {
+    float d = texture2D(Texture, uv).r;
+    if (d < 0.01) discard;
+    vec2 wp = world_pos();
+    vec2 warp = vec2(vnoise(wp * 0.3 + vec2(time * 0.9, 0.0)), vnoise(wp * 0.3 + vec2(0.0, -time * 1.1))) * 2.2;
+    vec2 q = wp * 0.5 + warp;
+    float w1 = pow(ridge(q + vec2(0.0, -time * 1.8)), 5.0);
+    float w2 = pow(ridge(q * 1.7 + vec2(time * 1.3, time * 0.6)), 7.0);
+    float waves = w1 + 0.6 * w2;
+    float n = vnoise(vec2(wp.x * 0.5, wp.y * 0.5 - time * 2.0));
+    float body = smoothstep(0.0, 0.5, d) * (0.7 + 0.3 * n);
+    float core = smoothstep(0.35, 1.0, min(d, 1.0)) * 0.7;
+    vec3 col = vec3(0.26, 0.07, 0.52) * body;
+    col += vec3(0.40, 0.18, 0.70) * core * (0.6 + 0.4 * n);
+    col += vec3(0.80, 0.72, 1.0) * waves * smoothstep(0.1, 0.55, d) * 0.55;
+    // (Dimmed, so its flame's tongues show through it.)
+    gl_FragColor = vec4(col * 0.65, 1.0);
 }
 "#;
 
@@ -638,6 +691,8 @@ const STEAM_SPLAT: f32 = 5.5;
 const OIL_SPLAT: f32 = 2.6;
 const ASH_SPLAT: f32 = 2.6;
 const SMOKE_SPLAT: f32 = 10.0;
+/// Plasma's body is a wide, soft glow.
+const PLASMA_SPLAT: f32 = 6.0;
 /// The glow halo is much wider than the particle.
 const GLOW_SPLAT: f32 = 5.0;
 
@@ -682,6 +737,8 @@ pub struct Renderer {
     blast_mat: Shader,
     generic_mat: Shader,
     fire_mat: Shader,
+    plasma_mat: Shader,
+    spark_mat: Shader,
     air_smoke_mat: Shader,
     smoke_mat: Shader,
     steam_mat: Shader,
@@ -912,6 +969,8 @@ impl Renderer {
                 &["Detail"],
             ),
             fire_mat: material(&format!("{COMMON}{FLAME_FRAG}"), glow_blend, uniforms(), &[]),
+            plasma_mat: material(&format!("{COMMON}{PLASMA_FRAG}"), glow_blend, uniforms(), &[]),
+            spark_mat: material(ADD_FRAG, glow_blend, vec![], &[]),
             air_smoke_mat: material(&format!("{COMMON}{AIR_SMOKE_FRAG}"), over, uniforms(), &[]),
             smoke_mat: material(&format!("{COMMON}{SMOKE_FRAG}"), over, uniforms(), &[]),
             steam_mat: material(&format!("{COMMON}{STEAM_FRAG}"), over, uniforms(), &["Extra"]),
@@ -971,7 +1030,7 @@ impl Renderer {
             px[0] = to_byte(f.flame[k]);
             px[1] = to_byte(f.smoke[k]);
             px[2] = to_byte(f.heat[k] / 900.0);
-            px[3] = 255;
+            px[3] = to_byte(f.plasma[k]);
         }
         tex.update(img);
         let dest = DrawTextureParams {
@@ -1083,7 +1142,8 @@ impl Renderer {
                 Material::Steam => stamp(STEAM_SPLAT, Color::new(0.0, 0.0, 0.6 * k, 0.0), p),
                 _ => {}
             }
-            if hot > 0.0 {
+            // (Plasma glows its own colour, as a flame in the air: see `FLAME_FRAG`.)
+            if hot > 0.0 && world.mat[i] != Material::Plasma {
                 stamp(GLOW_SPLAT, Color::new(0.0, 0.0, 0.0, 0.35 * k * hot), p);
             }
         }
@@ -1302,8 +1362,90 @@ impl Renderer {
         composite(&self.steam_mat, &rt2);
         composite(&self.smoke_mat, &rt3);
         composite(&self.glow_mat, &rt2);
+        // Plasma's body, through the scratch field (its flame is in the air, drawn next).
+        if world.mat.contains(&Material::Plasma) {
+            set_camera(&world_cam(&rt7));
+            clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+            gl_use_material(&self.splat_mat);
+            for i in 0..world.len() {
+                if world.mat[i] == Material::Plasma {
+                    stamp(PLASMA_SPLAT, Color::new(k, 0.0, 0.0, 0.0), vec2(world.pos[i].x, world.pos[i].y));
+                }
+            }
+            gl_use_default_material();
+            set_default_camera();
+            composite(&self.plasma_mat, &rt7);
+        }
         self.draw_air(world, ox, oy, scale);
         draw_embers(world, ox, oy, scale);
+        gl_use_material(&self.spark_mat);
+        draw_sparks(world, ox, oy, scale);
+        gl_use_default_material();
+    }
+}
+
+/// Plasma's sparks: short, jagged hot-pink zaps from one bit of plasma to another nearby (and
+/// now and then out past its edge), struck afresh 20 times a second (more of them for more
+/// plasma), each a hot-pink stroke with a bright line down its middle. Drawn as added light
+/// (with `ADD_FRAG`), so they shine over the bright plasma rather than darken it.
+fn draw_sparks(world: &World, ox: f32, oy: f32, scale: f32) {
+    let plasma: Vec<usize> = (0..world.len()).filter(|&i| world.mat[i] == Material::Plasma).collect();
+    if plasma.len() < 3 {
+        return;
+    }
+    let tick = (get_time() * 20.0) as u64;
+    let mut seed = tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (plasma.len() as u64).wrapping_mul(0xD1B5_4A32_D192_ED03) | 1;
+    let mut rand = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f32 / (1u64 << 53) as f32
+    };
+    let pick = |r: f32| world.pos[plasma[((r * plasma.len() as f32) as usize).min(plasma.len() - 1)]];
+    let to_screen = |p: Vec2| vec2(ox + p.x * scale, oy + p.y * scale);
+    let sparks = (plasma.len() / 12).clamp(2, 16);
+    for _ in 0..sparks {
+        let a = pick(rand());
+        // The farthest of a few tries still close enough to jump to (a third of them leap
+        // out into the air instead).
+        let mut b = a;
+        if rand() < 0.33 {
+            let (ang, len) = (rand() * std::f32::consts::TAU, (3.0 + 4.0 * rand()) * DIAMETER);
+            b = a + Vec2::new(ang.cos(), ang.sin()) * len;
+        }
+        for _ in 0..if b == a { 5 } else { 0 } {
+            let c = pick(rand());
+            let d = c.distance(a);
+            if d < 9.0 * DIAMETER && d > b.distance(a) {
+                b = c;
+            }
+        }
+        if b.distance(a) < 1.5 * DIAMETER {
+            continue;
+        }
+        // Jagged: split each segment, kicking its middle sideways (less each time).
+        let mut pts = vec![vec2(a.x, a.y), vec2(b.x, b.y)];
+        let mut sway = 0.45 * b.distance(a);
+        for _ in 0..3 {
+            let mut next = Vec::with_capacity(pts.len() * 2);
+            for w in pts.windows(2) {
+                let (p, q) = (w[0], w[1]);
+                next.push(p);
+                next.push((p + q) * 0.5 + (q - p).perp().normalize_or_zero() * (rand() - 0.5) * sway);
+            }
+            next.push(*pts.last().unwrap());
+            pts = next;
+            sway *= 0.5;
+        }
+        let bright = 0.55 + 0.45 * rand();
+        for w in pts.windows(2) {
+            let (p, q) = (to_screen(w[0]), to_screen(w[1]));
+            draw_line(p.x, p.y, q.x, q.y, (0.35 * DIAMETER * scale).max(2.0), Color::new(1.0, 0.15, 0.6, 0.75 * bright));
+        }
+        for w in pts.windows(2) {
+            let (p, q) = (to_screen(w[0]), to_screen(w[1]));
+            draw_line(p.x, p.y, q.x, q.y, (0.12 * DIAMETER * scale).max(1.0), Color::new(1.0, 0.7, 0.9, bright));
+        }
     }
 }
 

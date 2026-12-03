@@ -12,7 +12,7 @@ everything behaves like what it is.
 Get `crucible.exe` from the [latest release](https://github.com/ItsKodas/crucible/releases/latest) and run it (Windows; nothing to install). It keeps itself up to date: on startup it checks for a newer release, and if there is one, the settings button (⚙) gets a dot and Settings offers it: **Download**, then **Restart to update**. From a terminal, `crucible.exe --update` does the same, and `crucible.exe --version` says which you have (it opens as a window, so in PowerShell or cmd pipe it, as in `crucible.exe --update | Out-Host`, to have the terminal wait for it). `--no-update-check` skips the check.
 
 A 2D physics sandbox prototype in Rust. Sand, water, ice, steam, lava, stone, glass, molten glass,
-wood, oil, fire, smoke, ash, gunpowder, TNT, string, fabric, rubber, wax and metals (iron, steel, copper, tin, bronze) are
+wood, oil, fire, smoke, ash, gunpowder, TNT, plasma, string, fabric, rubber, wax and metals (iron, steel, copper, tin, bronze) are
 position-based dynamics particles with real mass, momentum and temperature. Every material has a temperature and a molten or
 frozen form.
 
@@ -22,7 +22,7 @@ frozen form.
 cargo run --release
 ```
 
-**The screen.** The top bar has play/pause and step, the time-scale slider, undo/redo, reset and clear, a search box, the views (1-6) and, at the right, the world and sound settings (the gear) and the test scenes. Down the left is a rail of icons, one per category: Earth, Water, Metal, Fire, Soft and Build, and below them the tools, always showing: heat, freeze, erase, fling, drag, wind, blast and the mic (hover one for its name and key; click it with any mouse button to put it on that button). Click an icon to open its panel of substances; picking a substance with more than one state (water: water, ice, steam; iron: iron, molten iron, rust) shows its states to pick from. The panel stays open while you paint, so you can try several; Esc or its icon closes it. Or press `/` and type a name: "steam", "cop", "erase" (Enter puts the first match on the left button). The bottom bar shows what each mouse button holds, the brush shape and size, and the frame rate; a small card in the corner of the world shows what is under the cursor. Crucible draws its own window frame on Windows: the top bar is the title bar (drag its empty parts to move the window, double-click to maximise), with minimise, maximise and close at its right; the edges resize as usual. `--native-frame` brings back the system title bar.
+**The screen.** The top bar has play/pause and step, the time-scale slider, undo/redo, reset and clear, a search box, the views (1-6) and, at the right, the world and sound settings (the gear) and the test scenes. Down the left is a rail of icons, one per category: Earth, Water, Metal, Fire, Soft and Build, and below them the tools, always showing: heat, freeze, erase, fling, drag, wind, blast and the mic (hover one for its name and key; click it with any mouse button to put it on that button). Click an icon to open its panel of substances; picking a substance with more than one state (water: water, ice, steam; iron: iron, molten iron, rust) shows its states to pick from. The panel stays open while you paint, so you can try several; Esc or its icon closes it. Or press `/` and type a name: "steam", "cop", "erase" (Enter puts the first match on the left button). The bottom bar shows what each mouse button holds, the brush shape and size, and the frame rate; a small card in the corner of the world shows what is under the cursor. Crucible draws its own window frame on Windows: a thin title strip along the very top, with Crucible's name and minimise, maximise and close, is free to drag the window by (double-click to maximise), with the toolbar under it (its empty parts drag too); the edges resize as usual. `--native-frame` brings back the system title bar.
 
 Each mouse button has its own tool, as in Powder Toy: click a material or tool with the left, right or middle button to put it on that button (left red, right blue, middle green; by default sand, erase and fling). Tools also have keys (which set the left button's tool):
 
@@ -35,7 +35,7 @@ Each mouse button has its own tool, as in Powder Toy: click a material or tool w
 | Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo the last stroke, scene load or clear (this also rewinds the simulation since) |
 | Ctrl+C / Ctrl+V | Copy: drag over an area (it is highlighted) to copy everything in it. Paste: the copy follows the cursor, see-through; click to put it down (it replaces what is there; solids come out whole, with their bonds, links, heat and lists). Esc or right-click cancels |
 | `/` | Search materials and tools by name; Esc closes it (or whatever is open) |
-| H / E / G / D | Temperature / erase / fling / drag tool (drag carries whatever is in the brush and holds it up; metal it bends instead). The Temperature tool heats or cools what it is held on towards the temperature set on its gauge, which shows at the bottom left while the tool is on a mouse button: drag the gauge (or scroll over it) from absolute zero (-273.15 C) at the bottom, through room temperature halfway, to 15 million C (the heat at the core of the Sun) at the top. Things get there in a few seconds, wherever they start |
+| H / E / G / D | Temperature / erase / fling / drag tool (drag carries whatever is in the brush and holds it up; metal it bends instead). The Temperature tool heats or cools what it is held on towards the temperature set on its gauge, which shows at the bottom left while the tool is on a mouse button: drag the gauge (or scroll over it) from absolute zero (-273.15 C) at the bottom, through room temperature halfway, to 15 million C (the heat at the core of the Sun) at the top. Things get there in a few seconds, wherever they start; the switch under the gauge turns that to Instant, setting what the tool touches to the temperature at once. The gauge fades almost away while the mouse is off it, so it doesn't hide the world |
 | W / B | Wind tool (blows air along your stroke, and keeps blowing that way while held still) / blast tool (a burst of pressure on each click, which spreads out as a blast wave) |
 | M | Mic tool: click to place the microphone and hear the world (click elsewhere or drag to move it, click on it to take it away) |
 | Mouse wheel | Brush size |
@@ -125,8 +125,9 @@ Once per frame, heat flows between touching particles based on each material's c
 | Sand | Molten glass | above 1700 °C |
 | Molten glass | Glass | below 1400 °C (glass re-melts above 1500 °C) |
 | Lava | Stone | below 1100 °C (stone melts back into lava above 1200 °C) |
+| Anything that moves | Plasma | above 8000 °C: it comes apart into a light, rising gas that sheds its heat fast, a bright violet glow with soft waves of light flowing through it, a smooth violet flame carried up off it by the air just as fire's is, and hot-pink sparks zapping between its bits. Below 7000 °C it turns back into what it was (painted plasma, which was never anything else, cools into smoke). |
 
-Walls never melt.
+Walls never melt, and walls and machines never turn into plasma.
 
 ### Ice, stone and glass (`src/rigid.rs`)
 
@@ -168,7 +169,7 @@ cargo test --release                # material table: phase changes, viscosity c
 cargo run --release -- --snapshot   # renders the demo to target/snapshots/*.png (plain squares)
 cargo run --release -- --shot target/shot.png 240   # runs the game for 240 frames, saves a screenshot
 cargo run --release -- --scene empty --creation house --shot target/shot.png 240   # --creation NAME [x,y]: start with a creation put down
-cargo run --release -- --scene demolition --blast 121,177 --shot target/shot.png 100   # --blast x,y[,power]: a blast there one second in (to see things break)
+cargo run --release -- --scene demolition --blast 121,177 --shot target/shot.png 100   # --blast x,y[,power]: a blast there one second in (to see things break); --plasma x,y: a ball of plasma there
 cargo run --release -- --wav target/sound.wav 6 --scene workshop --mic 160,120   # records what a mic hears to a WAV (--ignite x,y lights a spot after a second; --air-only keeps just the real air)
 ```
 
