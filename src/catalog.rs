@@ -17,12 +17,14 @@ pub enum Category {
     Water,
     Metal,
     Fire,
+    Gas,
     Soft,
     Build,
+    Power,
 }
 
 impl Category {
-    pub const ALL: [Category; 6] = [Category::Earth, Category::Water, Category::Metal, Category::Fire, Category::Soft, Category::Build];
+    pub const ALL: [Category; 8] = [Category::Earth, Category::Water, Category::Metal, Category::Fire, Category::Gas, Category::Soft, Category::Build, Category::Power];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -30,8 +32,10 @@ impl Category {
             Category::Water => "Water",
             Category::Metal => "Metal",
             Category::Fire => "Fire",
+            Category::Gas => "Gas",
             Category::Soft => "Soft",
             Category::Build => "Build",
+            Category::Power => "Power",
         }
     }
 
@@ -39,17 +43,18 @@ impl Category {
         use Material::*;
         match self {
             Category::Earth => &[
-                Substance { name: "Sand", states: &[Sand, MoltenGlass, Glass] },
-                Substance { name: "Rock", states: &[Stone, Lava] },
+                Substance { name: "Sand", states: &[Sand, MoltenGlass, Glass, GlassVapour] },
+                Substance { name: "Rock", states: &[Stone, Lava, RockVapour] },
                 Substance { name: "Ash", states: &[Ash] },
+                Substance { name: "Coal", states: &[Coal] },
             ],
-            Category::Water => &[Substance { name: "Water", states: &[Water, Ice, Steam] }, Substance { name: "Oil", states: &[Oil] }],
+            Category::Water => &[Substance { name: "Water", states: &[Water, Ice, Steam] }, Substance { name: "Oil", states: &[Oil, FrozenOil, OilVapour] }],
             Category::Metal => &[
-                Substance { name: "Iron", states: &[Iron, MoltenIron, Rust] },
-                Substance { name: "Steel", states: &[Steel, MoltenSteel] },
-                Substance { name: "Copper", states: &[Copper, MoltenCopper] },
-                Substance { name: "Tin", states: &[Tin, MoltenTin] },
-                Substance { name: "Bronze", states: &[Bronze, MoltenBronze] },
+                Substance { name: "Iron", states: &[Iron, MoltenIron, IronVapour, Rust] },
+                Substance { name: "Steel", states: &[Steel, MoltenSteel, SteelVapour] },
+                Substance { name: "Copper", states: &[Copper, MoltenCopper, CopperVapour] },
+                Substance { name: "Tin", states: &[Tin, MoltenTin, TinVapour] },
+                Substance { name: "Bronze", states: &[Bronze, MoltenBronze, BronzeVapour] },
             ],
             Category::Fire => &[
                 Substance { name: "Fire", states: &[Fire] },
@@ -58,9 +63,14 @@ impl Category {
                 Substance { name: "TNT", states: &[Tnt] },
                 Substance { name: "Plasma", states: &[Plasma] },
             ],
+            Category::Gas => &[
+                Substance { name: "Oxygen", states: &[Oxygen, LiquidOxygen, SolidOxygen] },
+                Substance { name: "Hydrogen", states: &[Hydrogen, LiquidHydrogen, SolidHydrogen] },
+                Substance { name: "Carbon dioxide", states: &[CarbonDioxide, DryIce] },
+            ],
             Category::Soft => &[
                 Substance { name: "Wood", states: &[Wood] },
-                Substance { name: "Wax", states: &[Wax, MoltenWax] },
+                Substance { name: "Wax", states: &[Wax, MoltenWax, WaxVapour] },
                 Substance { name: "Rubber", states: &[Rubber, MoltenRubber] },
                 Substance { name: "String", states: &[String] },
                 Substance { name: "Fabric", states: &[Fabric] },
@@ -69,10 +79,17 @@ impl Category {
                 Substance { name: "Wall", states: &[Wall] },
                 Substance { name: "Brick", states: &[Brick] },
                 Substance { name: "Mortar", states: &[Mortar] },
+                Substance { name: "Ceramic", states: &[Ceramic, MoltenCeramic, CeramicVapour] },
                 Substance { name: "Pump", states: &[Pump] },
                 Substance { name: "Vacuum", states: &[Vacuum] },
                 Substance { name: "Clone", states: &[Clone] },
                 Substance { name: "Void", states: &[Void] },
+            ],
+            Category::Power => &[
+                Substance { name: "Battery", states: &[Battery] },
+                Substance { name: "Photon", states: &[Photon] },
+                Substance { name: "Lamp", states: &[Lamp] },
+                Substance { name: "Laser", states: &[Laser] },
             ],
         }
     }

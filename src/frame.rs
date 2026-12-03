@@ -85,6 +85,8 @@ mod win {
     pub const WM_NCCALCSIZE: u32 = 0x0083;
     pub const WM_NCHITTEST: u32 = 0x0084;
     pub const WM_CLOSE: u32 = 0x0010;
+    pub const WM_SYSCOMMAND: u32 = 0x0112;
+    pub const SC_KEYMENU: usize = 0xF100;
     pub const SWP_NOSIZE: u32 = 0x1;
     pub const SWP_NOMOVE: u32 = 0x2;
     pub const SWP_NOZORDER: u32 = 0x4;
@@ -138,6 +140,9 @@ unsafe extern "system" fn frame_proc(h: win::Hwnd, msg: u32, wp: usize, lp: isiz
             }
             0
         }
+        // Alt on its own would open the window's menu (and swallow the next keys): Alt is for
+        // pinning (see pins.rs), so it doesn't.
+        WM_SYSCOMMAND if wp & 0xFFF0 == SC_KEYMENU => 0,
         WM_NCHITTEST => {
             let mut p = Point { x: (lp & 0xffff) as i16 as i32, y: ((lp >> 16) & 0xffff) as i16 as i32 };
             let mut r = Rect { left: 0, top: 0, right: 0, bottom: 0 };

@@ -76,6 +76,11 @@ enum Tool {
     Blast,
     /// Place (or move) the microphone.
     Mic,
+    /// Spark the conductors under it (see electric.rs): once per click, or all the time it is
+    /// held (Constant), at the voltage set beside it.
+    Spark,
+    /// A bolt of lightning from the sky, on each click.
+    Lightning,
 }
 
 /// A Shift (straight line) or Ctrl (rectangle) stroke.
@@ -104,7 +109,11 @@ fn apply_once(world: &mut World, tool: Tool, area: &Area, target: f32, instant: 
         Tool::Temperature if instant => world.set_temperature_in(area, target),
         Tool::Temperature => world.temper_in(area, target, 0.33),
         Tool::Erase => world.erase_in(area),
-        Tool::Fling | Tool::Drag | Tool::Wind | Tool::Blast | Tool::Mic => {}
+        Tool::Spark => {
+            let volts = world.params.voltage;
+            world.spark_in(area, volts);
+        }
+        Tool::Fling | Tool::Drag | Tool::Wind | Tool::Blast | Tool::Mic | Tool::Lightning => {}
     }
 }
 
@@ -213,6 +222,8 @@ struct Controls {
     /// The temperature tool sets things to its temperature at once (rather than bringing them
     /// there over a few seconds).
     instant: bool,
+    /// The Spark tool sparks all the time it is held (rather than once per click).
+    constant: bool,
     /// How finely the world is made (an index into `DENSITIES`).
     density: usize,
 }
@@ -245,6 +256,8 @@ fn tool_name(t: Tool) -> &'static str {
         Tool::Wind => "Wind",
         Tool::Blast => "Blast",
         Tool::Mic => "Mic",
+        Tool::Spark => "Spark",
+        Tool::Lightning => "Lightning",
     }
 }
 
@@ -282,6 +295,7 @@ pub async fn run() {
         flow: crate::machines::FLOW,
         temperature: 1000.0,
         instant: false,
+        constant: false,
         density: 1,
     };
     // The sound card, opened the first time a mic is placed (and whether that failed).
@@ -303,6 +317,8 @@ pub async fn run() {
     let mut mic_removed = false;
     // A left-button stroke belongs to whatever it started on: the sidebar or the world.
     let mut in_world = [false; 3];
+    // A left click that pinned (see below): it doesn't also paint, until it is let go.
+    let mut pin_click = false;
     // Copy and paste.
     let mut density_change: Option<usize> = None;
     let mut clip_mode = ClipMode::Off;
@@ -311,6 +327,8 @@ pub async fn run() {
     let mut library = crate::creations::Library::load();
 
     let (mut sim_ms, mut render_ms, mut frame_ms) = (Smooth(0.0), Smooth(0.0), Smooth(16.0));
+    let timings = std::env::args().any(|a| a == "--timings");
+    let mut timings_last = 0u64;
     let mut last_stats = world.stats;
     let mut renderer = Renderer::new();
 
@@ -397,10 +415,34 @@ pub async fn run() {
             "wind" => Some(Tool::Wind),
             "blast" => Some(Tool::Blast),
             "mic" => Some(Tool::Mic),
+            "spark" => Some(Tool::Spark),
+            "lightning" => Some(Tool::Lightning),
             n => crate::catalog::search(n, 1).first().map(|&m| Tool::Paint(m)),
         };
         if let Some(t) = tool {
             c.tools[0] = t;
+        }
+    }
+    // `--paint name,x,y[,r[,tri|square]]` (any number of times): start with a patch of that
+    // material there, round unless a shape is given (for screenshots).
+    for (k, _) in args.iter().enumerate().filter(|(_, a)| *a == "--paint") {
+        let Some(v) = args.get(k + 1) else { continue };
+        let parts: Vec<&str> = v.split(',').collect();
+        let nums: Vec<f32> = parts.iter().skip(1).filter_map(|x| x.trim().parse().ok()).collect();
+        let shape = match parts.last().map(|s| s.trim()) {
+            Some("tri") => crate::brush::Shape::Triangle,
+            Some("square") => crate::brush::Shape::Square,
+            _ => crate::brush::Shape::Circle,
+        };
+        if let (Some(&m), true) = (crate::catalog::search(parts[0], 1).first(), nums.len() >= 2) {
+            world.spawn_in(&crate::brush::Area::Brush { c: SimVec::new(nums[0], nums[1]), r: nums.get(2).copied().unwrap_or(8.0), shape }, m);
+        }
+    }
+    // `--pin x,y` (any number of times): start with a pin there (for screenshots).
+    for (k, _) in args.iter().enumerate().filter(|(_, a)| *a == "--pin") {
+        let v: Vec<f32> = args.get(k + 1).map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+        if v.len() >= 2 {
+            world.toggle_pin(SimVec::new(v[0], v[1]));
         }
     }
     // `--creation NAME [x,y]`: start with that creation put down (its top-left corner at x,y;
@@ -416,14 +458,14 @@ pub async fn run() {
     let show_ui = !args.iter().any(|a| a == "--no-ui");
     let (left, bottom) = if show_ui { (hud::RAIL, hud::BOTTOM) } else { (0.0, 0.0) };
     let mut hud = hud::Hud::default();
-    // For screenshots of the UI: `--open N` opens rail panel N (0..5), `--settings`,
+    // For screenshots of the UI: `--open N` opens rail panel N (0 up), `--settings`,
     // `--scenes` and `--search text` open those.
     if let Some(k) = args.iter().position(|a| a == "--open") {
-        hud.open = args.get(k + 1).and_then(|s| s.parse().ok()).filter(|&k: &usize| k < 6);
+        hud.open = args.get(k + 1).and_then(|s| s.parse().ok()).filter(|&k: &usize| k < crate::catalog::Category::ALL.len());
     }
     // `--pick clone|void` opens the Build panel with that list's grid.
     if let Some(k) = args.iter().position(|a| a == "--pick") {
-        hud.open = Some(5);
+        hud.open = crate::catalog::Category::ALL.iter().position(|&c| c == crate::catalog::Category::Build);
         hud.picking = Some(if args.get(k + 1).is_some_and(|s| s == "void") { Material::Void } else { Material::Clone });
     }
     if args.iter().any(|a| a == "--settings") {
@@ -494,7 +536,7 @@ pub async fn run() {
         if hit(KeyCode::Tab) {
             c.shape = c.shape.next();
         }
-        for (key, tool) in [(KeyCode::H, Tool::Temperature), (KeyCode::E, Tool::Erase), (KeyCode::G, Tool::Fling), (KeyCode::D, Tool::Drag), (KeyCode::W, Tool::Wind), (KeyCode::B, Tool::Blast), (KeyCode::M, Tool::Mic)] {
+        for (key, tool) in [(KeyCode::H, Tool::Temperature), (KeyCode::E, Tool::Erase), (KeyCode::G, Tool::Fling), (KeyCode::D, Tool::Drag), (KeyCode::W, Tool::Wind), (KeyCode::B, Tool::Blast), (KeyCode::M, Tool::Mic), (KeyCode::K, Tool::Spark), (KeyCode::L, Tool::Lightning)] {
             if hit(key) {
                 c.tools[0] = tool;
             }
@@ -556,6 +598,22 @@ pub async fn run() {
         let mouse = view.to_world(mx, my);
         let here = Area::Brush { c: mouse, r: c.brush, shape: c.shape };
         let mouse_v = last_mouse.map_or(SimVec::ZERO, |p| ((mouse - p) / frame_dt.max(1e-3)).clamp_length_max(400.0));
+        // Alt + left click pins the solid bit under the cursor to the world, or takes a pin out
+        // (see pins.rs).
+        let alt = is_key_down(KeyCode::LeftAlt) || is_key_down(KeyCode::RightAlt);
+        if alt && pressed[0] && !over_ui && clip_mode == ClipMode::Off {
+            history.record(&world);
+            world.toggle_pin(mouse);
+            pin_click = true;
+        }
+        if pin_click {
+            if down[0] {
+                pressed[0] = false;
+                in_world[0] = false;
+            } else {
+                pin_click = false;
+            }
+        }
         // Copying or pasting: the mouse is for that (a right click cancels), not the tools.
         if clip_mode != ClipMode::Off {
             if pressed[1] || pressed[2] {
@@ -590,7 +648,7 @@ pub async fn run() {
         // Shift + drag draws a straight line, Ctrl + drag fills a rectangle, with whichever
         // button's tool: shown as an outline while held, applied once on release. Works for
         // painting, heat, freeze and erasing.
-        let shapeable = |t: Tool| matches!(t, Tool::Paint(_) | Tool::Temperature | Tool::Erase);
+        let shapeable = |t: Tool| matches!(t, Tool::Paint(_) | Tool::Temperature | Tool::Erase | Tool::Spark);
         if shaped.is_none() && !over_ui && (shift_held || ctrl) {
             if let Some(k) = (0..3).find(|&k| pressed[k] && shapeable(c.tools[k])) {
                 let kind = if ctrl { StrokeKind::Rect } else { StrokeKind::Line };
@@ -601,6 +659,10 @@ pub async fn run() {
             StrokeKind::Line => Area::Line { a, b: mouse, r: c.brush, shape: c.shape },
             StrokeKind::Rect => Area::Rect { a, b: mouse },
         });
+        // (Painted light flies, and lasers shine, the way the brush is going.)
+        if mouse_v.length() > 5.0 {
+            world.paint_dir = mouse_v.normalize();
+        }
         let mut dragging = false;
         if let (Some((_, _, k)), Some(area)) = (shaped, &shaped_area) {
             if !down[k] {
@@ -619,6 +681,12 @@ pub async fn run() {
                     Tool::Temperature if c.instant => world.set_temperature_in(&here, c.temperature),
                     Tool::Temperature => world.temper_in(&here, c.temperature, frame_dt),
                     Tool::Erase => world.erase_in(&here),
+                    Tool::Spark => {
+                        if pressed[k] || c.constant {
+                            let volts = world.params.voltage;
+                            world.spark_in(&here, volts);
+                        }
+                    }
                     // Fling particles with the mouse's velocity.
                     Tool::Fling => world.push_in(&here, mouse_v * 0.8),
                     // Blow along the stroke; held still, keep blowing the way it last went.
@@ -631,6 +699,11 @@ pub async fn run() {
                         }
                         if wind_dir != SimVec::ZERO {
                             world.air.blow(mouse, c.brush.max(3.0), wind_dir);
+                        }
+                    }
+                    Tool::Lightning => {
+                        if pressed[k] {
+                            world.lightning(mouse);
                         }
                     }
                     // A burst of pressure on each click: it spreads out as a blast wave.
@@ -684,6 +757,15 @@ pub async fn run() {
             std::mem::swap(&mut world.pos, &mut p);
         } else {
             renderer.draw(&world, view.ox, view.oy, view.scale);
+        }
+        // Pins: a small silver head where each is.
+        for p in world.pins.values() {
+            let (x, y) = (view.ox + p.x * view.scale, view.oy + p.y * view.scale);
+            let r = (view.scale * 0.8).clamp(3.0, 7.0);
+            draw_circle(x + 1.0, y + 1.5, r + 1.0, Color::new(0.0, 0.0, 0.0, 0.45));
+            draw_circle(x, y, r + 1.0, Color::new(0.2, 0.21, 0.24, 1.0));
+            draw_circle(x, y, r, Color::new(0.78, 0.8, 0.84, 1.0));
+            draw_circle(x - r * 0.3, y - r * 0.3, r * 0.35, Color::new(1.0, 1.0, 1.0, 0.85));
         }
         if shot.is_none() {
             // The brush (or the line or rectangle being drawn) as an outline.
@@ -742,7 +824,12 @@ pub async fn run() {
             .filter(|&i| world.pos[i].distance(mouse) < 2.0)
             .map(|i| match world.mat[i] {
                 Material::Clone | Material::Void => crate::machines::describe(world.mat[i], world.kit_of(i), world.flow_of(i)),
-                m => format!("{} {}", m.name(), scene::temperature_text(world.temp[i])),
+                // (A particle soaking up the heat to boil or melt shows the point it holds at.)
+                m => {
+                    let t = world.temp[i];
+                    let note = crate::thermal::changing(m, t).map(|n| format!(" ({n})")).unwrap_or_default();
+                    format!("{} {}{note}", m.name(), scene::temperature_text(crate::thermal::felt(m, t)))
+                }
             })
             .unwrap_or_default();
         // The air pressure under the cursor, when it is off the open air's.
@@ -857,6 +944,25 @@ pub async fn run() {
         } else {
             frame_ms.add(frame_dt * 1000.0);
         }
+        // `--timings`: where the time goes, printed once a second.
+        if timings && get_frame_time() > 0.0 && (get_time() * 1.0) as u64 != timings_last {
+            timings_last = (get_time() * 1.0) as u64;
+            let s = last_stats;
+            println!(
+                "{} particles | frame {:.1} ms | sim {:.1} ms (grid {:.1} neighbours {:.1} density {:.1} solve {:.1} velocity {:.1} heat+air {:.1}) | draw {:.1} ms | rest {:.1} ms",
+                world.len(),
+                frame_ms.0,
+                sim_ms.0,
+                s.grid_ms,
+                s.neighbors_ms,
+                s.density_ms,
+                s.solve_ms,
+                s.integrate_ms,
+                s.heat_ms,
+                render_ms.0,
+                frame_ms.0 - sim_ms.0 - render_ms.0
+            );
+        }
         if c.paused && shot.is_none() {
             let t = "PAUSED";
             let m = measure_text(t, None, 22, 1.0);
@@ -942,6 +1048,13 @@ pub async fn run() {
                     let v: Vec<f32> = args.get(k + 1).map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
                     if v.len() >= 2 {
                         world.blast(SimVec::new(v[0], v[1]), 6.0, v.get(2).copied().unwrap_or(40000.0));
+                    }
+                }
+                // `--lightning x,y`: lightning aimed there.
+                if let Some(k) = args.iter().position(|a| a == "--lightning") {
+                    let v: Vec<f32> = args.get(k + 1).map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+                    if v.len() >= 2 {
+                        world.lightning(SimVec::new(v[0], v[1]));
                     }
                 }
                 // `--plasma x,y[,r]`: a ball of plasma there (to see it glow).

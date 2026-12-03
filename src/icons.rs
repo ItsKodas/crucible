@@ -11,8 +11,10 @@ pub enum Icon {
     Water,
     Metal,
     Fire,
+    Gas,
     Soft,
     Build,
+    Power,
     /// The tools.
     Heat,
     Erase,
@@ -21,6 +23,8 @@ pub enum Icon {
     Wind,
     Blast,
     Mic,
+    Spark,
+    Lightning,
     /// The top bar.
     Play,
     Pause,
@@ -66,6 +70,12 @@ pub fn draw(icon: Icon, c: Vec2, s: f32, col: Color) {
             // Its hot heart.
             draw_circle(c.x, c.y + h * 0.55, h * 0.22, Color::new(0.08, 0.09, 0.11, col.a * 0.5));
         }
+        Icon::Gas => {
+            // A cloud of bubbles rising: big low, smaller higher, rings.
+            for (dx, dy, r) in [(-0.4f32, 0.45f32, 0.38f32), (0.35, 0.3, 0.3), (-0.05, -0.2, 0.25), (0.4, -0.6, 0.17), (-0.45, -0.55, 0.13)] {
+                draw_circle_lines(c.x + dx * h, c.y + dy * h, r * h, w * 1.2, col);
+            }
+        }
         Icon::Soft => {
             // A leaf: two arcs of a lens, and its vein.
             for k in 0..12 {
@@ -91,6 +101,15 @@ pub fn draw(icon: Icon, c: Vec2, s: f32, col: Color) {
                     x += bw + gap;
                 }
             }
+        }
+        Icon::Power => {
+            // A lightning bolt.
+            let pts = [vec2(0.25, -0.95), vec2(-0.45, 0.1), vec2(0.0, 0.1), vec2(-0.25, 0.95), vec2(0.5, -0.15), vec2(0.05, -0.15)];
+            let p = |k: usize| vec2(c.x + pts[k].x * h, c.y + pts[k].y * h);
+            draw_triangle(p(0), p(1), p(2), col);
+            draw_triangle(p(0), p(2), p(5), col);
+            draw_triangle(p(5), p(2), p(4), col);
+            draw_triangle(p(2), p(3), p(4), col);
         }
         Icon::Heat => {
             // Three wavy lines of heat rising off a hot plate.
@@ -168,6 +187,32 @@ pub fn draw(icon: Icon, c: Vec2, s: f32, col: Color) {
                 draw_triangle(tip, c + side, c - side, col);
             }
             draw_circle(c.x, c.y, h * 0.4, col);
+        }
+        Icon::Spark => {
+            // A zigzag of current ending in a little burst.
+            let pts = [vec2(-0.8, -0.7), vec2(-0.2, -0.35), vec2(-0.45, 0.05), vec2(0.15, 0.4)];
+            for k in 0..3 {
+                let (a, b) = (pts[k], pts[k + 1]);
+                draw_line(c.x + a.x * h, c.y + a.y * h, c.x + b.x * h, c.y + b.y * h, w * 1.4, col);
+            }
+            let burst = vec2(c.x + 0.35 * h, c.y + 0.55 * h);
+            for k in 0..6 {
+                let a = k as f32 * std::f32::consts::TAU / 6.0 + 0.3;
+                let r = if k % 2 == 0 { 0.45 } else { 0.28 };
+                draw_line(burst.x, burst.y, burst.x + a.cos() * r * h, burst.y + a.sin() * r * h, w, col);
+            }
+        }
+        Icon::Lightning => {
+            // A cloud with a bolt coming out of it.
+            for (dx, dy, r) in [(-0.4f32, -0.45f32, 0.3f32), (0.0, -0.6, 0.38), (0.4, -0.45, 0.3)] {
+                draw_circle(c.x + dx * h, c.y + dy * h, r * h, col);
+            }
+            draw_rectangle(c.x - 0.7 * h, c.y - 0.5 * h, 1.4 * h, 0.3 * h, col);
+            let pts = [vec2(0.1, -0.15), vec2(-0.25, 0.35), vec2(0.05, 0.35), vec2(-0.2, 0.95)];
+            for k in 0..3 {
+                let (a, b) = (pts[k], pts[k + 1]);
+                draw_line(c.x + a.x * h, c.y + a.y * h, c.x + b.x * h, c.y + b.y * h, w * 1.5, col);
+            }
         }
         Icon::Mic => {
             // A microphone: a capsule in a cradle, on a stand.

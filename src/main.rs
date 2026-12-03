@@ -12,13 +12,16 @@ mod brush;
 mod catalog;
 mod clip;
 mod creations;
+mod electric;
 mod flame;
 mod frame;
 mod grid;
 mod history;
 mod icons;
+mod light;
 mod machines;
 mod mesh;
+mod pins;
 mod render;
 mod rigid;
 mod scene;
@@ -30,7 +33,7 @@ mod ui;
 mod update;
 
 /// The command-line modes (they print rather than open the game).
-const TERMINAL_MODES: [&str; 7] = ["--bench", "--thermal", "--rest", "--wav", "--snapshot", "--version", "--update"];
+const TERMINAL_MODES: [&str; 8] = ["--bench", "--bench-scenes", "--thermal", "--rest", "--wav", "--snapshot", "--version", "--update"];
 
 /// A windowed program has no terminal to write to: started from one in a command-line mode,
 /// write to the terminal it was started from. (Output sent to a file or a pipe already goes
@@ -54,7 +57,9 @@ fn main() {
     if args.iter().any(|a| TERMINAL_MODES.contains(&a.as_str())) {
         talk_to_terminal();
     }
-    if args.iter().any(|a| a == "--bench") {
+    if args.iter().any(|a| a == "--bench-scenes") {
+        bench::bench_scenes();
+    } else if args.iter().any(|a| a == "--bench") {
         bench::bench();
     } else if args.iter().any(|a| a == "--thermal") {
         bench::thermal_tests();

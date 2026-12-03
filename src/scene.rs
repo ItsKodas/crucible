@@ -505,5 +505,39 @@ pub fn color(m: Material, tint: f32, speed: f32, temp: f32) -> [f32; 3] {
             let k = 0.8 + 0.2 * tint;
             [0.58 * k, 0.27 * k, 0.12 * k]
         }
+        // Vapours: a haze of their substance's colour (copper's burns green).
+        Material::GlassVapour => [0.92, 0.78, 0.50],
+        Material::RockVapour => [0.78, 0.50, 0.34],
+        Material::IronVapour => [0.72, 0.72, 0.78],
+        Material::SteelVapour => [0.80, 0.82, 0.88],
+        Material::CopperVapour => [0.42, 0.86, 0.56],
+        Material::TinVapour => [0.82, 0.84, 0.90],
+        Material::BronzeVapour => [0.86, 0.68, 0.42],
+        Material::WaxVapour => [0.92, 0.90, 0.85],
+        Material::OilVapour => [0.58, 0.48, 0.28],
+        Material::FrozenOil => [0.40, 0.31, 0.15],
+        Material::Ceramic => {
+            let k = 0.92 + 0.08 * tint;
+            [0.93 * k, 0.90 * k, 0.83 * k]
+        }
+        Material::MoltenCeramic => [0.95, 0.86, 0.72],
+        Material::CeramicVapour => [0.96, 0.92, 0.84],
+        // Oxygen pale blue, hydrogen a faint pink-white, carbon dioxide a white fog (all faint).
+        Material::Oxygen => [0.62, 0.78, 0.98],
+        Material::LiquidOxygen => [0.55, 0.75, 0.98],
+        Material::SolidOxygen => [0.70, 0.84, 1.0],
+        Material::Hydrogen => [0.95, 0.85, 0.92],
+        Material::LiquidHydrogen => [0.86, 0.90, 0.98],
+        Material::SolidHydrogen => [0.94, 0.95, 0.98],
+        Material::Coal => {
+            let k = 0.8 + 0.4 * tint;
+            [0.19 * k, 0.19 * k, 0.21 * k]
+        }
+        Material::DryIce => [0.93, 0.95, 0.97],
+        Material::CarbonDioxide => [0.90, 0.92, 0.94],
+        Material::Battery => [0.92, 0.76, 0.18],
+        Material::Lamp => [1.0, 0.93, 0.68],
+        Material::Laser => [0.85, 0.18, 0.22],
+        Material::Photon => [1.0, 1.0, 1.0],
     }
 }

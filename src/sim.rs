@@ -114,10 +114,36 @@ pub enum Material {
     Brick = 37,
     Mortar = 38,
     Plasma = 39,
+    GlassVapour = 40,
+    RockVapour = 41,
+    IronVapour = 42,
+    SteelVapour = 43,
+    CopperVapour = 44,
+    TinVapour = 45,
+    BronzeVapour = 46,
+    WaxVapour = 47,
+    OilVapour = 48,
+    FrozenOil = 49,
+    Ceramic = 50,
+    MoltenCeramic = 51,
+    CeramicVapour = 52,
+    Oxygen = 53,
+    LiquidOxygen = 54,
+    SolidOxygen = 55,
+    Hydrogen = 56,
+    LiquidHydrogen = 57,
+    SolidHydrogen = 58,
+    Coal = 59,
+    DryIce = 60,
+    CarbonDioxide = 61,
+    Battery = 62,
+    Lamp = 63,
+    Laser = 64,
+    Photon = 65,
 }
 
 impl Material {
-    pub const ALL: [Material; 40] = [
+    pub const ALL: [Material; 66] = [
         Material::Sand,
         Material::Water,
         Material::Wall,
@@ -158,6 +184,32 @@ impl Material {
         Material::Brick,
         Material::Mortar,
         Material::Plasma,
+        Material::GlassVapour,
+        Material::RockVapour,
+        Material::IronVapour,
+        Material::SteelVapour,
+        Material::CopperVapour,
+        Material::TinVapour,
+        Material::BronzeVapour,
+        Material::WaxVapour,
+        Material::OilVapour,
+        Material::FrozenOil,
+        Material::Ceramic,
+        Material::MoltenCeramic,
+        Material::CeramicVapour,
+        Material::Oxygen,
+        Material::LiquidOxygen,
+        Material::SolidOxygen,
+        Material::Hydrogen,
+        Material::LiquidHydrogen,
+        Material::SolidHydrogen,
+        Material::Coal,
+        Material::DryIce,
+        Material::CarbonDioxide,
+        Material::Battery,
+        Material::Lamp,
+        Material::Laser,
+        Material::Photon,
     ];
 
     pub fn name(self) -> &'static str {
@@ -202,6 +254,32 @@ impl Material {
             Material::Brick => "Brick",
             Material::Mortar => "Mortar",
             Material::Plasma => "Plasma",
+            Material::GlassVapour => "Glass vapour",
+            Material::RockVapour => "Rock vapour",
+            Material::IronVapour => "Iron vapour",
+            Material::SteelVapour => "Steel vapour",
+            Material::CopperVapour => "Copper vapour",
+            Material::TinVapour => "Tin vapour",
+            Material::BronzeVapour => "Bronze vapour",
+            Material::WaxVapour => "Wax vapour",
+            Material::OilVapour => "Oil vapour",
+            Material::FrozenOil => "Frozen oil",
+            Material::Ceramic => "Ceramic",
+            Material::MoltenCeramic => "Molten ceramic",
+            Material::CeramicVapour => "Ceramic vapour",
+            Material::Oxygen => "Oxygen",
+            Material::LiquidOxygen => "Liquid oxygen",
+            Material::SolidOxygen => "Solid oxygen",
+            Material::Hydrogen => "Hydrogen",
+            Material::LiquidHydrogen => "Liquid hydrogen",
+            Material::SolidHydrogen => "Solid hydrogen",
+            Material::Coal => "Coal",
+            Material::DryIce => "Dry ice",
+            Material::CarbonDioxide => "Carbon dioxide",
+            Material::Battery => "Battery",
+            Material::Lamp => "Lamp",
+            Material::Laser => "Laser",
+            Material::Photon => "Photon",
         }
     }
 
@@ -418,6 +496,19 @@ const fn phase(to: Material, at: f32) -> Option<Phase> {
     Some(Phase { to, at })
 }
 
+/// A liquid boiled into a gas at `boils` (deg C): light and hot, it rises, cools in the air
+/// and condenses back into `liquid` a little below its boiling point. `mass` per particle.
+const fn vapour(liquid: Material, boils: f32, mass: f32) -> MaterialProps {
+    MaterialProps {
+        inv_mass: 1.0 / mass, conductivity: 0.1, heat_capacity: 0.4, gravity_scale: -0.2, drag: 3.0,
+        gas: true,
+        spawn_temp: boils + 300.0,
+        air: 0.08,
+        freeze: phase(liquid, boils - 100.0),
+        ..BASE
+    }
+}
+
 /// Masses are relative to water: sand, lava and stone ~2.6x, steam very light, ice 0.8x. (Real
 /// ice is 0.92x, but at that density buoyancy here is too weak to beat the water's drag and
 /// icebergs barely rise; at 0.8x they float up within a couple of seconds.) Thermal values are
@@ -435,7 +526,7 @@ const fn metal_link(yield_strain: f32, ductility: f32) -> Option<crate::soft::Li
     })
 }
 
-const PROPS: [MaterialProps; 40] = [
+const PROPS: [MaterialProps; 66] = [
     // Sand: melts into molten glass.
     MaterialProps {
         inv_mass: 1.0 / 2.6, mu_static: 0.75, mu_kinetic: 0.55, sleep_speed: 2.0,
@@ -485,6 +576,7 @@ const PROPS: [MaterialProps; 40] = [
     MaterialProps {
         inv_mass: 1.0 / 2.6, conductivity: 1.0, heat_capacity: 2.5,
         spawn_temp: 1900.0,
+        melt: phase(Material::RockVapour, 2230.0),
         freeze: phase(Material::Stone, 1100.0),
         liquid: Some(Viscosity { set: 1100.0, hot: 1900.0, thick: 0.97, thin: 0.35, curve: 1.5 }),
         tension: 0.8,
@@ -519,6 +611,7 @@ const PROPS: [MaterialProps; 40] = [
     MaterialProps {
         inv_mass: 1.0 / 2.4, conductivity: 1.0, heat_capacity: 2.2,
         spawn_temp: 2000.0,
+        melt: phase(Material::GlassVapour, 2230.0),
         freeze: phase(Material::Glass, 1400.0),
         liquid: Some(Viscosity { set: 1400.0, hot: 2000.0, thick: 0.98, thin: 0.5, curve: 0.6 }),
         tension: 0.8,
@@ -542,6 +635,11 @@ const PROPS: [MaterialProps; 40] = [
     // Oil: a light liquid that floats on water, catches easily and burns away fast.
     MaterialProps {
         inv_mass: 1.0 / 0.85, conductivity: 0.15, heat_capacity: 2.0,
+        melt: phase(Material::OilVapour, 300.0),
+        freeze: phase(Material::FrozenOil, -40.0),
+        // (Boiling takes a lot of heat, as much as its own flame gives: oil lights long before
+        // it boils away, and a burning slick doesn't boil under itself.)
+        latent: 600.0,
         liquid: Some(Viscosity { set: -50.0, hot: 400.0, thick: 0.35, thin: 0.15, curve: 1.0 }),
         // (No surface tension to speak of: oil spreads out thin over what it is on.)
         burn: Some(Burn {
@@ -681,6 +779,7 @@ const PROPS: [MaterialProps; 40] = [
     MaterialProps {
         inv_mass: 1.0 / 0.85, conductivity: 0.25, heat_capacity: 2.5,
         spawn_temp: 90.0,
+        melt: phase(Material::WaxVapour, 370.0),
         freeze: phase(Material::Wax, 55.0),
         liquid: Some(Viscosity { set: 55.0, hot: 150.0, thick: 0.6, thin: 0.15, curve: 1.0 }),
         burn: Some(Burn {
@@ -705,6 +804,7 @@ const PROPS: [MaterialProps; 40] = [
     MaterialProps {
         inv_mass: 1.0 / 7.27, conductivity: 2.40, heat_capacity: 1.54,
         spawn_temp: 1700.0,
+        melt: phase(Material::IronVapour, 2862.0),
         freeze: phase(Material::Iron, 1500.0),
         liquid: Some(Viscosity { set: 1500.0, hot: 1800.0, thick: 0.5, thin: 0.15, curve: 1.0 }),
         tension: 2.5,
@@ -725,6 +825,7 @@ const PROPS: [MaterialProps; 40] = [
     MaterialProps {
         inv_mass: 1.0 / 7.22, conductivity: 1.60, heat_capacity: 1.54,
         spawn_temp: 1600.0,
+        melt: phase(Material::SteelVapour, 2860.0),
         freeze: phase(Material::Steel, 1420.0),
         liquid: Some(Viscosity { set: 1420.0, hot: 1750.0, thick: 0.5, thin: 0.15, curve: 1.0 }),
         tension: 2.5,
@@ -745,6 +846,7 @@ const PROPS: [MaterialProps; 40] = [
     MaterialProps {
         inv_mass: 1.0 / 8.19, conductivity: 6.40, heat_capacity: 1.32,
         spawn_temp: 1250.0,
+        melt: phase(Material::CopperVapour, 2562.0),
         freeze: phase(Material::Copper, 1060.0),
         liquid: Some(Viscosity { set: 1060.0, hot: 1400.0, thick: 0.4, thin: 0.1, curve: 1.0 }),
         tension: 2.5,
@@ -765,6 +867,7 @@ const PROPS: [MaterialProps; 40] = [
     MaterialProps {
         inv_mass: 1.0 / 6.72, conductivity: 2.00, heat_capacity: 1.10,
         spawn_temp: 300.0,
+        melt: phase(Material::TinVapour, 2602.0),
         freeze: phase(Material::Tin, 220.0),
         liquid: Some(Viscosity { set: 220.0, hot: 600.0, thick: 0.3, thin: 0.08, curve: 1.0 }),
         tension: 2.5,
@@ -785,6 +888,7 @@ const PROPS: [MaterialProps; 40] = [
     MaterialProps {
         inv_mass: 1.0 / 8.10, conductivity: 2.00, heat_capacity: 1.43,
         spawn_temp: 1100.0,
+        melt: phase(Material::BronzeVapour, 2300.0),
         freeze: phase(Material::Bronze, 930.0),
         liquid: Some(Viscosity { set: 930.0, hot: 1250.0, thick: 0.4, thin: 0.12, curve: 1.0 }),
         tension: 2.5,
@@ -861,6 +965,193 @@ const PROPS: [MaterialProps; 40] = [
         air: 0.5,
         ..BASE
     },
+    // Vapours: liquids boiled into a gas (see `vapour`), each condensing back into its liquid.
+    vapour(Material::MoltenGlass, 2230.0, 0.12),
+    vapour(Material::Lava, 2230.0, 0.12),
+    vapour(Material::MoltenIron, 2862.0, 0.2),
+    vapour(Material::MoltenSteel, 2860.0, 0.2),
+    vapour(Material::MoltenCopper, 2562.0, 0.2),
+    vapour(Material::MoltenTin, 2602.0, 0.2),
+    vapour(Material::MoltenBronze, 2300.0, 0.2),
+    // Wax and oil vapour: cooler, and they burn, flashing through the cloud once lit. They
+    // light below their liquid's boiling point (fresh vapour in the air catches at once, as
+    // the vapour off a burning pool does); painted, they start just cooler than that.
+    MaterialProps {
+        spawn_temp: 290.0,
+        burn: Some(Burn {
+            ignite: 300.0, heat: 900.0, seconds: 0.4, into: None, flames: 0.4,
+            gas: 60.0, own_air: false, shock: f32::INFINITY,
+        }),
+        ..vapour(Material::MoltenWax, 370.0, 0.08)
+    },
+    MaterialProps {
+        spawn_temp: 240.0,
+        burn: Some(Burn {
+            ignite: 250.0, heat: 950.0, seconds: 0.4, into: None, flames: 0.4,
+            gas: 60.0, own_air: false, shock: f32::INFINITY,
+        }),
+        ..vapour(Material::Oil, 300.0, 0.08)
+    },
+    // Frozen oil: oil set into a soft, waxy solid in deep cold.
+    MaterialProps {
+        inv_mass: 1.0 / 0.9, mu_static: 0.5, mu_kinetic: 0.4, conductivity: 0.2, heat_capacity: 1.8,
+        spawn_temp: -60.0,
+        melt: phase(Material::Oil, -35.0),
+        strength: Some(Strength { tensile: 1000.0, compressive: 6000.0, crack_speed: 1.0 }),
+        loose_mu: (0.4, 0.3),
+        loose_sleep: 2.0,
+        soft_above: -45.0,
+        air_drag: 0.3,
+        ..BASE
+    },
+    // Ceramic: fired clay, hard and heat-proof; it keeps heat in, and brittle, it cracks and
+    // shatters into shards rather than bending.
+    MaterialProps {
+        inv_mass: 1.0 / 2.3, mu_static: 0.8, mu_kinetic: 0.6, conductivity: 0.3, heat_capacity: 2.0,
+        melt: phase(Material::MoltenCeramic, 1800.0),
+        latent: 60.0,
+        strength: Some(Strength { tensile: 30000.0, compressive: 300000.0, crack_speed: 3.0 }),
+        loose_mu: (0.8, 0.6),
+        loose_sleep: 2.0,
+        soft_above: 1500.0,
+        air_drag: 0.3,
+        ..BASE
+    },
+    // Molten ceramic: thick and glowing white, setting back into ceramic.
+    MaterialProps {
+        inv_mass: 1.0 / 2.2, conductivity: 0.5, heat_capacity: 2.2,
+        spawn_temp: 2200.0,
+        melt: phase(Material::CeramicVapour, 2980.0),
+        freeze: phase(Material::Ceramic, 1750.0),
+        liquid: Some(Viscosity { set: 1750.0, hot: 2500.0, thick: 0.97, thin: 0.45, curve: 1.0 }),
+        tension: 0.9,
+        ..BASE
+    },
+    vapour(Material::MoltenCeramic, 2980.0, 0.12),
+    // Oxygen: a gas a little heavier than air. It doesn't burn, but feeds what does: a fire
+    // with oxygen beside it burns faster and hotter and uses the oxygen up (see `burn`).
+    MaterialProps {
+        inv_mass: 1.0 / 0.07, conductivity: 0.15, heat_capacity: 0.4, gravity_scale: 0.1, drag: 3.0,
+        gas: true,
+        air: 0.08,
+        freeze: phase(Material::LiquidOxygen, -183.0),
+        ..BASE
+    },
+    // Liquid oxygen: pale blue and runny, boiling away at anything warmer than -183 C.
+    MaterialProps {
+        inv_mass: 1.0 / 1.14, conductivity: 0.3, heat_capacity: 1.7,
+        spawn_temp: -190.0,
+        melt: phase(Material::Oxygen, -183.0),
+        freeze: phase(Material::SolidOxygen, -218.0),
+        liquid: Some(Viscosity { set: -218.0, hot: -183.0, thick: 0.12, thin: 0.06, curve: 1.0 }),
+        tension: 0.3,
+        ..BASE
+    },
+    // Solid oxygen: pale blue crystals, below -218 C.
+    MaterialProps {
+        inv_mass: 1.0 / 1.4, mu_static: 0.4, mu_kinetic: 0.3, conductivity: 0.3, heat_capacity: 1.5,
+        spawn_temp: -225.0,
+        melt: phase(Material::LiquidOxygen, -218.0),
+        strength: Some(Strength { tensile: 2000.0, compressive: 10000.0, crack_speed: 2.0 }),
+        loose_mu: (0.3, 0.2),
+        loose_sleep: 2.0,
+        soft_above: -222.0,
+        air_drag: 0.3,
+        ..BASE
+    },
+    // Hydrogen: the lightest gas, rising fast. Lit, it burns into steam where it meets air or
+    // oxygen, all at once through a cloud: a bang.
+    MaterialProps {
+        inv_mass: 1.0 / 0.01, conductivity: 0.4, heat_capacity: 0.5, gravity_scale: -1.0, drag: 2.0,
+        gas: true,
+        air: 0.1,
+        freeze: phase(Material::LiquidHydrogen, -253.0),
+        burn: Some(Burn {
+            ignite: 560.0, heat: 2100.0, seconds: 0.15, into: Some(Material::Steam), flames: 0.3,
+            gas: 600.0, own_air: false, shock: f32::INFINITY,
+        }),
+        ..BASE
+    },
+    // Liquid hydrogen: so light it floats on anything, boiling away above -253 C.
+    MaterialProps {
+        inv_mass: 1.0 / 0.07, conductivity: 0.3, heat_capacity: 1.5,
+        spawn_temp: -255.0,
+        melt: phase(Material::Hydrogen, -253.0),
+        freeze: phase(Material::SolidHydrogen, -259.0),
+        liquid: Some(Viscosity { set: -259.0, hot: -253.0, thick: 0.1, thin: 0.05, curve: 1.0 }),
+        tension: 0.2,
+        ..BASE
+    },
+    // Solid hydrogen: a soft white ice, below -259 C.
+    MaterialProps {
+        inv_mass: 1.0 / 0.086, mu_static: 0.3, mu_kinetic: 0.2, conductivity: 0.3, heat_capacity: 1.2,
+        spawn_temp: -262.0,
+        melt: phase(Material::LiquidHydrogen, -259.0),
+        strength: Some(Strength { tensile: 500.0, compressive: 3000.0, crack_speed: 1.0 }),
+        loose_mu: (0.3, 0.2),
+        loose_sleep: 2.0,
+        soft_above: -260.0,
+        air_drag: 0.3,
+        ..BASE
+    },
+    // Coal: black lumps of carbon. Hard to light, but it burns a long time, far hotter than
+    // wood, to a little ash. (Carbon doesn't melt at everyday pressure: past 8,000 C it is
+    // plasma.) Its carbon makes steel of molten iron.
+    MaterialProps {
+        inv_mass: 1.0 / 1.4, mu_static: 0.85, mu_kinetic: 0.6, sleep_speed: 2.0, conductivity: 0.3, heat_capacity: 1.3,
+        burn: Some(Burn {
+            ignite: 450.0, heat: 1300.0, seconds: 30.0, into: Some(Material::Ash), flames: 0.15,
+            gas: 30.0, own_air: false, shock: f32::INFINITY,
+        }),
+        air_drag: 0.5,
+        ..BASE
+    },
+    // Dry ice: frozen carbon dioxide at -78.5 C, turning straight into gas as it warms (it has
+    // no liquid at everyday pressure).
+    MaterialProps {
+        inv_mass: 1.0 / 1.6, mu_static: 0.3, mu_kinetic: 0.2, conductivity: 0.4, heat_capacity: 1.5,
+        spawn_temp: -80.0,
+        melt: phase(Material::CarbonDioxide, -78.5),
+        latent: 30.0,
+        strength: Some(Strength { tensile: 6000.0, compressive: 40000.0, crack_speed: 1.5 }),
+        loose_mu: (0.3, 0.2),
+        loose_sleep: 2.0,
+        soft_above: -79.0,
+        air_drag: 0.3,
+        ..BASE
+    },
+    // Carbon dioxide: a heavy gas that sinks and pools along the floor, and smothers a fire it
+    // covers (see `burn`). Cooled below -80 C it freezes back into dry ice.
+    MaterialProps {
+        inv_mass: 1.0 / 0.1, conductivity: 0.1, heat_capacity: 0.4, gravity_scale: 0.6, drag: 3.0,
+        gas: true,
+        air: 0.08,
+        freeze: phase(Material::DryIce, -80.0),
+        ..BASE
+    },
+    // Battery: a fixed block that keeps sparking the conductors it touches (see electric.rs),
+    // at the voltage set for the Spark tool.
+    MaterialProps {
+        inv_mass: 0.0, mu_static: 0.6, mu_kinetic: 0.45, conductivity: 1.0,
+        ..BASE
+    },
+    // Lamp: a fixed block that shines white light every way (see light.rs).
+    MaterialProps {
+        inv_mass: 0.0, mu_static: 0.6, mu_kinetic: 0.45, conductivity: 1.0,
+        ..BASE
+    },
+    // Laser: a fixed block that shines a straight beam of white light the way the brush was
+    // dragged when it was painted.
+    MaterialProps {
+        inv_mass: 0.0, mu_static: 0.6, mu_kinetic: 0.45, conductivity: 1.0,
+        ..BASE
+    },
+    // Photon: light, painted (it is never a particle: see `spawn_in` and light.rs).
+    MaterialProps {
+        inv_mass: 1.0 / 0.01, gas: true, ghost: true,
+        fades: Some(0.1),
+        ..BASE
+    },
 ];
 
 /// A liquid's XSPH viscosity coefficient at temperature `t` (deg C); 0 for non-liquids.
@@ -912,6 +1203,8 @@ pub struct Snapshot {
     links: Vec<crate::soft::Link>,
     ids: Vec<u32>,
     kits: std::collections::HashMap<u32, crate::machines::Setting>,
+    beams: std::collections::HashMap<u32, Vec2>,
+    pins: std::collections::HashMap<u32, Vec2>,
     torn: std::collections::HashSet<u32>,
     plasma_of: std::collections::HashMap<u32, Material>,
     rng: u64,
@@ -1108,6 +1401,16 @@ pub struct Params {
     /// Rounds of rigid fit and box push-back per substep for ice bodies (see `match_shapes`).
     pub box_fit_rounds: u32,
     pub gas_jitter: f32,
+    /// The voltage batteries and the Spark tool give (1-10; see electric.rs).
+    pub voltage: f32,
+    /// Air has weight, so a gas floats or sinks by how heavy it is beside it (its
+    /// `gravity_scale`). Off: gases neither float nor sink, they just spread.
+    pub air_density: bool,
+    /// The world is full of air (a fifth of it oxygen), so things burn where they touch it.
+    /// Off: no air at all. Nothing burns unless oxygen is painted beside it (explosives, which
+    /// carry their own, still go off), and with no air to be lighter or heavier than, gases
+    /// neither float nor sink.
+    pub atmosphere: bool,
 }
 
 impl Default for Params {
@@ -1146,11 +1449,14 @@ impl Default for Params {
             surface_tension: 15000.0,
             box_fit_rounds: 3,
             gas_jitter: 400.0,
+            voltage: 5.0,
+            air_density: true,
+            atmosphere: true,
         }
     }
 }
 
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Stats {
     pub total_ms: f32,
     pub grid_ms: f32,
@@ -1161,7 +1467,33 @@ pub struct Stats {
     pub heat_ms: f32,
     /// The wind (air.rs), part of `heat_ms`.
     pub air_ms: f32,
+    /// Finer timings of the step's parts (ms), named by `PROFILE` (for `--bench-scenes`).
+    pub prof: [f32; PROFILE.len()],
 }
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self {
+            total_ms: 0.0,
+            grid_ms: 0.0,
+            neighbors_ms: 0.0,
+            density_ms: 0.0,
+            solve_ms: 0.0,
+            integrate_ms: 0.0,
+            heat_ms: 0.0,
+            air_ms: 0.0,
+            prof: [0.0; PROFILE.len()],
+        }
+    }
+}
+
+/// The parts of a step timed in `Stats::prof`.
+pub const PROFILE: [&str; 34] = [
+    "reorder", "lambda", "fluid", "gas", "contacts", "links", "bounds", "bonds", "shapes", "velocities",
+    "tension", "rigidify", "push", "friction", "settle", "impacts+weld", "stress", "wear+erode", "heat", "rest",
+    "links: soft", "links: metal", "links: anchors", "metal: pieces+squeeze", "metal: pack", "metal: passes",
+    "heat: conduct", "heat: phases", "heat: weld+sinter", "heat: burn", "heat: react", "heat: electricity", "heat: light", "heat: air",
+];
 
 pub struct World {
     pub width: f32,
@@ -1231,6 +1563,23 @@ pub struct World {
     /// What each plasma particle (by id) was before it came apart: it turns back into that
     /// when it cools (see `PLASMA_AT`). Painted plasma has none, and cools into smoke.
     pub(crate) plasma_of: std::collections::HashMap<u32, Material>,
+    /// Conductors carrying current, by particle id (see electric.rs).
+    pub(crate) sparks: std::collections::HashMap<u32, crate::electric::Spark>,
+    /// Arcs jumped this frame, and lightning bolts still showing (for drawing).
+    pub arcs: Vec<crate::electric::Arc>,
+    pub bolts: Vec<crate::electric::Bolt>,
+    /// Light flying about (see light.rs), and which way each laser shines (by particle id).
+    pub photons: Vec<crate::light::Photon>,
+    /// Flares where light struck or bounced (for drawing).
+    pub glints: Vec<crate::light::Glint>,
+    /// Counts frames of light, to vary how white light splits.
+    pub(crate) photons_split: u32,
+    pub(crate) beams: std::collections::HashMap<u32, Vec2>,
+    /// What is pinned where (by particle id; see pins.rs), and this step's pins by index.
+    pub(crate) pins: std::collections::HashMap<u32, Vec2>,
+    pub(crate) pin_at: Vec<Option<Vec2>>,
+    /// Which way the brush is going (painted light flies this way; lasers shine it).
+    pub paint_dir: Vec2,
     /// The lists newly painted clones make and voids eat, and how fast new clones make it
     /// (particles a second from each open side).
     pub makes: crate::machines::Kit,
@@ -1408,6 +1757,16 @@ impl World {
             kits: Default::default(),
             torn: Default::default(),
             plasma_of: Default::default(),
+            sparks: Default::default(),
+            arcs: Vec::new(),
+            bolts: Vec::new(),
+            photons: Vec::new(),
+            glints: Vec::new(),
+            photons_split: 0,
+            beams: Default::default(),
+            pins: Default::default(),
+            pin_at: Vec::new(),
+            paint_dir: Vec2::X,
             makes: crate::machines::bit(Material::Water),
             eats: crate::machines::ALL,
             flow: crate::machines::FLOW,
@@ -1476,6 +1835,12 @@ impl World {
         self.bonds.clear();
         self.links.clear();
         self.rebase.clear();
+        self.sparks.clear();
+        self.arcs.clear();
+        self.bolts.clear();
+        self.photons.clear();
+        self.glints.clear();
+        self.pins.clear();
         self.bodies_dirty = true;
         self.grid_valid = false;
     }
@@ -1496,6 +1861,8 @@ impl World {
             links: self.links.clone(),
             ids: self.ids.clone(),
             kits: self.kits.clone(),
+            beams: self.beams.clone(),
+            pins: self.pins.clone(),
             torn: self.torn.clone(),
             plasma_of: self.plasma_of.clone(),
             rng: self.rng,
@@ -1519,8 +1886,15 @@ impl World {
         self.links.clone_from(&s.links);
         self.ids.clone_from(&s.ids);
         self.kits.clone_from(&s.kits);
+        self.beams.clone_from(&s.beams);
+        self.pins.clone_from(&s.pins);
+        self.photons.clear();
+        self.glints.clear();
         self.torn.clone_from(&s.torn);
         self.plasma_of.clone_from(&s.plasma_of);
+        self.sparks.clear();
+        self.arcs.clear();
+        self.bolts.clear();
         self.next_id = self.next_id.max(s.ids.iter().copied().max().map_or(0, |m| m + 1));
         self.drag = None;
         self.flame.clear();
@@ -1667,7 +2041,7 @@ impl World {
         }
     }
 
-    fn ensure_grid(&mut self) {
+    pub(crate) fn ensure_grid(&mut self) {
         if !self.grid_valid {
             self.grid.build(&self.pos);
             self.grid_valid = true;
@@ -1683,6 +2057,10 @@ impl World {
     /// Spawn particles on empty lattice sites inside `area` (a brush, line or rectangle).
     /// Returns how many were added.
     pub fn spawn_in(&mut self, area: &Area, m: Material) -> usize {
+        // Light isn't particles: painting it sends photons off.
+        if m == Material::Photon {
+            return self.paint_light(area);
+        }
         self.ensure_grid();
         let min_d2 = (Self::spacing(m) * 0.85).powi(2);
         let (lo, hi) = area.bounds();
@@ -1709,6 +2087,7 @@ impl World {
         }
         self.link_new(first);
         self.give_kits(first);
+        self.aim_lasers(first);
         candidates.len()
     }
 
@@ -1963,9 +2342,11 @@ impl World {
             self.grid_valid = false;
         }
         self.grid.build(&self.pos);
+        let tp = Instant::now();
         self.reorder();
         // Reordering moved every particle's index, so body membership is rebuilt.
         self.rebuild_bodies();
+        self.stats.prof[0] += ms(tp);
         // (Ties to something else, a wall or a weight, and along a string. The bits of a cloth
         // or of rubber go on colliding with each other, or the weave would fold into itself.)
         let mat = &self.mat;
@@ -1993,6 +2374,7 @@ impl World {
 
         let substeps = self.params.substeps.max(1);
         let h = dt / substeps as f32;
+        self.place_pins();
         for _ in 0..substeps {
             let t = Instant::now();
             if !self.bonds.is_empty() {
@@ -2019,34 +2401,63 @@ impl World {
                 let t = Instant::now();
                 self.compute_lambda();
                 self.stats.density_ms += ms(t);
+                self.stats.prof[1] += ms(t);
 
                 let t = Instant::now();
+                let tp = Instant::now();
                 self.solve_fluid();
+                self.stats.prof[2] += ms(tp);
+                let tp = Instant::now();
                 self.solve_gas();
+                self.stats.prof[3] += ms(tp);
+                let tp = Instant::now();
                 self.solve_contacts();
+                self.stats.prof[4] += ms(tp);
+                let tp = Instant::now();
                 self.solve_links();
+                self.stats.prof[5] += ms(tp);
+                let tp = Instant::now();
                 self.enforce_bounds();
+                self.stats.prof[6] += ms(tp);
                 // Ice: snap bonds that the contacts and walls strained too far (a hard hit
                 // squashes the part that hit), then pull every body back to its rigid shape,
                 // which spreads each push over the whole body.
                 if !self.bonds.is_empty() {
+                    let tp = Instant::now();
                     self.record_outside_push();
                     if self.break_bonds() {
                         self.rebuild_bodies();
                     }
+                    self.stats.prof[7] += ms(tp);
+                    let tp = Instant::now();
                     self.match_shapes();
+                    self.stats.prof[8] += ms(tp);
                 }
+                self.hold_pins(false);
                 self.stats.solve_ms += ms(t);
             }
             let t = Instant::now();
+            let tp = Instant::now();
             self.update_velocities(h);
+            self.stats.prof[9] += ms(tp);
+            let tp = Instant::now();
             self.surface_tension(h);
+            self.stats.prof[10] += ms(tp);
             if !self.bonds.is_empty() {
+                let tp = Instant::now();
                 self.rigidify_velocities(h);
+                self.stats.prof[11] += ms(tp);
+                let tp = Instant::now();
                 self.commit_outside_push(h);
+                self.stats.prof[12] += ms(tp);
             }
+            self.hold_pins(true);
+            let tp = Instant::now();
             self.apply_friction(h);
+            self.stats.prof[13] += ms(tp);
+            let tp = Instant::now();
             self.settle(h);
+            self.stats.prof[14] += ms(tp);
             // A looped world: what went out one side comes back in the other.
             if self.params.edges == Edges::Loop {
                 let sp = self.space();
@@ -2056,9 +2467,12 @@ impl World {
         }
 
         // What hit something this frame, by how much movement it lost.
+        let tp = Instant::now();
         self.hear_impacts();
         // Metal slammed into metal (or pressed together white hot) welds.
         self.weld_metal();
+        self.stats.prof[15] += ms(tp);
+        let tp = Instant::now();
 
         // Stress inside the ice bodies, from this frame's outside forces; overloaded bonds snap.
         // After bonds snap the load moves to their neighbours, so the stress is solved again
@@ -2074,21 +2488,44 @@ impl World {
             }
             self.rebuild_bodies();
         }
+        self.stats.prof[16] += ms(tp);
         // Grit too small to be a solid piece wears down as it rubs (glass grit into sand),
         // and flowing water erodes stone.
+        let tp = Instant::now();
         self.wear_loose(dt);
         self.erode(dt);
+        self.stats.prof[17] += ms(tp);
 
         // Heat flow and phase changes, once per frame on the last substep's neighbour lists.
         let t = Instant::now();
+        let tp = Instant::now();
         self.conduct_heat(dt);
+        self.stats.prof[26] += ms(tp);
+        let tp = Instant::now();
         self.change_phases();
+        self.stats.prof[27] += ms(tp);
+        let tp = Instant::now();
         self.weld_hot();
         self.sinter_snow(dt);
+        self.stats.prof[28] += ms(tp);
+        let tp = Instant::now();
         self.burn(dt);
+        self.stats.prof[29] += ms(tp);
+        let tp = Instant::now();
         self.react(dt);
+        self.stats.prof[30] += ms(tp);
+        let tp = Instant::now();
+        self.electricity(dt);
+        self.stats.prof[31] += ms(tp);
+        let tp = Instant::now();
+        self.move_light(dt);
+        self.stats.prof[32] += ms(tp);
+        let tp = Instant::now();
         self.update_air(dt);
+        self.stats.prof[33] += ms(tp);
         self.stats.heat_ms = ms(t);
+        self.stats.prof[18] += ms(t);
+        let tp = Instant::now();
         // Clone blocks make particles, void blocks take them away.
         self.clone_and_void(dt);
         // Forget breaks on particles that are gone (now and then).
@@ -2109,6 +2546,7 @@ impl World {
 
         // Sound travels on to the mic.
         self.update_sound(dt);
+        self.stats.prof[19] += ms(tp);
 
         self.stats.total_ms = ms(t_total);
     }
@@ -2119,6 +2557,7 @@ impl World {
         self.frame = self.frame.wrapping_add(1);
         let seed = self.frame;
         let jitter = self.params.gas_jitter * h;
+        let buoyant = self.params.air_density && self.params.atmosphere;
         let wind = &self.wind;
         (&mut self.pos, &mut self.prev, &mut self.vel, &self.mat, &mut self.predicted, &mut self.free)
             .into_par_iter()
@@ -2133,7 +2572,9 @@ impl World {
                     // Drag pulls towards the air's velocity (still air: towards rest), and the
                     // air's pressure pushes.
                     let w = wind.get(i).copied().unwrap_or(crate::air::Wind { k: props.drag, ..Default::default() });
-                    *v = w.air + (*v + (sp.gravity_at(*p) * props.gravity_scale + w.push) * h - w.air) / (1.0 + w.k * h);
+                    // (A gas floats or sinks only in air that has weight.)
+                    let scale = if m.is_gas() && !buoyant { 0.0 } else { props.gravity_scale };
+                    *v = w.air + (*v + (sp.gravity_at(*p) * scale + w.push) * h - w.air) / (1.0 + w.k * h);
                     if m.is_gas() {
                         // Thermal motion: a small random kick each substep keeps a gas
                         // churning and spreading instead of settling into a lattice.
@@ -2767,6 +3208,7 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::light::Photon;
 
     #[test]
     fn lava_runs_hot_and_thickens_as_it_cools() {
@@ -2829,6 +3271,494 @@ mod tests {
                 assert!(p.to.props().melt.is_some() || p.to.props().fades.is_some(), "{} freezes into {}, which never melts", m.name(), p.to.name());
             }
         }
+    }
+
+    #[test]
+    fn every_liquid_boils_into_a_vapour_that_condenses_back() {
+        use Material::*;
+        let phase = |p: Option<Phase>| p.map(|p| (p.to, p.at));
+        let boils = [
+            (Water, Steam, 100.0),
+            (MoltenGlass, GlassVapour, 2230.0),
+            (Lava, RockVapour, 2230.0),
+            (MoltenIron, IronVapour, 2862.0),
+            (MoltenSteel, SteelVapour, 2860.0),
+            (MoltenCopper, CopperVapour, 2562.0),
+            (MoltenTin, TinVapour, 2602.0),
+            (MoltenBronze, BronzeVapour, 2300.0),
+            (MoltenWax, WaxVapour, 370.0),
+            (Oil, OilVapour, 300.0),
+            (MoltenCeramic, CeramicVapour, 2980.0),
+        ];
+        for (liquid, vapour, at) in boils {
+            assert_eq!(phase(liquid.props().melt), Some((vapour, at)), "{} boils", liquid.name());
+            assert!(vapour.is_gas(), "{} is a gas", vapour.name());
+            let back = vapour.props().freeze.expect("vapour condenses");
+            assert_eq!(back.to, liquid, "{} condenses into {}", vapour.name(), liquid.name());
+            assert!(back.at < at, "{} condenses below its boiling point", vapour.name());
+        }
+        // Every liquid boils (melted rubber breaks down and burns rather than boils).
+        for m in Material::ALL {
+            if m.is_fluid() && m != MoltenRubber {
+                assert!(m.props().melt.is_some_and(|p| p.to.is_gas()), "{} never boils", m.name());
+            }
+        }
+    }
+
+    #[test]
+    fn molten_tin_boils_into_tin_vapour_and_condenses_back() {
+        let mut w = World::new(120.0, 100.0);
+        w.fill_rect(Vec2::new(50.0, 80.0), Vec2::new(70.0, 100.0), Material::MoltenTin);
+        let n = w.len();
+        w.temp.iter_mut().for_each(|t| *t = 2900.0);
+        run(&mut w, 3);
+        assert!(w.count(Material::TinVapour) > n / 2, "boiled ({} of {n})", w.count(Material::TinVapour));
+        run(&mut w, 1200);
+        assert!(w.count(Material::TinVapour) < n / 10, "condensed again ({} of {n} still vapour)", w.count(Material::TinVapour));
+        assert!(w.count(Material::MoltenTin) + w.count(Material::Tin) > n / 2, "back to tin");
+    }
+
+    #[test]
+    fn oil_freezes_solid_below_minus_40_and_thaws() {
+        assert_eq!(Material::Oil.props().freeze.map(|p| (p.to, p.at)), Some((Material::FrozenOil, -40.0)));
+        let mut w = World::new(80.0, 80.0);
+        w.fill_rect(Vec2::new(30.0, 70.0), Vec2::new(50.0, 80.0), Material::Oil);
+        let n = w.len();
+        w.temp.iter_mut().for_each(|t| *t = -60.0);
+        run(&mut w, 2);
+        assert!(w.count(Material::FrozenOil) > n / 2, "froze ({} of {n})", w.count(Material::FrozenOil));
+        w.temp.iter_mut().for_each(|t| *t = 20.0);
+        run(&mut w, 2);
+        assert!(w.count(Material::Oil) > n / 2, "thawed ({} of {n})", w.count(Material::Oil));
+    }
+
+    #[test]
+    fn ceramic_is_a_brittle_heatproof_solid_that_melts_and_sets_again() {
+        use Material::*;
+        let (ceramic, brick) = (Ceramic.props().strength.expect("ceramic is rigid"), Brick.props().strength.unwrap());
+        assert!(ceramic.crack_speed > brick.crack_speed, "ceramic is brittle");
+        assert_eq!(Ceramic.props().melt.map(|p| (p.to, p.at)), Some((MoltenCeramic, 1800.0)));
+        assert_eq!(MoltenCeramic.props().freeze.map(|p| (p.to, p.at)), Some((Ceramic, 1750.0)));
+        assert!(Ceramic.props().conductivity < Brick.props().conductivity, "it keeps heat in");
+        let mut w = World::new(80.0, 80.0);
+        w.fill_rect(Vec2::new(30.0, 70.0), Vec2::new(50.0, 80.0), Ceramic);
+        let n = w.len();
+        w.temp.iter_mut().for_each(|t| *t = 2100.0);
+        run(&mut w, 2);
+        assert!(w.count(MoltenCeramic) > n / 2, "melted ({} of {n})", w.count(MoltenCeramic));
+        w.temp.iter_mut().for_each(|t| *t = 1500.0);
+        run(&mut w, 2);
+        assert!(w.count(Ceramic) > n / 2, "set again ({} of {n})", w.count(Ceramic));
+    }
+
+    /// A cloud of hydrogen (every `oxygen`th particle oxygen instead, 0: none), lit at one
+    /// end; how many frames until nearly all of its hydrogen has burnt, the strongest air
+    /// pressure it made, the world after, and how much hydrogen there was.
+    fn burn_hydrogen(oxygen: usize) -> (usize, f32, World, usize) {
+        let mut w = World::new(120.0, 100.0);
+        w.fill_rect(Vec2::new(40.0, 40.0), Vec2::new(80.0, 70.0), Material::Hydrogen);
+        if oxygen > 0 {
+            for i in (0..w.len()).step_by(oxygen) {
+                w.mat[i] = Material::Oxygen;
+            }
+        }
+        let h0 = w.count(Material::Hydrogen);
+        w.heat_in(&Area::circle(Vec2::new(42.0, 55.0), 4.0), 1500.0);
+        let mut peak = 0.0f32;
+        let mut done = usize::MAX;
+        for frame in 1..=240 {
+            run(&mut w, 1);
+            for y in (5..95).step_by(5) {
+                for x in (5..115).step_by(5) {
+                    peak = peak.max(w.air.pressure_at(Vec2::new(x as f32, y as f32)));
+                }
+            }
+            if done == usize::MAX && w.count(Material::Hydrogen) < h0 / 10 {
+                done = frame;
+            }
+        }
+        (done, peak, w, h0)
+    }
+
+    #[test]
+    fn hydrogen_burns_into_steam_and_bangs_harder_with_oxygen_which_it_uses_up() {
+        let (alone, bang, w, h0) = burn_hydrogen(0);
+        assert!(alone < 120, "lit hydrogen goes up through the cloud in moments ({alone} frames)");
+        assert!(w.count(Material::Steam) + w.count(Material::Water) > h0 / 2, "into steam ({} steam from {h0})", w.count(Material::Steam));
+        let (mixed, big_bang, w, h0) = burn_hydrogen(3);
+        assert!(mixed < 120, "with oxygen too ({mixed} frames)");
+        assert!(big_bang > bang * 1.3, "with oxygen it bangs harder ({big_bang} against {bang})");
+        let o0 = h0 / 2;
+        assert!(w.count(Material::Oxygen) < o0 * 3 / 4, "the oxygen is used up ({} of about {o0} left)", w.count(Material::Oxygen));
+    }
+
+    #[test]
+    fn oxygen_hydrogen_and_carbon_dioxide_have_their_cold_states() {
+        use Material::*;
+        let phase = |p: Option<Phase>| p.map(|p| (p.to, p.at));
+        assert_eq!(phase(Oxygen.props().freeze), Some((LiquidOxygen, -183.0)));
+        assert_eq!(phase(LiquidOxygen.props().melt), Some((Oxygen, -183.0)));
+        assert_eq!(phase(LiquidOxygen.props().freeze), Some((SolidOxygen, -218.0)));
+        assert_eq!(phase(SolidOxygen.props().melt), Some((LiquidOxygen, -218.0)));
+        assert_eq!(phase(Hydrogen.props().freeze), Some((LiquidHydrogen, -253.0)));
+        assert_eq!(phase(LiquidHydrogen.props().melt), Some((Hydrogen, -253.0)));
+        assert_eq!(phase(LiquidHydrogen.props().freeze), Some((SolidHydrogen, -259.0)));
+        assert_eq!(phase(SolidHydrogen.props().melt), Some((LiquidHydrogen, -259.0)));
+        // Dry ice goes straight to gas (no liquid at everyday pressure), and back.
+        assert_eq!(phase(DryIce.props().melt), Some((CarbonDioxide, -78.5)));
+        assert_eq!(phase(CarbonDioxide.props().freeze), Some((DryIce, -80.0)));
+        assert!(Oxygen.is_gas() && Hydrogen.is_gas() && CarbonDioxide.is_gas());
+        assert!(LiquidOxygen.is_fluid() && LiquidHydrogen.is_fluid());
+    }
+
+    #[test]
+    fn with_no_air_nothing_burns_without_oxygen_but_explosives_still_go_off() {
+        let mut w = World::new(160.0, 100.0);
+        w.params.atmosphere = false;
+        w.fill_rect(Vec2::new(20.0, 90.0), Vec2::new(40.0, 100.0), Material::Wood);
+        w.fill_rect(Vec2::new(60.0, 40.0), Vec2::new(80.0, 60.0), Material::Hydrogen);
+        w.fill_rect(Vec2::new(120.0, 92.0), Vec2::new(135.0, 100.0), Material::Gunpowder);
+        let (wood, hydrogen, powder) = (w.count(Material::Wood), w.count(Material::Hydrogen), w.count(Material::Gunpowder));
+        w.heat_in(&Area::Rect { a: Vec2::new(20.0, 88.0), b: Vec2::new(40.0, 92.0) }, 700.0);
+        w.heat_in(&Area::circle(Vec2::new(62.0, 50.0), 4.0), 1500.0);
+        w.heat_in(&Area::circle(Vec2::new(122.0, 96.0), 3.0), 600.0);
+        run(&mut w, 300);
+        assert_eq!(w.count(Material::Wood), wood, "wood doesn't burn with no air");
+        assert_eq!(w.count(Material::Hydrogen), hydrogen, "nor hydrogen on its own");
+        assert!(w.count(Material::Gunpowder) < powder / 2, "gunpowder carries its own oxygen ({} of {powder} left)", w.count(Material::Gunpowder));
+    }
+
+    #[test]
+    fn with_no_air_hydrogen_burns_only_as_far_as_its_oxygen_goes() {
+        let mut w = World::new(120.0, 100.0);
+        w.params.atmosphere = false;
+        w.fill_rect(Vec2::new(40.0, 40.0), Vec2::new(80.0, 70.0), Material::Hydrogen);
+        // One oxygen to every four hydrogen: enough for half of it.
+        for i in (0..w.len()).step_by(5) {
+            w.mat[i] = Material::Oxygen;
+        }
+        let h0 = w.count(Material::Hydrogen);
+        w.heat_in(&Area::circle(Vec2::new(60.0, 55.0), 6.0), 1500.0);
+        run(&mut w, 300);
+        let left = w.count(Material::Hydrogen);
+        assert!(w.count(Material::Steam) + w.count(Material::Water) > h0 / 4, "where it met oxygen it burnt to steam");
+        assert!(left > h0 / 4, "but not all of it: the oxygen ran out ({left} of {h0} left)");
+        assert!(w.count(Material::Oxygen) < h0 / 16, "the oxygen is used up ({} left)", w.count(Material::Oxygen));
+    }
+
+    #[test]
+    fn boiling_water_shows_the_point_it_holds_at() {
+        use crate::thermal::{changing, felt};
+        assert_eq!(felt(Material::Water, 312.0), 100.0);
+        assert_eq!(changing(Material::Water, 312.0), Some("boiling"));
+        assert_eq!(changing(Material::Water, 80.0), None);
+        assert_eq!(changing(Material::Ice, 5.0), Some("melting"));
+        assert_eq!(changing(Material::Oil, 600.0), None, "burning oil shows its flame's heat");
+    }
+
+    #[test]
+    fn with_no_air_density_gases_neither_float_nor_sink() {
+        let mean_y = |w: &World, m: Material| {
+            let y: Vec<f32> = (0..w.len()).filter(|&i| w.mat[i] == m).map(|i| w.pos[i].y).collect();
+            y.iter().sum::<f32>() / y.len().max(1) as f32
+        };
+        let drift = |dense: bool| {
+            let mut w = World::new(160.0, 100.0);
+            w.params.air_density = dense;
+            w.fill_rect(Vec2::new(30.0, 40.0), Vec2::new(50.0, 60.0), Material::Hydrogen);
+            w.fill_rect(Vec2::new(110.0, 40.0), Vec2::new(130.0, 60.0), Material::CarbonDioxide);
+            let (h0, c0) = (mean_y(&w, Material::Hydrogen), mean_y(&w, Material::CarbonDioxide));
+            run(&mut w, 90);
+            (mean_y(&w, Material::Hydrogen) - h0, mean_y(&w, Material::CarbonDioxide) - c0)
+        };
+        let (h, c) = drift(true);
+        assert!(h < -10.0 && c > 5.0, "with air, hydrogen rises and carbon dioxide sinks ({h:.1}, {c:.1})");
+        let (h, c) = drift(false);
+        assert!(h.abs() < 3.0 && c.abs() < 3.0, "without, they stay put and just spread ({h:.1}, {c:.1})");
+    }
+
+    #[test]
+    fn dry_ice_sublimes_into_a_heavy_gas_that_sinks() {
+        let mut w = World::new(120.0, 100.0);
+        // A slab of dry ice on a shelf halfway up.
+        w.fill_rect(Vec2::new(40.0, 48.0), Vec2::new(80.0, 50.0), Material::Wall);
+        w.fill_rect(Vec2::new(50.0, 40.0), Vec2::new(70.0, 48.0), Material::DryIce);
+        run(&mut w, 600);
+        let gas: Vec<f32> = (0..w.len()).filter(|&i| w.mat[i] == Material::CarbonDioxide).map(|i| w.pos[i].y).collect();
+        assert!(gas.len() > 10, "it sublimes ({} gas)", gas.len());
+        let mean = gas.iter().sum::<f32>() / gas.len() as f32;
+        assert!(mean > 50.0, "the gas sinks below the shelf (mean height {mean})");
+    }
+
+    #[test]
+    fn carbon_dioxide_puts_a_fire_out() {
+        let burnt = |co2: bool| {
+            let mut w = World::new(80.0, 80.0);
+            if co2 {
+                w.fill_rect(Vec2::new(0.0, 50.0), Vec2::new(80.0, 80.0), Material::CarbonDioxide);
+            }
+            w.fill_rect(Vec2::new(32.0, 72.0), Vec2::new(48.0, 80.0), Material::Wood);
+            let wood0 = w.count(Material::Wood);
+            w.heat_in(&Area::Rect { a: Vec2::new(32.0, 70.0), b: Vec2::new(48.0, 74.0) }, 700.0);
+            run(&mut w, 600);
+            wood0 - w.count(Material::Wood)
+        };
+        let (open, smothered) = (burnt(false), burnt(true));
+        assert!(smothered * 3 < open, "in carbon dioxide it hardly burns ({smothered} burnt, {open} in the open)");
+    }
+
+    #[test]
+    fn coal_burns_longer_and_hotter_than_wood_and_makes_steel() {
+        use Material::*;
+        let (coal, wood) = (Coal.props().burn.expect("coal burns"), Wood.props().burn.unwrap());
+        assert!(coal.seconds > 3.0 * wood.seconds && coal.heat > wood.heat && coal.ignite > wood.ignite);
+        assert_eq!(coal.into, Some(Ash));
+        let mut w = World::new(80.0, 80.0);
+        w.fill_rect(Vec2::new(30.0, 70.0), Vec2::new(50.0, 80.0), MoltenIron);
+        w.fill_rect(Vec2::new(30.0, 66.0), Vec2::new(50.0, 70.0), Coal);
+        w.temp.iter_mut().for_each(|t| *t = 1700.0);
+        run(&mut w, 60);
+        assert!(w.count(MoltenSteel) > 0, "coal's carbon makes steel");
+    }
+
+    /// A world with no gravity and a one-particle-thick wire of each (material, from x, to x)
+    /// along y = 30.
+    fn wires(parts: &[(Material, f32, f32)]) -> World {
+        let mut w = World::new(160.0, 60.0);
+        w.params.gravity_mode = GravityMode::Off;
+        for &(m, a, b) in parts {
+            w.fill_rect(Vec2::new(a, 30.0), Vec2::new(b, 30.9), m);
+        }
+        w
+    }
+
+    /// Spark the left end of `w`'s wire at `volts`; the furthest right a live spark gets over
+    /// `frames` frames.
+    fn spark_reach(w: &mut World, volts: f32, frames: usize) -> f32 {
+        w.spark_in(&Area::circle(Vec2::new(11.0, 30.4), 2.0), volts);
+        let mut reach = 0.0f32;
+        for _ in 0..frames {
+            run(w, 1);
+            for i in 0..w.len() {
+                if w.is_live(i) {
+                    reach = reach.max(w.pos[i].x);
+                }
+            }
+        }
+        reach
+    }
+
+    #[test]
+    fn a_spark_runs_along_a_copper_wire_and_stops_at_ceramic() {
+        let mut w = wires(&[(Material::Copper, 10.0, 70.0), (Material::Ceramic, 70.0, 80.0), (Material::Copper, 80.0, 150.0)]);
+        let reach = spark_reach(&mut w, 3.0, 60);
+        assert!(reach > 65.0, "it runs along the wire (to x {reach})");
+        assert!(reach < 75.0, "but not through the ceramic (to x {reach})");
+    }
+
+    #[test]
+    fn high_voltage_jumps_a_small_gap() {
+        let parts = [(Material::Copper, 10.0, 70.0), (Material::Copper, 72.5, 150.0)];
+        let low = spark_reach(&mut wires(&parts), 2.0, 60);
+        let high = spark_reach(&mut wires(&parts), 10.0, 60);
+        assert!(low < 71.0, "low voltage stops at the gap (to x {low})");
+        assert!(high > 140.0, "high voltage jumps it (to x {high})");
+    }
+
+    #[test]
+    fn a_battery_heats_a_thin_iron_wire_more_than_a_thick_bar() {
+        // Each lying on the floor against its battery.
+        let mut w = World::new(200.0, 100.0);
+        w.fill_rect(Vec2::new(5.0, 94.0), Vec2::new(9.0, 100.0), Material::Battery);
+        w.fill_rect(Vec2::new(9.0, 99.0), Vec2::new(90.0, 100.0), Material::Iron);
+        w.fill_rect(Vec2::new(105.0, 90.0), Vec2::new(109.0, 100.0), Material::Battery);
+        w.fill_rect(Vec2::new(109.0, 90.0), Vec2::new(190.0, 100.0), Material::Iron);
+        run(&mut w, 300);
+        let mean = |w: &World, y0: f32, y1: f32| {
+            let t: Vec<f32> = (0..w.len()).filter(|&i| w.mat[i] == Material::Iron && (y0..y1).contains(&w.pos[i].y)).map(|i| w.temp[i]).collect();
+            t.iter().sum::<f32>() / t.len().max(1) as f32
+        };
+        let side = |w: &World, x0: f32, x1: f32| {
+            let t: Vec<f32> = (0..w.len()).filter(|&i| w.mat[i] == Material::Iron && (x0..x1).contains(&w.pos[i].x)).map(|i| w.temp[i]).collect();
+            t.iter().sum::<f32>() / t.len().max(1) as f32
+        };
+        let _ = mean;
+        let (thin, thick) = (side(&w, 9.0, 95.0), side(&w, 105.0, 195.0));
+        assert!(thin > 150.0, "the wire gets hot ({thin:.0} C)");
+        assert!(thin > thick + 50.0, "hotter than the bar ({thin:.0} C against {thick:.0} C)");
+    }
+
+    #[test]
+    fn a_spark_down_a_wire_sets_off_gunpowder_at_its_end() {
+        let mut w = wires(&[(Material::Copper, 10.0, 100.0)]);
+        w.fill_rect(Vec2::new(100.0, 26.0), Vec2::new(110.0, 35.0), Material::Gunpowder);
+        let powder = w.count(Material::Gunpowder);
+        spark_reach(&mut w, 5.0, 90);
+        assert!(w.count(Material::Gunpowder) < powder / 2, "it went off ({} of {powder} left)", w.count(Material::Gunpowder));
+    }
+
+    #[test]
+    fn electricity_splits_water_into_two_hydrogen_to_one_oxygen() {
+        let mut w = World::new(120.0, 80.0);
+        w.fill_rect(Vec2::new(0.0, 50.0), Vec2::new(120.0, 80.0), Material::Water);
+        w.fill_rect(Vec2::new(56.0, 64.0), Vec2::new(64.0, 72.0), Material::Battery);
+        // (Gas that bubbles up and away is counted as it goes.)
+        run(&mut w, 600);
+        let (h, o) = (w.count(Material::Hydrogen), w.count(Material::Oxygen));
+        assert!(h > 20 && o > 10, "both gases bubble off ({h} hydrogen, {o} oxygen)");
+        let ratio = h as f32 / o as f32;
+        assert!((1.4..3.0).contains(&ratio), "about two to one ({h}:{o})");
+    }
+
+    #[test]
+    fn lightning_melts_sand_into_glass_where_it_strikes() {
+        let mut w = World::new(160.0, 100.0);
+        w.fill_rect(Vec2::new(0.0, 85.0), Vec2::new(160.0, 100.0), Material::Sand);
+        run(&mut w, 30);
+        w.lightning(Vec2::new(80.0, 86.0));
+        assert!(!w.bolts.is_empty(), "a bolt to draw");
+        assert!(w.bolts[0].pts.first().unwrap().y < 5.0, "from the top of the world");
+        run(&mut w, 400);
+        let glass = w.count(Material::Glass) + w.count(Material::MoltenGlass);
+        assert!(glass > 3, "it fused the sand into glass ({glass})");
+    }
+
+    #[test]
+    fn lightning_bends_to_metal_and_runs_into_it() {
+        let mut w = World::new(160.0, 100.0);
+        w.fill_rect(Vec2::new(0.0, 96.0), Vec2::new(160.0, 100.0), Material::Stone);
+        w.fill_rect(Vec2::new(99.0, 60.0), Vec2::new(101.0, 96.0), Material::Steel);
+        run(&mut w, 20);
+        w.lightning(Vec2::new(86.0, 95.0));
+        let end = *w.bolts[0].pts.last().unwrap();
+        assert!((end.x - 100.0).abs() < 3.0 && end.y < 96.0, "it struck the steel rod, not the ground (at {end:?})");
+        run(&mut w, 1);
+        assert!((0..w.len()).any(|i| w.mat[i] == Material::Steel && w.is_live(i)), "current runs into the rod");
+    }
+
+    #[test]
+    fn lightning_sets_wood_alight() {
+        let mut w = World::new(160.0, 100.0);
+        w.fill_rect(Vec2::new(70.0, 90.0), Vec2::new(90.0, 100.0), Material::Wood);
+        let wood = w.count(Material::Wood);
+        run(&mut w, 20);
+        w.lightning(Vec2::new(80.0, 90.0));
+        run(&mut w, 600);
+        assert!(w.count(Material::Wood) < wood, "it caught fire and burnt ({} of {wood} left)", w.count(Material::Wood));
+    }
+
+    /// White light: `count` photons heading along `dir` from about `at`, every colour.
+    fn white_beam(w: &mut World, at: Vec2, dir: Vec2, count: usize) {
+        for k in 0..count {
+            let off = dir.perp() * ((k % 5) as f32 - 2.0) * 0.15;
+            w.emit_photon(at + off, dir, k as f32 / (count - 1) as f32);
+        }
+    }
+
+    #[test]
+    fn a_glass_prism_splits_white_light_into_a_rainbow() {
+        let mut w = World::new(160.0, 100.0);
+        w.params.gravity_mode = GravityMode::Off;
+        w.spawn_in(&Area::Brush { c: Vec2::new(80.0, 50.0), r: 16.0, shape: crate::brush::Shape::Triangle }, Material::Glass);
+        run(&mut w, 2);
+        white_beam(&mut w, Vec2::new(20.0, 48.0), Vec2::X, 300);
+        run(&mut w, 45);
+        let out: Vec<&Photon> = w.photons.iter().filter(|p| p.pos.x > 100.0).collect();
+        assert!(out.len() > 100, "the light comes through the prism ({} of 300)", out.len());
+        let angle = |lo: f32, hi: f32| {
+            let a: Vec<f32> = out.iter().filter(|p| (lo..hi).contains(&p.wave)).map(|p| p.dir.y.atan2(p.dir.x)).collect();
+            a.iter().sum::<f32>() / a.len().max(1) as f32
+        };
+        let (red, violet) = (angle(0.0, 0.25), angle(0.75, 1.01));
+        assert!(red.abs() > 0.1, "it is bent ({:.1} degrees)", red.to_degrees());
+        assert!((violet - red).abs() > 0.035 && violet.abs() > red.abs(), "violet bends more than red: a rainbow (red {:.1}, violet {:.1} degrees)", red.to_degrees(), violet.to_degrees());
+    }
+
+    #[test]
+    fn metal_reflects_light_and_stone_soaks_it_up_and_warms() {
+        let mut w = World::new(160.0, 100.0);
+        w.params.gravity_mode = GravityMode::Off;
+        w.fill_rect(Vec2::new(100.0, 30.0), Vec2::new(104.0, 70.0), Material::Steel);
+        run(&mut w, 2);
+        white_beam(&mut w, Vec2::new(20.0, 50.0), Vec2::X, 100);
+        run(&mut w, 45);
+        assert!(w.photons.len() > 80, "the light is still about ({})", w.photons.len());
+        assert!(w.photons.iter().all(|p| p.dir.x < 0.0 && p.pos.x < 100.0), "all of it bounced back off the steel");
+
+        let mut w = World::new(160.0, 100.0);
+        w.params.gravity_mode = GravityMode::Off;
+        w.fill_rect(Vec2::new(100.0, 30.0), Vec2::new(104.0, 70.0), Material::Stone);
+        run(&mut w, 2);
+        white_beam(&mut w, Vec2::new(20.0, 50.0), Vec2::X, 100);
+        run(&mut w, 45);
+        assert!(w.photons.is_empty(), "the stone soaks it all up ({} left)", w.photons.len());
+        let hottest = (0..w.len()).map(|i| w.temp[i]).fold(0.0f32, f32::max);
+        assert!(hottest > 20.5, "and warms ({hottest:.2} C)");
+    }
+
+    #[test]
+    fn a_lamp_shines_every_way_and_a_laser_one_way() {
+        let mut w = World::new(160.0, 100.0);
+        w.params.gravity_mode = GravityMode::Off;
+        w.fill_rect(Vec2::new(78.0, 48.0), Vec2::new(82.0, 52.0), Material::Lamp);
+        run(&mut w, 60);
+        let ways = [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y].map(|d| w.photons.iter().filter(|p| p.dir.dot(d) > 0.7).count());
+        assert!(ways.iter().all(|&n| n > 0), "light every way ({ways:?})");
+
+        let mut w = World::new(160.0, 100.0);
+        w.params.gravity_mode = GravityMode::Off;
+        w.paint_dir = Vec2::new(0.0, -1.0);
+        w.spawn_in(&Area::circle(Vec2::new(80.0, 80.0), 2.0), Material::Laser);
+        run(&mut w, 30);
+        assert!(w.photons.len() > 10, "it shines ({})", w.photons.len());
+        assert!(w.photons.iter().all(|p| p.dir.y < -0.99), "straight up, the way it was painted");
+    }
+
+    /// A wooden plank in mid air from x 40 to 80, pinned at its left end or not; the world
+    /// after three seconds, and the plank's particles (by id).
+    fn plank(pinned: bool) -> (World, Vec<u32>) {
+        let mut w = World::new(160.0, 100.0);
+        w.fill_rect(Vec2::new(40.0, 30.0), Vec2::new(80.0, 32.0), Material::Wood);
+        let ids: Vec<u32> = w.ids.clone();
+        if pinned {
+            run(&mut w, 1);
+            assert!(w.toggle_pin(Vec2::new(40.5, 31.0)), "pinned");
+        }
+        run(&mut w, 180);
+        (w, ids)
+    }
+
+    #[test]
+    fn a_pinned_plank_swings_from_its_pin_instead_of_falling() {
+        let (w, ids) = plank(false);
+        let ys: Vec<f32> = (0..w.len()).filter(|&i| ids.contains(&w.ids[i])).map(|i| w.pos[i].y).collect();
+        assert!(ys.iter().sum::<f32>() / ys.len() as f32 > 90.0, "unpinned, it falls to the floor");
+
+        let (w, ids) = plank(true);
+        let held: Vec<Vec2> = w.pins.values().copied().collect();
+        assert!(!held.is_empty());
+        for (id, at) in &w.pins {
+            let i = w.ids.iter().position(|x| x == id).unwrap();
+            assert!(w.pos[i].distance(*at) < 0.2, "the pinned bit stays where it was pinned");
+        }
+        let pin = held[0];
+        let far = (0..w.len()).filter(|&i| ids.contains(&w.ids[i])).max_by(|&a, &b| w.pos[a].distance(pin).total_cmp(&w.pos[b].distance(pin))).unwrap();
+        let p = w.pos[far];
+        assert!(p.y > pin.y + 20.0, "the far end swung down ({p:?}, pin at {pin:?})");
+        assert!((p.distance(pin) - 39.5).abs() < 4.0, "and it is still a plank ({:.1} long)", p.distance(pin));
+    }
+
+    #[test]
+    fn alt_clicking_a_pin_again_takes_it_out_and_water_cannot_be_pinned() {
+        let mut w = World::new(160.0, 100.0);
+        w.params.gravity_mode = GravityMode::Off;
+        w.fill_rect(Vec2::new(40.0, 30.0), Vec2::new(80.0, 32.0), Material::Stone);
+        w.fill_rect(Vec2::new(40.0, 60.0), Vec2::new(80.0, 64.0), Material::Water);
+        run(&mut w, 1);
+        assert!(w.toggle_pin(Vec2::new(60.0, 31.0)));
+        assert!(!w.toggle_pin(Vec2::new(60.0, 31.0)), "the second click takes it out");
+        assert!(w.pins.is_empty());
+        assert!(!w.toggle_pin(Vec2::new(60.0, 62.0)) && w.pins.is_empty(), "water can't be pinned");
     }
 
     #[test]
@@ -3137,7 +4067,7 @@ mod tests {
         for _ in 0..600 {
             w.step(1.0 / 60.0);
         }
-        let back = w.count(Material::Copper) + w.count(Material::MoltenCopper);
+        let back = w.count(Material::Copper) + w.count(Material::MoltenCopper) + w.count(Material::CopperVapour);
         eprintln!("copper: {copper}, plasma after 10 s {}, copper again {back}", w.count(Material::Plasma));
         assert_eq!(w.count(Material::Plasma), 0, "all of it recombines as it cools");
         assert!(back * 10 >= copper * 9, "back into copper ({back} of {copper})");
@@ -3269,6 +4199,29 @@ mod tests {
         assert!(burnt > wood0 / 3, "a good part of it burnt ({burnt} of {wood0})");
         assert!(ash > 0, "some ash is left");
         assert!((ash as f32) < burnt as f32 * 0.25, "most of what burnt is gone, not ash ({ash} ash from {burnt} burnt)");
+    }
+
+    #[test]
+    fn flames_licking_a_plank_set_it_alight() {
+        let mut w = World::new(160.0, 100.0);
+        w.fill_rect(Vec2::new(30.0, 74.0), Vec2::new(34.0, 100.0), Material::Wall);
+        w.fill_rect(Vec2::new(126.0, 74.0), Vec2::new(130.0, 100.0), Material::Wall);
+        w.fill_rect(Vec2::new(30.0, 70.0), Vec2::new(130.0, 74.0), Material::Wood);
+        w.fill_rect(Vec2::new(40.0, 96.0), Vec2::new(120.0, 100.0), Material::Oil);
+        let plank: Vec<u32> = (0..w.len()).filter(|&i| w.mat[i] == Material::Wood).map(|i| w.ids[i]).collect();
+        w.heat_in(&Area::Rect { a: Vec2::new(40.0, 94.0), b: Vec2::new(120.0, 100.0) }, 400.0);
+        // (Wood in flames catches within a few seconds.)
+        let mut hottest = 0.0f32;
+        for _ in 0..300 {
+            run(&mut w, 1);
+            for i in 0..w.len() {
+                // (Its underside, over the flames.)
+                if w.mat[i] == Material::Wood && plank.contains(&w.ids[i]) && w.pos[i].y > 72.5 && (50.0..110.0).contains(&w.pos[i].x) {
+                    hottest = hottest.max(w.temp[i]);
+                }
+            }
+        }
+        assert!(hottest > Material::Wood.props().burn.unwrap().ignite, "the flames set the plank alight (hottest {hottest:.0} C)");
     }
 
     #[test]

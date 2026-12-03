@@ -25,6 +25,7 @@ pub fn roughness(m: Material) -> Option<f32> {
         Wall => Some(0.12),
         Iron | Steel | Copper | Tin | Bronze => Some(0.1),
         Glass => Some(0.0),
+        Ceramic => Some(0.03),
         _ => None,
     }
 }
@@ -36,6 +37,7 @@ fn teeth(m: Material) -> (f32, bool) {
     use Material::*;
     match m {
         Glass => (1.8, true),
+        Ceramic => (1.6, true),
         Wood => (1.5, true),
         Iron | Steel | Copper | Tin | Bronze => (1.3, true),
         Ice => (1.0, true),

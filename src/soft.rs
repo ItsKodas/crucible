@@ -159,8 +159,8 @@ const CATCH_UP: f32 = 0.004;
 /// and fabric hang from walls and hold weights, so they need several to stay taut).
 const PASSES: usize = 6;
 /// Passes over metal's links each substep (in parallel, see `solve_metal_links`), and the size of
-/// the cells they are shared out by (world units: more than twice as far as a metal link can
-/// reach before it tears).
+/// the cells they are shared out by (world units; coloured 3 by 3, cells of a colour are two
+/// cells apart, more than twice as far as a metal link can reach before it tears).
 const METAL_PASSES: usize = 30;
 const METAL_CELL: f32 = 4.0;
 /// A springy link material (rubber) starts softening at `SOFT_FROM` deg C, falling away
@@ -295,6 +295,7 @@ impl World {
         let is_metal = |k: usize| self.mat[self.links[k].a as usize].props().link.is_some_and(|l| l.plastic.is_some());
         let others: Vec<usize> = (0..n_links).filter(|&k| !is_metal(k)).collect();
         let has_metal = others.len() < n_links;
+        let tp = std::time::Instant::now();
         for pass in 0..PASSES {
             let count = others.len();
             for step in 0..count {
@@ -368,14 +369,21 @@ impl World {
                 }
             }
         }
+        self.stats.prof[20] += tp.elapsed().as_secs_f32() * 1000.0;
+        let tp = std::time::Instant::now();
         let (mut piece, mut squeeze) = (Vec::new(), Vec::new());
         if has_metal {
-            // Which piece each metal particle is in before anything tears (torn bits only join
-            // back to their own piece).
-            piece = self.metal_pieces();
-            squeeze = self.squeeze();
             torn_metal = self.solve_metal_links();
             snapped |= !torn_metal.is_empty();
+            // Only if something tore: which piece each metal particle was in before it did
+            // (torn bits only join back to their own piece; the links torn are still listed,
+            // marked, until below), and how hard each is squeezed.
+            if !torn_metal.is_empty() {
+                let tq = std::time::Instant::now();
+                piece = self.metal_pieces();
+                squeeze = self.squeeze();
+                self.stats.prof[23] += tq.elapsed().as_secs_f32() * 1000.0;
+            }
         }
         if snapped {
             let gone: Vec<(usize, usize)> = self.links.iter().filter(|l| l.rest < 0.0).map(|l| (l.a as usize, l.b as usize)).collect();
@@ -388,7 +396,10 @@ impl World {
         if !torn_metal.is_empty() {
             self.rejoin_metal(&torn_metal, &piece, &squeeze);
         }
+        self.stats.prof[21] += tp.elapsed().as_secs_f32() * 1000.0;
+        let tp = std::time::Instant::now();
         self.hang_from_anchors();
+        self.stats.prof[22] += tp.elapsed().as_secs_f32() * 1000.0;
     }
 
     /// Metal's links: `METAL_PASSES` passes a substep (metal is stiff, and a long beam needs its
@@ -419,6 +430,7 @@ impl World {
             let by_join = wrap && ((ncx % 3 != 0 && (cx >= ncx - 3 || cx < 3)) || (ncy % 3 != 0 && (cy >= ncy - 3 || cy < 3)));
             Some(if by_join { seam } else { cy * ncx + cx })
         };
+        let tq = std::time::Instant::now();
         let cell: Vec<Option<usize>> = self.links.par_iter().with_min_len(4096).map(cell_of).collect();
         // The metal links, packed cell by cell (a counting sort), with what solving them needs.
         let mut start = vec![0u32; seam + 2];
@@ -463,8 +475,27 @@ impl World {
                 count[l.b as usize] = count[l.b as usize].saturating_add(1);
             }
         }
+        // The passes run on the metal's own particles, copied out and packed together in the
+        // order their links come (so they sit together in the cache, rather than scattered
+        // through every other particle), then copied back: the same work, done faster.
+        let mut local = vec![u32::MAX; self.pos.len()];
+        let mut global: Vec<u32> = Vec::new();
+        for t in ties.iter_mut() {
+            for end in [&mut t.a, &mut t.b] {
+                let g = *end as usize;
+                if local[g] == u32::MAX {
+                    local[g] = global.len() as u32;
+                    global.push(g as u32);
+                }
+                *end = local[g];
+            }
+        }
+        let mut count: Vec<u8> = global.iter().map(|&g| count[g as usize]).collect();
+        let mut metal_pos: Vec<Vec2> = global.iter().map(|&g| self.pos[g as usize]).collect();
+        self.stats.prof[24] += tq.elapsed().as_secs_f32() * 1000.0;
+        let tq = std::time::Instant::now();
         let count = crate::sim::SharedSlice::new(&mut count);
-        let pos = crate::sim::SharedSlice::new(&mut self.pos);
+        let pos = crate::sim::SharedSlice::new(&mut metal_pos);
         let shared = crate::sim::SharedSlice::new(&mut ties);
         // One link: give, tear (on the first pass) and hold.
         // SAFETY: links of different cells of one colour share no particle (see above), and
@@ -527,27 +558,58 @@ impl World {
             // colour's cells and waiting for the others before the next colour (handing each
             // colour of each pass out afresh costs more than solving it, for a few pieces).
             let pool = metal_pool();
-            let barrier = SpinBarrier::new(pool.current_num_threads());
+            let all = pool.current_num_threads();
+            let barrier = SpinBarrier::new(all);
+            // Each thread's share of each colour's cells: a run of them with about as many links
+            // as every other thread's, so none waits long on another. (Cells of a colour share
+            // no particle, so who solves which doesn't change the result.)
+            let shares: Vec<Vec<std::ops::Range<usize>>> = colours
+                .iter()
+                .map(|colour| {
+                    let total: u32 = colour.iter().map(|&c| start[c + 1] - start[c]).sum();
+                    let mut cuts = vec![0usize; all + 1];
+                    let (mut seen, mut thread) = (0u32, 1usize);
+                    for (k, &c) in colour.iter().enumerate() {
+                        seen += start[c + 1] - start[c];
+                        while thread < all && seen as u64 * all as u64 >= total as u64 * thread as u64 {
+                            cuts[thread] = k + 1;
+                            thread += 1;
+                        }
+                    }
+                    for t in thread..=all {
+                        cuts[t] = colour.len();
+                    }
+                    (0..all).map(|t| cuts[t]..cuts[t + 1]).collect()
+                })
+                .collect();
+            let has_seam = start[seam + 1] > start[seam];
             pool.broadcast(|ctx| {
-                let (me, all) = (ctx.index(), ctx.num_threads());
+                let me = ctx.index();
                 for pass in 0..METAL_PASSES {
-                    for colour in &colours {
-                        colour.iter().skip(me).step_by(all).for_each(|&c| run(c, pass));
+                    for (colour, share) in colours.iter().zip(&shares) {
+                        colour[share[me].clone()].iter().for_each(|&c| run(c, pass));
                         barrier.wait();
                     }
-                    if me == 0 {
-                        run(seam, pass);
+                    // (The looped join's cells, if any, alone.)
+                    if has_seam {
+                        if me == 0 {
+                            run(seam, pass);
+                        }
+                        barrier.wait();
                     }
-                    barrier.wait();
                 }
             });
+        }
+        self.stats.prof[25] += tq.elapsed().as_secs_f32() * 1000.0;
+        for (l, &g) in global.iter().enumerate() {
+            self.pos[g as usize] = metal_pos[l];
         }
         // What gave and what tore, back to the links.
         let mut torn = Vec::new();
         for t in &ties {
             self.links[t.k as usize].rest = t.rest;
             if t.rest < 0.0 {
-                torn.extend([t.a as usize, t.b as usize]);
+                torn.extend([global[t.a as usize] as usize, global[t.b as usize] as usize]);
             }
         }
         torn

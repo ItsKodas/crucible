@@ -709,11 +709,25 @@ impl World {
     /// Backstop for extreme distortion within one substep: snap bonds stretched or squashed
     /// by more than `ice_strength` of their rest length. Normal breaking is stress-based (see
     /// `solve_stress`). Returns true if any broke.
+    /// A pin holds its bit's bonds fast (as a nail's load spreads round its hole), so a body
+    /// hangs from its pins rather than tearing off them: unmark those in `breaking`.
+    fn keep_pinned_bonds(&self, breaking: &mut [bool]) {
+        if self.pin_at.is_empty() {
+            return;
+        }
+        let pinned = |i: u32| self.pin_at.get(i as usize).is_some_and(|p| p.is_some());
+        for (k, b) in self.bonds.iter().enumerate() {
+            if breaking[k] && (pinned(b.a) || pinned(b.b)) {
+                breaking[k] = false;
+            }
+        }
+    }
+
     pub(crate) fn break_bonds(&mut self) -> bool {
         let sp = self.space();
         let limit = self.params.ice_strength;
         let pos = &self.pos;
-        let broken: Vec<bool> = self
+        let mut broken: Vec<bool> = self
             .bonds
             .par_iter()
             .with_min_len(4096)
@@ -722,6 +736,7 @@ impl World {
                 ((d - b.rest) / b.rest).abs() > limit
             })
             .collect();
+        self.keep_pinned_bonds(&mut broken);
         if !broken.iter().any(|&x| x) {
             return false;
         }
@@ -814,11 +829,16 @@ impl World {
         let outside = SharedSlice::new(&mut self.sub_push);
         // The box holding a body up also gives it friction (see `apply_friction`).
         let wall_push = SharedSlice::new(&mut self.wall_push);
+        // Pinned bits are held like the walls hold a body (see pins.rs).
+        let pin_at = &self.pin_at;
         self.bodies.ranges.par_iter().for_each(|&(s, e)| {
             let m = &members[s as usize..e as usize];
             if m.len() < 2 {
                 return;
             }
+            let pinned = !pin_at.is_empty() && m.iter().any(|&i| pin_at.get(i as usize).is_some_and(|p| p.is_some()));
+            // (A pinned body is fitted round its pins over more rounds, so it turns about them.)
+            let rounds = if pinned { rounds.max(6) } else { rounds };
             for _ in 0..rounds {
                 // Centres are averaged relative to the body's first particle, in f64: summing
                 // raw world positions of a large body in f32 loses about as much precision as
@@ -850,7 +870,8 @@ impl World {
                 for &i in m {
                     let q = unsafe { rest.get(i as usize) } - c0;
                     let goal = c + Vec2::new(cos * q.x - sin * q.y, sin * q.x + cos * q.y);
-                    let inside = goal.clamp(lo, hi);
+                    let held = if pinned { pin_at.get(i as usize).copied().flatten() } else { None };
+                    let inside = held.unwrap_or_else(|| goal.clamp(lo, hi));
                     // SAFETY: as above.
                     unsafe {
                         if inside != goal {
@@ -1304,6 +1325,10 @@ impl World {
         let mut gone = vec![false; self.bonds.len()];
         for k in breaks {
             gone[k as usize] = true;
+        }
+        self.keep_pinned_bonds(&mut gone);
+        if !gone.iter().any(|&x| x) {
+            return false;
         }
         let snapped: Vec<(usize, usize)> = self.bonds.iter().zip(&gone).filter(|(_, x)| **x).map(|(b, _)| (b.a as usize, b.b as usize)).collect();
         for (a, b) in snapped {

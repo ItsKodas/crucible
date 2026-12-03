@@ -28,7 +28,7 @@ pub(super) fn top() -> f32 {
 pub(super) const RAIL: f32 = 48.0;
 
 /// The tools, with their keys and icons (always showing, down the bottom of the rail).
-const TOOLS: [(Tool, &str, &str, Icon); 7] = [
+const TOOLS: [(Tool, &str, &str, Icon); 9] = [
     (Tool::Temperature, "Temperature", "H", Icon::Heat),
     (Tool::Erase, "Erase", "E", Icon::Erase),
     (Tool::Fling, "Fling", "G", Icon::Fling),
@@ -36,6 +36,8 @@ const TOOLS: [(Tool, &str, &str, Icon); 7] = [
     (Tool::Wind, "Wind", "W", Icon::Wind),
     (Tool::Blast, "Blast", "B", Icon::Blast),
     (Tool::Mic, "Mic", "M", Icon::Mic),
+    (Tool::Spark, "Spark", "K", Icon::Spark),
+    (Tool::Lightning, "Lightning", "L", Icon::Lightning),
 ];
 
 /// The views, in key order (1..6).
@@ -43,7 +45,7 @@ pub(super) const VIEWS: [(Style, &str); 6] =
     [(Style::Smooth, "Look"), (Style::Squares, "Grid"), (Style::Heat, "Heat"), (Style::Stress, "Stress"), (Style::Air, "Air"), (Style::Sound, "Sound")];
 
 /// The rail's icons: the six categories (the tools sit below them, see `TOOLS`).
-const RAIL_ICONS: [Icon; 6] = [Icon::Earth, Icon::Water, Icon::Metal, Icon::Fire, Icon::Soft, Icon::Build];
+const RAIL_ICONS: [Icon; 8] = [Icon::Earth, Icon::Water, Icon::Metal, Icon::Fire, Icon::Gas, Icon::Soft, Icon::Build, Icon::Power];
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(super) enum Popover {
@@ -85,6 +87,8 @@ pub(super) struct Hud {
     gauge: Option<Rect>,
     /// How much the gauge shows (1: all of it, while the mouse is on it; faint otherwise).
     gauge_seen: f32,
+    /// The Spark tool's settings, while they show (the tool is on a button).
+    spark_panel: Option<Rect>,
 }
 
 /// One cell of a Makes or Eats row.
@@ -141,6 +145,9 @@ impl Hud {
             r.push(p);
         }
         if let Some(g) = self.gauge {
+            r.push(g);
+        }
+        if let Some(g) = self.spark_panel {
             r.push(g);
         }
         match self.popover {
@@ -334,7 +341,7 @@ const PANEL_W: f32 = 236.0;
 const MAX_RESULTS: usize = 8;
 /// Settings pop-up width and height, and the scenes pop-up's grid.
 const SETTINGS_W: f32 = 300.0;
-const SETTINGS_H: f32 = 466.0;
+const SETTINGS_H: f32 = 520.0;
 const SCENE_W: f32 = 96.0;
 
 /// Where the top bar's controls sit (shared by drawing and by hit-testing).
@@ -817,6 +824,36 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         }
     }
 
+    // --- The Spark tool's settings: shown while it is on a button, at the bottom left (beside
+    // the temperature gauge, if that shows too): one spark per click or all the time, and the
+    // voltage (which batteries use too).
+    hud.spark_panel = None;
+    if c.tools.contains(&Tool::Spark) {
+        let x0 = hud.gauge.map_or(RAIL + 10.0, |g| g.x + g.w + 10.0);
+        let back = Rect::new(x0, h - BOTTOM - 18.0 - 86.0, 196.0, 86.0);
+        panel(back);
+        hud.spark_panel = Some(back);
+        ui.heading(back.x + 10.0, back.y + 18.0, "SPARK");
+        let half = (back.w - 24.0) * 0.5;
+        for (k, label) in ["Pulse", "Constant"].into_iter().enumerate() {
+            let r = Rect::new(back.x + 10.0 + k as f32 * (half + 4.0), back.y + 26.0, half, 22.0);
+            if ui.button(r, label, c.constant == (k == 1)) {
+                c.constant = k == 1;
+            }
+            if ui.over(r) {
+                let tip = if k == 0 { "One spark per click" } else { "Sparks all the time it is held down" };
+                hud.tip(tip, vec2(back.x + back.w + 8.0, r.y));
+            }
+        }
+        draw_text(&format!("Voltage {:.0}", params.voltage), back.x + 10.0, back.y + 72.0, 15.0, ui::MUTED);
+        let slider = Rect::new(back.x + 92.0, back.y + 60.0, back.w - 102.0, 18.0);
+        ui.slider(8, slider, &mut params.voltage, crate::electric::MIN_VOLTS, crate::electric::MAX_VOLTS);
+        params.voltage = params.voltage.round();
+        if ui.over(slider) {
+            hud.tip("Higher heats more, and above 4 jumps gaps (batteries use it too)", vec2(back.x + back.w + 8.0, slider.y));
+        }
+    }
+
     // --- Bottom bar ---
     draw_rectangle(0.0, h - BOTTOM, w, BOTTOM, ui::PANEL);
     draw_line(0.0, h - BOTTOM, w, h - BOTTOM, 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
@@ -996,12 +1033,38 @@ fn settings(ui: &mut Ui, c: &mut Controls, params: &mut Params, audio: AudioStat
             params.gravity_mode = *g;
         }
     }
+    y += row + 10.0;
+    // Air: the world full of it (things burn in it), or none (only painted oxygen feeds a fire).
+    let half = (w - gap) * 0.5;
+    ui.heading(x, y + 12.0, "AIR  (None: only oxygen feeds a fire)");
+    y += 18.0;
+    for (k, label) in ["Normal", "None"].into_iter().enumerate() {
+        if ui.button(Rect::new(x + k as f32 * (half + gap), y, half, row), label, params.atmosphere == (k == 0)) {
+            params.atmosphere = k == 0;
+        }
+    }
+    y += row + 10.0;
+    // Air density: gases float or sink by their weight beside air's, or (off) just spread.
+    // (With no air there is nothing to float in: it doesn't apply.)
+    ui.heading(x, y + 12.0, "AIR DENSITY  (gases float or sink)");
+    y += 18.0;
+    for (k, label) in ["On", "Off"].into_iter().enumerate() {
+        let r = Rect::new(x + k as f32 * (half + gap), y, half, row);
+        let on = params.air_density == (k == 0);
+        if params.atmosphere {
+            if ui.button(r, label, on) {
+                params.air_density = k == 0;
+            }
+        } else {
+            ui.button_if(r, label, false);
+        }
+    }
     y += row + 12.0;
     // The environment's temperature: what everything drifts to and new things start at.
     let label = format!("Environment {:.0} C", params.ambient);
     draw_text(&label, x, y + 14.0, 16.0, ui::MUTED);
     let reset = Rect::new(x + w - 40.0, y - 2.0, 40.0, 22.0);
-    ui.slider(7, Rect::new(x + 150.0, y + 2.0, w - 150.0 - 48.0, 18.0), &mut params.ambient, -100.0, 400.0);
+    ui.slider(7, Rect::new(x + 150.0, y + 2.0, w - 150.0 - 48.0, 18.0), &mut params.ambient, crate::sim::ABSOLUTE_ZERO, 400.0);
     params.ambient = params.ambient.round();
     if ui.button(reset, "20", (params.ambient - crate::sim::AMBIENT_TEMP).abs() < 0.5) {
         params.ambient = crate::sim::AMBIENT_TEMP;

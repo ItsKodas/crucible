@@ -194,6 +194,27 @@ impl Flame {
         });
     }
 
+    /// The hottest air touching a particle at `p` (above ambient): its own spot and the air
+    /// just around it. (A solid's own cells are walls to the air, so a flame flows round them
+    /// and never into them: what heats a surface is the air beside it.)
+    pub fn heat_around(&self, p: Vec2) -> f32 {
+        Self::AROUND.iter().map(|&o| self.heat_at(p + o)).fold(0.0f32, f32::max)
+    }
+
+    /// The most flame (fire's or plasma's, 0..1) touching a particle at `p` (see `heat_around`).
+    pub fn flame_around(&self, p: Vec2) -> f32 {
+        Self::AROUND
+            .iter()
+            .map(|&o| {
+                let q = (p + o) / self.cell - Vec2::splat(0.5);
+                self.sample(&self.flame, q.x, q.y).max(self.sample(&self.plasma, q.x, q.y))
+            })
+            .fold(0.0f32, f32::max)
+    }
+
+    /// A particle's own spot, and a unit to each side of it.
+    const AROUND: [Vec2; 5] = [Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(0.0, -1.0)];
+
     /// Air temperature above ambient at a world point (bilinear).
     pub fn heat_at(&self, p: Vec2) -> f32 {
         self.sample(&self.heat, p.x / self.cell - 0.5, p.y / self.cell - 0.5)

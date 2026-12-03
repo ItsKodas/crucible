@@ -8,6 +8,44 @@ use std::path::Path;
 
 const DT: f32 = 1.0 / 60.0;
 
+/// `--bench-scenes`: the heaviest test scenes, headless, with where each step's time goes.
+pub fn bench_scenes() {
+    let scenes: [(&str, fn(&mut World)); 3] = [("demolition", scene::demolition), ("harbour", scene::harbour), ("foundry", scene::foundry)];
+    let only = std::env::var("P_ONLY").ok();
+    for (name, build) in scenes {
+        if only.as_deref().is_some_and(|o| o != name) {
+            continue;
+        }
+        let mut w = World::new(WORLD_W, WORLD_H);
+        build(&mut w);
+        for _ in 0..60 {
+            w.step(DT);
+        }
+        let frames = 240;
+        let (mut _total, mut wall, mut grid, mut nbrs, mut integ) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let mut prof = [0.0f32; crate::sim::PROFILE.len()];
+        for _ in 0..frames {
+            let t = std::time::Instant::now();
+            w.step(DT);
+            wall += t.elapsed().as_secs_f32() * 1000.0;
+            _total += w.stats.total_ms;
+            grid += w.stats.grid_ms;
+            nbrs += w.stats.neighbors_ms;
+            integ += w.stats.integrate_ms;
+            for (a, v) in prof.iter_mut().zip(w.stats.prof) {
+                *a += v;
+            }
+        }
+        let f = frames as f32;
+        println!("{name}: {} particles, {:.2} ms a step ({:.0} steps a second)", w.len(), wall / f, 1000.0 * f / wall);
+        let mut parts: Vec<(&str, f32)> = crate::sim::PROFILE.iter().copied().zip(prof.iter().map(|p| p / f)).collect();
+        parts.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let shown: Vec<String> = parts.iter().filter(|p| p.1 >= 0.05).map(|(n, v)| format!("{n} {v:.2}")).collect();
+        println!("    {}", shown.join(", "));
+        println!("    grid {:.2}, neighbours {:.2}, integrate+velocities {:.2}", grid / f, nbrs / f, integ / f);
+    }
+}
+
 pub fn bench() {
     println!("threads: {}", rayon::current_num_threads());
     let mut probe = World::new(WORLD_W, WORLD_H);

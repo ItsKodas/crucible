@@ -38,12 +38,25 @@ const SEED_FREE_COLD: f32 = 10.0;
 /// (ice) holds at its melting point while it takes the heat in, though the heat it takes in
 /// still raises its stored temperature; it only melts once that reaches the latent heat. So an
 /// iceberg in warm water or air lasts, instead of melting as soon as it touches 0 deg C.
+/// (Not fuel hot enough to burn: burning oil shows its flame's heat, not its boiling point.)
 #[inline]
-fn felt(m: Material, t: f32) -> f32 {
+pub(crate) fn felt(m: Material, t: f32) -> f32 {
     let p = m.props();
     match p.melt {
-        Some(melt) if p.latent > 0.0 => t.min(melt.at),
+        Some(melt) if p.latent > 0.0 && !p.burn.is_some_and(|b| t >= b.ignite) => t.min(melt.at),
         _ => t,
+    }
+}
+
+/// What a particle is doing while it holds at its melting or boiling point taking in latent heat
+/// (see `felt`): "boiling" or "melting", or None.
+pub(crate) fn changing(m: Material, t: f32) -> Option<&'static str> {
+    let p = m.props();
+    let melt = p.melt?;
+    if p.latent > 0.0 && t > melt.at && felt(m, t) < t {
+        Some(if melt.to.is_gas() { "boiling" } else { "melting" })
+    } else {
+        None
     }
 }
 
@@ -140,7 +153,7 @@ impl World {
                 }
                 // Cooled enough to come together again: what it was (painted plasma: smoke).
                 self.plasma_of.remove(&id).unwrap_or(Material::Smoke)
-            } else if let Some(melt) = p.melt.filter(|ph| t > ph.at + p.latent) {
+            } else if let Some(melt) = p.melt.filter(|ph| t > ph.at + p.latent && !(ph.to.is_gas() && self.burns_in_air(i, &before))) {
                 // Any stored latent heat went into melting: it starts just above the point.
                 if p.latent > 0.0 {
                     self.temp[i] = melt.at + 0.5;
@@ -202,6 +215,28 @@ impl World {
         }
     }
 }
+impl World {
+    /// A flammable particle past its lighting point and out in the air: it burns (see `burn`)
+    /// rather than boils, as oil lights well before it boils.
+    fn burns_in_air(&self, i: usize, mat: &[Material]) -> bool {
+        let Some(b) = mat[i].props().burn else { return false };
+        if !self.params.atmosphere {
+            return false;
+        }
+        if self.temp[i] < b.ignite * MIST_IGNITE {
+            return false;
+        }
+        let sp = self.space();
+        let near2 = (1.3 * DIAMETER).powi(2);
+        let n = mat.len();
+        let crowd = self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize]
+            .iter()
+            .filter(|&&j| (j as usize) < n && !mat[j as usize].is_gas() && !mat[j as usize].props().porous && sp.d(self.pos[j as usize] - self.pos[i]).length_squared() < near2)
+            .count() as u32;
+        crowd < AIR_NEIGHBOURS
+    }
+}
+
 /// A burning particle counts as touching the air if fewer than this many solid or liquid
 /// neighbours surround it (a packed one has six), or nothing sits just above it.
 const AIR_NEIGHBOURS: u32 = 6;
@@ -216,12 +251,29 @@ const MIST_FAST: f32 = 20.0;
 const MIST_GAS: f32 = 150.0;
 const MIST_REACH: f32 = 4.0;
 
+/// A burning gas lights the same gas within this many diameters of it.
+const GAS_FLAME_REACH: f32 = 3.5;
+/// How far past its lighting point a burning gas heats the gas it lights (deg C).
+const GAS_FLAME_HEAT: f32 = 400.0;
+/// Oxygen beside a burning particle makes it burn `OXYGEN_FAST` times as fast and
+/// `OXYGEN_HOT` times as hot (and it burns even shut off from the air), using up one bit of
+/// the oxygen about `OXYGEN_USE` times a second.
+const OXYGEN_FAST: f32 = 4.0;
+const OXYGEN_HOT: f32 = 1.3;
+const OXYGEN_USE: f32 = 6.0;
+/// A burning particle with this many bits of carbon dioxide (or dry ice) within
+/// `SMOTHER_REACH` diameters is smothered (a gas is thin: a little around it is enough).
+const SMOTHER: u32 = 1;
+const SMOTHER_REACH: f32 = 2.0;
+
 /// Soot put into the air per second by each burning particle (it shows as smoke).
 const SOOT: f32 = 0.6;
 /// Particles hotter than this (deg C) warm the air above them, and how fast hot air heats a
 /// particle (per second, over its heat capacity).
 const AIR_WARM_ABOVE: f32 = 350.0;
 const AIR_HEATING: f32 = 1.5;
+/// How much faster still where flames lick it, at full flame.
+const FLAME_HEATING: f32 = 12.0;
 
 impl World {
     /// Fire. A flammable particle (`MaterialProps::burn`) hotter than its ignition point burns
@@ -242,6 +294,7 @@ impl World {
             return;
         }
         let near2 = (1.3 * DIAMETER).powi(2);
+        let smother2 = (SMOTHER_REACH * DIAMETER).powi(2);
         let room2 = (0.8 * DIAMETER).powi(2);
         let warm = 1.0 - (-1.5 * dt).exp();
         let mut sparks = Vec::new();
@@ -260,6 +313,8 @@ impl World {
             })
             .collect();
         let mut lit_mist = Vec::new();
+        let mut breathed: Vec<(usize, Option<Material>, f32)> = Vec::new();
+        let mut lit_gas: Vec<(usize, f32)> = Vec::new();
         for i in 0..n {
             let Some(mut b) = self.mat[i].props().burn else { continue };
             if mist[i] {
@@ -277,6 +332,8 @@ impl World {
             let rise = sp.up_at(self.pos[i]);
             let up = self.pos[i] + rise * DIAMETER;
             let (mut near, mut room_above, mut quenched) = (0u32, true, false);
+            // Oxygen beside it feeds it; carbon dioxide around it smothers it.
+            let (mut oxygen, mut smother) = (None, 0u32);
             // Which way the open air is: away from the solid and liquid around it.
             let mut away = Vec2::ZERO;
             for &j in &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize] {
@@ -284,6 +341,14 @@ impl World {
                 // Wet: touching water quenches it (held below boiling, and it can't burn).
                 if j < n && self.mat[j] == Material::Water && sp.d(self.pos[j] - self.pos[i]).length_squared() < near2 {
                     quenched = true;
+                }
+                if j < n {
+                    let d2 = sp.d(self.pos[j] - self.pos[i]).length_squared();
+                    match self.mat[j] {
+                        Material::Oxygen | Material::LiquidOxygen if d2 < smother2 => oxygen = Some(j),
+                        Material::CarbonDioxide | Material::DryIce if d2 < smother2 => smother += 1,
+                        _ => {}
+                    }
                 }
                 // Gas and porous ash let air through.
                 if j >= n || self.mat[j].is_gas() || self.mat[j].props().porous {
@@ -302,8 +367,20 @@ impl World {
                 self.temp[i] = self.temp[i].min(95.0);
                 continue;
             }
-            if near >= AIR_NEIGHBOURS && !room_above && !b.own_air {
+            // (With no air in the world at all, only oxygen beside it will do.)
+            if oxygen.is_none() && !b.own_air && (!self.params.atmosphere || (near >= AIR_NEIGHBOURS && !room_above) || smother >= SMOTHER) {
                 continue; // no air: it only smoulders, heated by what burns around it
+            }
+            if let Some(j) = oxygen {
+                // Fed oxygen, it burns fiercely and uses it up (hydrogen and oxygen: steam).
+                b.seconds /= OXYGEN_FAST;
+                b.heat *= OXYGEN_HOT;
+                // Hydrogen takes one oxygen for every two of it (2 H2 + O2 -> 2 H2O) over its
+                // burn; anything else breathes it at a steady rate.
+                let chance = if self.mat[i] == Material::Hydrogen { 0.5 * dt / b.seconds } else { OXYGEN_USE * dt };
+                if self.rand() < chance {
+                    breathed.push((j, if self.mat[i] == Material::Hydrogen { Some(Material::Steam) } else { None }, b.heat));
+                }
             }
             // The gas it gives off as it burns goes into the air as pressure.
             let before = self.progress[i];
@@ -313,6 +390,11 @@ impl World {
             self.burn_sound(i, b.own_air || mist[i], released);
             if mist[i] {
                 lit_mist.push(i);
+            }
+            // A burning gas (hydrogen) lights the same gas it touches: a flame front runs
+            // through the cloud.
+            if self.mat[i].is_gas() {
+                lit_gas.push((i, b.ignite));
             }
             if b.own_air {
                 // An explosive burns at full heat at once, so the burning runs on through it.
@@ -366,8 +448,36 @@ impl World {
                 }
             }
         }
+        // (Through the grid: a gas is often sparser than the neighbour lists reach.)
+        let reach2 = (GAS_FLAME_REACH * DIAMETER).powi(2);
+        let mut catch = Vec::new();
+        for &(i, ignite) in &lit_gas {
+            let (m, p) = (self.mat[i], self.pos[i]);
+            self.grid.for_each_near(p, |j| {
+                if j < n && self.mat[j] == m && sp.d(self.pos[j] - p).length_squared() < reach2 {
+                    catch.push((j, ignite));
+                }
+            });
+        }
+        for (j, ignite) in catch {
+            // (Well past lighting, so cold gas mixed in can't put it straight out again.)
+            self.temp[j] = self.temp[j].max(ignite + GAS_FLAME_HEAT);
+        }
         let mut unbond = false;
         let mut gone = vec![false; n];
+        // Oxygen used up by what burnt beside it.
+        for &(j, into, heat) in &breathed {
+            if !matches!(self.mat[j], Material::Oxygen | Material::LiquidOxygen) {
+                continue;
+            }
+            match into {
+                Some(m) => {
+                    self.mat[j] = m;
+                    self.temp[j] = self.temp[j].max(heat);
+                }
+                None => gone[j] = true,
+            }
+        }
         for &(i, into) in &burnt {
             unbond |= self.mat[i].is_bondable() || self.mat[i].props().link.is_some();
             match into {
@@ -447,9 +557,11 @@ impl World {
                 if m.is_gas() || m.props().inv_mass == 0.0 {
                     continue;
                 }
-                let air = self.flame.heat_at(self.pos[i]) + self.params.ambient;
+                let air = self.flame.heat_around(self.pos[i]) + self.params.ambient;
                 if air > self.temp[i] {
-                    let k = 1.0 - (-AIR_HEATING * dt / m.props().heat_capacity).exp();
+                    // Flames licking it heat it far faster than hot air alone.
+                    let rate = AIR_HEATING + FLAME_HEATING * self.flame.flame_around(self.pos[i]).min(1.0);
+                    let k = 1.0 - (-rate * dt / m.props().heat_capacity).exp();
                     self.temp[i] += (air - self.temp[i]) * k;
                 }
             }
@@ -468,8 +580,9 @@ const RUST_SECONDS: f32 = 30.0;
 /// Chance per second that touching molten metals (or molten iron and carbon) mix.
 const ALLOY_RATE: f32 = 12.0;
 /// Alloys: (one, the other, what they make) when the first touches the second.
-const ALLOYS: [(Material, Material, Material); 2] = [
-    // Steel: carbon (ash, here) dissolved in molten iron.
+const ALLOYS: [(Material, Material, Material); 3] = [
+    // Steel: carbon (coal, or ash) dissolved in molten iron.
+    (Material::MoltenIron, Material::Coal, Material::MoltenSteel),
     (Material::MoltenIron, Material::Ash, Material::MoltenSteel),
     (Material::MoltenCopper, Material::MoltenTin, Material::MoltenBronze),
 ];
@@ -506,8 +619,8 @@ impl World {
                 }
                 continue;
             }
-            let Some(&(_, other, alloy)) = ALLOYS.iter().find(|a| a.0 == m) else { continue };
-            if let Some(&j) = list.iter().find(|&&j| self.mat[j] == other) {
+            let Some((j, alloy)) = ALLOYS.iter().filter(|a| a.0 == m).find_map(|&(_, other, alloy)| list.iter().find(|&&j| self.mat[j] == other).map(|&j| (j, alloy))) else { continue };
+            {
                 if self.rand() < ALLOY_RATE * dt {
                     let t = self.temp[i].max(self.temp[j]);
                     for k in [i, j] {

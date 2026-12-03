@@ -422,7 +422,9 @@ void main() {
 /// is, `base` its colour, and `kind` how it looks: 0 metal (brushed, with a bright bevel), 1
 /// rubber (matte), 2 fabric (a woven check), 3 string (fibrous), 4 wax (creamy, a little
 /// see-through), 5 powder (gritty), 6 molten metal (glossy, with highlights drifting over it;
-/// its heat glow comes from the glow pass), 7 clone, 8 void, 9 brick.
+/// its heat glow comes from the glow pass), 7 clone, 8 void, 9 brick, 11 ceramic, 12 vapour (and the
+/// everyday gases, faintly), 13 a clear liquid, 14 battery, 15 lamp, 16 laser, 17 molten wax, 18 molten rubber,
+/// 19 frost (frozen gases).
 const GENERIC_FRAG: &str = r#"
 uniform vec3 base;
 uniform float kind;
@@ -432,7 +434,8 @@ uniform sampler2D Detail;
 void main() {
     vec4 f = texture2D(Texture, uv);
     float k = f.r;
-    float body = smoothstep(T - 0.04, T + 0.04, k);
+    // (Vapour is a soft haze.)
+    float body = kind > 11.5 && kind < 12.5 ? smoothstep(T - 0.25, T + 0.3, k) : smoothstep(T - 0.04, T + 0.04, k);
     if (body <= 0.001) discard;
     vec2 wp = world_pos();
     // The texture each particle stamped (it moves with the material); 0.5 where none did.
@@ -465,6 +468,59 @@ void main() {
         float n = vnoise(vec2(wp.x * 0.4 + time * 0.6, wp.y * 0.4));
         col *= 0.9 + 0.2 * n;
         col += vec3(0.35) * pow(max(lit, 0.0), 3.0) * edge;
+    } else if (kind > 18.5) {
+        // Frost (solid oxygen and hydrogen, dry ice): pale crystals, faceted by each
+        // particle's own speckle, with glints that twinkle where the light catches a facet.
+        col *= 0.88 + 0.22 * grain;
+        col *= 1.0 + 0.35 * lit * edge;
+        float glint = smoothstep(0.86, 0.98, grain) * (0.5 + 0.5 * sin(time * 5.0 + grain * 60.0));
+        col += vec3(0.45) * glint;
+        a *= 0.92;
+    } else if (kind > 17.5) {
+        // Molten rubber: shiny black goo, slowly churning, glossy highlights on its surface.
+        float churn = vnoise(wp * 0.5 + vec2(time * 0.25, time * 0.15));
+        col *= 0.8 + 0.4 * churn;
+        col += vec3(0.32) * pow(max(lit, 0.0), 6.0) * edge;
+        col += vec3(0.06) * smoothstep(0.7, 0.95, churn);
+    } else if (kind > 16.5) {
+        // Molten wax: a warm, glossy, see-through liquid, flowing.
+        float flow = vnoise(vec2(wp.x * 0.6, wp.y * 0.4 - time * 0.8));
+        col = mix(col * 1.05, vec3(1.0, 0.93, 0.72), 0.15 + 0.1 * flow);
+        col += vec3(0.3) * pow(max(lit, 0.0), 5.0) * edge;
+        a *= 0.8;
+    } else if (kind > 15.5) {
+        // Laser: a dark casing with a red lens glowing in the middle.
+        float inner = smoothstep(T + 0.15, T + 0.5, k);
+        col = mix(vec3(0.16, 0.17, 0.2), base * (1.1 + 0.2 * sin(time * 6.0)), inner);
+        col *= 1.0 + 0.4 * lit * edge;
+    } else if (kind > 14.5) {
+        // Lamp: lit up, a warm glow brightest inside.
+        float inner = smoothstep(T, T + 0.5, k);
+        col = mix(base * 0.8, vec3(1.0, 0.99, 0.92), inner);
+    } else if (kind > 13.5) {
+        // Battery: a dark casing banded with its colour, terminals bright at the edge.
+        float band = smoothstep(0.4, 0.5, abs(fract(wp.x * 0.25) - 0.5) * 2.0);
+        float inner = smoothstep(T + 0.1, T + 0.4, k);
+        col = mix(vec3(0.20, 0.21, 0.24), base, inner * band);
+        col *= 1.0 + 0.4 * lit * edge;
+    } else if (kind > 12.5) {
+        // A clear, cold liquid (liquid oxygen, hydrogen): glossy and see-through.
+        col *= 1.0 + 0.45 * lit * edge;
+        col += vec3(0.25) * pow(max(lit, 0.0), 5.0) * edge;
+        a *= 0.75;
+    } else if (kind > 11.5) {
+        // Gas and vapour: a see-through haze of its colour, puffy with the shades its particles
+        // stamped (green: each one's tone), so the puffs drift with the gas itself; thickest
+        // where the gas is densest.
+        float puff = clamp(f.g / max(k, 1e-3), 0.0, 1.0);
+        float thick = smoothstep(T - 0.25, T + 0.9, k);
+        col *= 0.8 + 0.35 * puff;
+        a *= (0.2 + 0.35 * puff) * (0.55 + 0.45 * thick);
+    } else if (kind > 10.5) {
+        // Ceramic: smooth and glazed, a faint speckle and a glossy highlight at the edge.
+        col *= 0.95 + 0.1 * grain;
+        col *= 1.0 + 0.3 * lit * edge;
+        col += vec3(0.3) * pow(max(lit, 0.0), 6.0) * edge;
     } else if (kind > 8.5) {
         // Brick: each brick its own shade (its stamped tone), grey mortar between them (green:
         // how much of what is here is mortar), a bevel at the edge.
@@ -486,12 +542,12 @@ void main() {
 "#;
 
 /// The materials drawn by `GENERIC_FRAG`: (material, look, blob size).
-const GENERIC: [(Material, f32, f32); 20] = [
+const GENERIC: [(Material, f32, f32); 45] = [
     (Material::String, 3.0, 1.8),
     (Material::Fabric, 2.0, 2.6),
     (Material::Rubber, 1.0, 3.0),
     (Material::Wax, 4.0, 3.0),
-    (Material::MoltenWax, 4.0, 2.8),
+    (Material::MoltenWax, 17.0, 2.8),
     (Material::Iron, 0.0, 3.0),
     (Material::Steel, 0.0, 3.0),
     (Material::Copper, 0.0, 3.0),
@@ -503,10 +559,35 @@ const GENERIC: [(Material, f32, f32); 20] = [
     (Material::MoltenTin, 6.0, 2.8),
     (Material::MoltenBronze, 6.0, 2.8),
     (Material::Rust, 5.0, 2.6),
-    (Material::MoltenRubber, 1.0, 2.9),
+    (Material::MoltenRubber, 18.0, 2.9),
     (Material::Clone, 7.0, 3.0),
     (Material::Void, 8.0, 3.0),
     (Material::Brick, 9.0, 3.0),
+    (Material::Ceramic, 11.0, 3.0),
+    (Material::MoltenCeramic, 6.0, 2.8),
+    (Material::FrozenOil, 4.0, 3.0),
+    (Material::GlassVapour, 12.0, 4.5),
+    (Material::RockVapour, 12.0, 4.5),
+    (Material::IronVapour, 12.0, 4.5),
+    (Material::SteelVapour, 12.0, 4.5),
+    (Material::CopperVapour, 12.0, 4.5),
+    (Material::TinVapour, 12.0, 4.5),
+    (Material::BronzeVapour, 12.0, 4.5),
+    (Material::WaxVapour, 12.0, 4.5),
+    (Material::OilVapour, 12.0, 4.5),
+    (Material::CeramicVapour, 12.0, 4.5),
+    (Material::Oxygen, 12.0, 4.5),
+    (Material::LiquidOxygen, 13.0, 2.8),
+    (Material::SolidOxygen, 19.0, 3.0),
+    (Material::Hydrogen, 12.0, 4.5),
+    (Material::LiquidHydrogen, 13.0, 2.8),
+    (Material::SolidHydrogen, 19.0, 3.0),
+    (Material::Coal, 5.0, 2.8),
+    (Material::DryIce, 19.0, 3.0),
+    (Material::CarbonDioxide, 12.0, 4.5),
+    (Material::Battery, 14.0, 3.0),
+    (Material::Lamp, 15.0, 3.0),
+    (Material::Laser, 16.0, 3.0),
 ];
 
 /// Gunpowder, TNT and the pumps. Sixth field: red = gunpowder, green = TNT, blue = pump or
@@ -628,6 +709,44 @@ void main() {
     col += vec3(0.80, 0.72, 1.0) * waves * smoothstep(0.1, 0.55, d) * 0.55;
     // (Dimmed, so its flame's tongues show through it.)
     gl_FragColor = vec4(col * 0.65, 1.0);
+}
+"#;
+
+/// Light (see light.rs): every photon was stamped into a field of its own as a soft streak of
+/// its colour, added up. Here that is blurred a little and drawn as added light, brighter
+/// where more of it overlaps (and whiter, where every colour does), so a beam is one glowing
+/// band and a prism's rainbow a smooth fan of colour.
+const LIGHT_FRAG: &str = r#"
+void main() {
+    // The beam itself: a tight blur.
+    vec3 core = vec3(0.0);
+    float total = 0.0;
+    for (int i = -2; i <= 2; i++) {
+        for (int j = -2; j <= 2; j++) {
+            float w = exp(-0.35 * float(i * i + j * j));
+            core += texture2D(Texture, uv + vec2(float(i), float(j)) * texel * 2.0).rgb * w;
+            total += w;
+        }
+    }
+    core /= total;
+    // Its glow: light gathered from a wide ring round it (bloom).
+    vec3 halo = vec3(0.0);
+    for (int k = 0; k < 16; k++) {
+        float a = float(k) * 0.3927;
+        vec2 d = vec2(cos(a), sin(a));
+        halo += texture2D(Texture, uv + d * texel * 7.0).rgb;
+        halo += texture2D(Texture, uv + d * texel * 15.0).rgb * 0.6;
+    }
+    halo /= 25.6;
+    vec3 acc = core * 1.2 + halo * 1.1;
+    if (acc.r + acc.g + acc.b < 0.003) discard;
+    // A shimmer running along the rays.
+    vec2 wp = world_pos();
+    float shimmer = 0.88 + 0.24 * vnoise(wp * 0.35 + vec2(time * 2.5, -time * 1.7));
+    // Bright light goes white at its heart; the glow keeps its colour.
+    vec3 col = 1.0 - exp(-acc * 4.0 * shimmer);
+    col += vec3(1.0) * smoothstep(0.35, 1.2, core.r + core.g + core.b) * 0.25;
+    gl_FragColor = vec4(col, 1.0);
 }
 "#;
 
@@ -756,6 +875,9 @@ pub struct Renderer {
     field6: Option<(RenderTarget, u32, u32)>,
     /// Scratch field for the newer materials, one at a time (see `GENERIC`).
     field7: Option<(RenderTarget, u32, u32)>,
+    /// Light (photons), added up before it is blurred (see `LIGHT_FRAG`).
+    light_field: Option<(RenderTarget, u32, u32)>,
+    light_mat: Shader,
     /// Fire field: red = flame, green = flame weighted by its heat.
     /// The air field uploaded as a texture each frame (red flame, green smoke, blue heat).
     air_tex: Option<(Texture2D, Image)>,
@@ -971,6 +1093,7 @@ impl Renderer {
             fire_mat: material(&format!("{COMMON}{FLAME_FRAG}"), glow_blend, uniforms(), &[]),
             plasma_mat: material(&format!("{COMMON}{PLASMA_FRAG}"), glow_blend, uniforms(), &[]),
             spark_mat: material(ADD_FRAG, glow_blend, vec![], &[]),
+            light_mat: material(&format!("{COMMON}{LIGHT_FRAG}"), glow_blend, uniforms(), &[]),
             air_smoke_mat: material(&format!("{COMMON}{AIR_SMOKE_FRAG}"), over, uniforms(), &[]),
             smoke_mat: material(&format!("{COMMON}{SMOKE_FRAG}"), over, uniforms(), &[]),
             steam_mat: material(&format!("{COMMON}{STEAM_FRAG}"), over, uniforms(), &["Extra"]),
@@ -982,6 +1105,7 @@ impl Renderer {
             field5: None,
             field6: None,
             field7: None,
+            light_field: None,
             air_tex: None,
             detail: None,
             style: Style::Smooth,
@@ -1253,7 +1377,32 @@ impl Renderer {
                 continue;
             }
             let sandy = world.mat[i] == Material::Glass && world.wear(i) > 0.0;
-            if !matches!(world.mat[i], Material::Sand | Material::Stone | Material::Ash | Material::Gunpowder | Material::Tnt | Material::Rust | Material::Fabric | Material::Wax | Material::Iron | Material::Steel | Material::Copper | Material::Tin | Material::Bronze | Material::Brick | Material::Mortar) && !snow[i] && !sandy {
+            if !matches!(
+                world.mat[i],
+                Material::Sand
+                    | Material::Stone
+                    | Material::Ash
+                    | Material::Gunpowder
+                    | Material::Tnt
+                    | Material::Rust
+                    | Material::Fabric
+                    | Material::Wax
+                    | Material::Iron
+                    | Material::Steel
+                    | Material::Copper
+                    | Material::Tin
+                    | Material::Bronze
+                    | Material::Brick
+                    | Material::Mortar
+                    | Material::Coal
+                    | Material::Ceramic
+                    | Material::FrozenOil
+                    | Material::DryIce
+                    | Material::SolidOxygen
+                    | Material::SolidHydrogen
+            ) && !snow[i]
+                && !sandy
+            {
                 continue;
             }
             let p = world.pos[i];
@@ -1312,7 +1461,14 @@ impl Renderer {
             gl_use_material(&self.splat_mat);
             for i in 0..world.len() {
                 if world.mat[i].family() == m && !solid.meshed[i] {
-                    let mortar = if world.mat[i] == Material::Mortar { k } else { 0.0 };
+                    // (Green: brick's mortar, or a gas particle's own tone, for its puffs.)
+                    let mortar = if world.mat[i] == Material::Mortar {
+                        k
+                    } else if world.mat[i].is_gas() {
+                        k * world.tint[i]
+                    } else {
+                        0.0
+                    };
                     stamp(size, Color::new(k, mortar, 0.0, 0.0), vec2(world.pos[i].x, world.pos[i].y));
                 }
             }
@@ -1376,10 +1532,57 @@ impl Renderer {
             set_default_camera();
             composite(&self.plasma_mat, &rt7);
         }
+        // Light: each photon a soft streak along its way, added up into its own field, then
+        // blurred into beams (see `LIGHT_FRAG`).
+        let lamps = world.mat.contains(&Material::Lamp);
+        if !world.photons.is_empty() || !world.glints.is_empty() || lamps {
+            let rt_light = ensure_target(&mut self.light_field, fw, fh);
+            set_camera(&world_cam(&rt_light));
+            clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+            gl_use_material(&self.splat_mat);
+            let (len, width) = (11.0 * DIAMETER, 2.4 * DIAMETER);
+            for ph in &world.photons {
+                let [r, g, b] = crate::light::spectrum(ph.wave);
+                let mid = ph.pos - ph.dir * (len * 0.4);
+                draw_texture_ex(&self.splat, mid.x - len * 0.5, mid.y - width * 0.5, Color::new(r * 0.09, g * 0.09, b * 0.09, 1.0), DrawTextureParams {
+                    dest_size: Some(vec2(len, width)),
+                    rotation: ph.dir.y.atan2(ph.dir.x),
+                    ..Default::default()
+                });
+            }
+            // Lamps glow: a warm aura round each.
+            if lamps {
+                let size = 7.0 * DIAMETER;
+                for i in 0..world.len() {
+                    if world.mat[i] == Material::Lamp {
+                        let p = world.pos[i];
+                        draw_texture_ex(&self.splat, p.x - size * 0.5, p.y - size * 0.5, Color::new(0.11, 0.1, 0.08, 1.0), DrawTextureParams {
+                            dest_size: Some(vec2(size, size)),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            // Glints where light struck or bounced: a flare of its colour, fading.
+            for g in &world.glints {
+                let [r, gg, b] = crate::light::spectrum(g.wave);
+                let fade = (1.0 - g.age / crate::light::GLINT_LIFE).clamp(0.0, 1.0);
+                let size = (2.0 + 3.0 * g.age / crate::light::GLINT_LIFE) * DIAMETER;
+                let k = 0.35 * fade;
+                draw_texture_ex(&self.splat, g.pos.x - size * 0.5, g.pos.y - size * 0.5, Color::new(r * k, gg * k, b * k, 1.0), DrawTextureParams {
+                    dest_size: Some(vec2(size, size)),
+                    ..Default::default()
+                });
+            }
+            gl_use_default_material();
+            set_default_camera();
+            composite(&self.light_mat, &rt_light);
+        }
         self.draw_air(world, ox, oy, scale);
         draw_embers(world, ox, oy, scale);
         gl_use_material(&self.spark_mat);
         draw_sparks(world, ox, oy, scale);
+        draw_current(world, ox, oy, scale);
         gl_use_default_material();
     }
 }
@@ -1445,6 +1648,67 @@ fn draw_sparks(world: &World, ox: f32, oy: f32, scale: f32) {
         for w in pts.windows(2) {
             let (p, q) = (to_screen(w[0]), to_screen(w[1]));
             draw_line(p.x, p.y, q.x, q.y, (0.12 * DIAMETER * scale).max(1.0), Color::new(1.0, 0.7, 0.9, bright));
+        }
+    }
+}
+
+/// Electricity (see electric.rs): live conductors glow yellow-white, and arcs jumping a gap
+/// are jagged blue-white lines. Drawn as added light.
+fn draw_current(world: &World, ox: f32, oy: f32, scale: f32) {
+    let to_screen = |p: Vec2| vec2(ox + p.x * scale, oy + p.y * scale);
+    // Lightning: a flash over the world as it strikes, then the bolt, a violet-blue glow round
+    // a white-hot core, fading.
+    for b in &world.bolts {
+        let fade = (1.0 - b.age / crate::electric::BOLT_SHOW).clamp(0.0, 1.0);
+        if b.age < 0.1 {
+            draw_rectangle(ox, oy, world.width * scale, world.height * scale, Color::new(0.55, 0.6, 0.75, 0.35 * (1.0 - b.age / 0.1)));
+        }
+        // (It flickers as it fades.)
+        let flicker = if ((b.age * 40.0) as i32) % 3 == 1 { 0.45 } else { 1.0 };
+        for w in b.pts.windows(2) {
+            let (p, q) = (to_screen(w[0]), to_screen(w[1]));
+            draw_line(p.x, p.y, q.x, q.y, (1.6 * DIAMETER * scale).max(5.0), Color::new(0.45, 0.4, 1.0, 0.35 * fade * flicker));
+            draw_line(p.x, p.y, q.x, q.y, (0.35 * DIAMETER * scale).max(1.5), Color::new(0.95, 0.95, 1.0, fade * flicker));
+        }
+    }
+    if world.sparks.is_empty() {
+        return;
+    }
+    for i in 0..world.len() {
+        let Some(s) = world.ids.get(i).and_then(|id| world.sparks.get(id)) else { continue };
+        if s.life == 0 {
+            continue;
+        }
+        let k = s.life as f32 / crate::electric::LIFE as f32;
+        let p = to_screen(world.pos[i]);
+        draw_circle(p.x, p.y, 1.1 * DIAMETER * scale, Color::new(1.0, 0.7, 0.2, 0.16 * k));
+        draw_circle(p.x, p.y, 0.32 * DIAMETER * scale, Color::new(1.0, 0.95, 0.75, 0.6 * k));
+    }
+    // Arcs: jagged, from a seed that changes every frame.
+    let mut seed = (get_time() * 60.0) as u64 | 1;
+    let mut rand = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f32 / (1u64 << 53) as f32
+    };
+    for a in &world.arcs {
+        let mut pts = vec![a.a, a.b];
+        let mut sway = 0.35 * a.a.distance(a.b);
+        for _ in 0..3 {
+            let mut next = Vec::with_capacity(pts.len() * 2);
+            for w in pts.windows(2) {
+                next.push(w[0]);
+                next.push((w[0] + w[1]) * 0.5 + (w[1] - w[0]).perp().normalize_or_zero() * (rand() - 0.5) * sway);
+            }
+            next.push(*pts.last().unwrap());
+            pts = next;
+            sway *= 0.5;
+        }
+        for w in pts.windows(2) {
+            let (p, q) = (to_screen(w[0]), to_screen(w[1]));
+            draw_line(p.x, p.y, q.x, q.y, (0.5 * DIAMETER * scale).max(2.0), Color::new(0.45, 0.6, 1.0, 0.6));
+            draw_line(p.x, p.y, q.x, q.y, (0.15 * DIAMETER * scale).max(1.0), Color::new(0.9, 0.95, 1.0, 1.0));
         }
     }
 }
@@ -1537,7 +1801,7 @@ fn draw_squares(world: &World, ox: f32, oy: f32, scale: f32, include: impl Fn(Ma
         }
         let p = world.pos[i];
         let [r, g, b] = if heat {
-            crate::scene::heat_color(world.temp[i])
+            crate::scene::heat_color(crate::thermal::felt(world.mat[i], world.temp[i]))
         } else {
             crate::scene::color(world.mat[i], world.tint[i], world.vel[i].length(), world.temp[i])
         };
