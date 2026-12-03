@@ -65,8 +65,8 @@ impl Smooth {
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Paint(Material),
-    Heat,
-    Cool,
+    /// Heat or cool what is under it towards the temperature set on the gauge.
+    Temperature,
     Erase,
     Fling,
     Drag,
@@ -95,14 +95,13 @@ enum ClipMode {
 }
 
 /// Apply a tool once over a whole line or rectangle (when a Shift or Ctrl stroke ends).
-fn apply_once(world: &mut World, tool: Tool, area: &Area) {
+fn apply_once(world: &mut World, tool: Tool, area: &Area, target: f32) {
     match tool {
         Tool::Paint(m) => {
             world.spawn_in(area, m);
         }
-        // A one-off dose, about a third of a second of brushing.
-        Tool::Heat => world.heat_in(area, 300.0),
-        Tool::Cool => world.heat_in(area, -100.0),
+        // A one-off dose, as a third of a second of the tool held.
+        Tool::Temperature => world.temper_in(area, target, 0.33),
         Tool::Erase => world.erase_in(area),
         Tool::Fling | Tool::Drag | Tool::Wind | Tool::Blast | Tool::Mic => {}
     }
@@ -160,6 +159,32 @@ const SCENES: [Scene; 18] = [
     ("Harbour", scene::harbour),
 ];
 
+/// How finely the world is made: how many particles across the same screen (a share of the
+/// normal 320 by 180 units). Finer is smaller particles and more of them (and slower).
+const DENSITIES: [(&str, f32); 4] = [("Coarse", 0.75), ("Normal", 1.0), ("Fine", 1.25), ("Very fine", 1.5)];
+
+/// Build scene `k` into `world`. The scenes are laid out for the normal world size; in a
+/// coarser or finer world, it is built at that size and remade to fit, from bigger or smaller
+/// particles (see `World::resample`).
+fn build_scene(world: &mut World, k: usize) {
+    if (world.width - WORLD_W).abs() < 0.5 && (world.height - WORLD_H).abs() < 0.5 {
+        (SCENES[k].1)(world);
+        return;
+    }
+    let mut normal = World::new(WORLD_W, WORLD_H);
+    normal.params = world.params.clone();
+    (SCENES[k].1)(&mut normal);
+    world.resample(&normal);
+}
+
+/// A new, empty world of density `k` (see `DENSITIES`), with the same settings as `old`.
+fn world_of_density(k: usize, old: &World) -> World {
+    let f = DENSITIES[k].1;
+    let mut w = World::new(WORLD_W * f, WORLD_H * f);
+    w.params = old.params.clone();
+    w
+}
+
 /// Everything the sidebar can change.
 struct Controls {
     /// The tool on each mouse button: left, right, middle (see `ui::SLOT_BUTTONS`).
@@ -182,6 +207,10 @@ struct Controls {
     eats: crate::machines::Kit,
     /// How many particles a second newly painted clones make from each open side.
     flow: f32,
+    /// What the temperature tool heats or cools things to (deg C; set on its gauge).
+    temperature: f32,
+    /// How finely the world is made (an index into `DENSITIES`).
+    density: usize,
 }
 
 /// What the UI asked for this frame, beyond changing `Controls`.
@@ -195,6 +224,8 @@ struct Actions {
     pick_creation: Option<usize>,
     save_creation: Option<String>,
     delete_creation: Option<usize>,
+    /// From Settings: a new density (see `DENSITIES`).
+    density: Option<usize>,
     /// From Settings: check for an update, download it, restart into it.
     update_check: bool,
     update_download: bool,
@@ -204,8 +235,7 @@ struct Actions {
 fn tool_name(t: Tool) -> &'static str {
     match t {
         Tool::Paint(m) => m.name(),
-        Tool::Heat => "Heat",
-        Tool::Cool => "Freeze",
+        Tool::Temperature => "Temperature",
         Tool::Erase => "Erase",
         Tool::Fling => "Fling",
         Tool::Drag => "Drag",
@@ -247,6 +277,8 @@ pub async fn run() {
         makes: crate::machines::bit(Material::Water),
         eats: crate::machines::ALL,
         flow: crate::machines::FLOW,
+        temperature: 1000.0,
+        density: 1,
     };
     // The sound card, opened the first time a mic is placed (and whether that failed).
     let mut output: Option<crate::audio::Output> = None;
@@ -268,6 +300,7 @@ pub async fn run() {
     // A left-button stroke belongs to whatever it started on: the sidebar or the world.
     let mut in_world = [false; 3];
     // Copy and paste.
+    let mut density_change: Option<usize> = None;
     let mut clip_mode = ClipMode::Off;
     let mut clipboard: Option<crate::clip::Clip> = None;
     // Ready-made and saved creations (see creations.rs).
@@ -335,13 +368,35 @@ pub async fn run() {
             _ => "Demo",
         };
         c.scene = SCENES.iter().position(|s| s.0 == name).unwrap_or(0);
-        (SCENES[c.scene].1)(&mut world);
+        build_scene(&mut world, c.scene);
+    }
+    // `--density coarse|normal|fine|very-fine`: start with the world that finely made.
+    if let Some(k) = args.iter().position(|a| a == "--density").and_then(|k| args.get(k + 1)).and_then(|n| DENSITIES.iter().position(|d| d.0.to_lowercase().replace(' ', "-") == n.to_lowercase())) {
+        c.density = k;
+        world = world_of_density(k, &world);
+        build_scene(&mut world, c.scene);
     }
     // `--mic x,y`: start with the microphone there (world units).
     if let Some(k) = args.iter().position(|a| a == "--mic") {
         let xy: Vec<f32> = args.get(k + 1).map(|s| s.split(',').filter_map(|v| v.trim().parse().ok()).collect()).unwrap_or_default();
         if xy.len() == 2 {
             c.mic = Some(SimVec::new(xy[0], xy[1]));
+        }
+    }
+    // `--left NAME`: start with that tool or material on the left button (for screenshots).
+    if let Some(name) = args.iter().position(|a| a == "--left").and_then(|k| args.get(k + 1)) {
+        let tool = match name.to_lowercase().as_str() {
+            "temperature" | "heat" => Some(Tool::Temperature),
+            "erase" => Some(Tool::Erase),
+            "fling" => Some(Tool::Fling),
+            "drag" => Some(Tool::Drag),
+            "wind" => Some(Tool::Wind),
+            "blast" => Some(Tool::Blast),
+            "mic" => Some(Tool::Mic),
+            n => crate::catalog::search(n, 1).first().map(|&m| Tool::Paint(m)),
+        };
+        if let Some(t) = tool {
+            c.tools[0] = t;
         }
     }
     // `--creation NAME [x,y]`: start with that creation put down (its top-left corner at x,y;
@@ -432,7 +487,7 @@ pub async fn run() {
         if hit(KeyCode::Tab) {
             c.shape = c.shape.next();
         }
-        for (key, tool) in [(KeyCode::H, Tool::Heat), (KeyCode::F, Tool::Cool), (KeyCode::E, Tool::Erase), (KeyCode::G, Tool::Fling), (KeyCode::D, Tool::Drag), (KeyCode::W, Tool::Wind), (KeyCode::B, Tool::Blast), (KeyCode::M, Tool::Mic)] {
+        for (key, tool) in [(KeyCode::H, Tool::Temperature), (KeyCode::E, Tool::Erase), (KeyCode::G, Tool::Fling), (KeyCode::D, Tool::Drag), (KeyCode::W, Tool::Wind), (KeyCode::B, Tool::Blast), (KeyCode::M, Tool::Mic)] {
             if hit(key) {
                 c.tools[0] = tool;
             }
@@ -528,7 +583,7 @@ pub async fn run() {
         // Shift + drag draws a straight line, Ctrl + drag fills a rectangle, with whichever
         // button's tool: shown as an outline while held, applied once on release. Works for
         // painting, heat, freeze and erasing.
-        let shapeable = |t: Tool| matches!(t, Tool::Paint(_) | Tool::Heat | Tool::Cool | Tool::Erase);
+        let shapeable = |t: Tool| matches!(t, Tool::Paint(_) | Tool::Temperature | Tool::Erase);
         if shaped.is_none() && !over_ui && (shift_held || ctrl) {
             if let Some(k) = (0..3).find(|&k| pressed[k] && shapeable(c.tools[k])) {
                 let kind = if ctrl { StrokeKind::Rect } else { StrokeKind::Line };
@@ -542,7 +597,7 @@ pub async fn run() {
         let mut dragging = false;
         if let (Some((_, _, k)), Some(area)) = (shaped, &shaped_area) {
             if !down[k] {
-                apply_once(&mut world, c.tools[k], area);
+                apply_once(&mut world, c.tools[k], area, c.temperature);
                 shaped = None;
             }
         } else {
@@ -554,8 +609,7 @@ pub async fn run() {
                     Tool::Paint(m) => {
                         world.spawn_in(&here, m);
                     }
-                    Tool::Heat => world.heat_in(&here, 900.0 * frame_dt),
-                    Tool::Cool => world.heat_in(&here, -300.0 * frame_dt),
+                    Tool::Temperature => world.temper_in(&here, c.temperature, frame_dt),
                     Tool::Erase => world.erase_in(&here),
                     // Fling particles with the mouse's velocity.
                     Tool::Fling => world.push_in(&here, mouse_v * 0.8),
@@ -680,7 +734,7 @@ pub async fn run() {
             .filter(|&i| world.pos[i].distance(mouse) < 2.0)
             .map(|i| match world.mat[i] {
                 Material::Clone | Material::Void => crate::machines::describe(world.mat[i], world.kit_of(i), world.flow_of(i)),
-                m => format!("{} {:.0} C", m.name(), world.temp[i]),
+                m => format!("{} {}", m.name(), scene::temperature_text(world.temp[i])),
             })
             .unwrap_or_default();
         // The air pressure under the cursor, when it is off the open air's.
@@ -725,6 +779,9 @@ pub async fn run() {
             if let Some(k) = act.delete_creation {
                 library.delete(k);
             }
+            if act.density.is_some() {
+                density_change = act.density;
+            }
             if act.update_check {
                 updater.check();
             }
@@ -747,7 +804,16 @@ pub async fn run() {
             if k != 1 {
                 c.scene = k;
             }
-            (SCENES[k].1)(&mut world);
+            build_scene(&mut world, k);
+            world.sound.silence();
+        }
+        // A new density: a new world that finely made, with the scene built again in it (and
+        // no undo across it: the old world's particles don't fit the new one).
+        if let Some(k) = density_change.take() {
+            c.density = k;
+            world = world_of_density(k, &world);
+            build_scene(&mut world, c.scene);
+            history = History::new();
             world.sound.silence();
         }
 

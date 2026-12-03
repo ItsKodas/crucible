@@ -35,7 +35,7 @@ Each mouse button has its own tool, as in Powder Toy: click a material or tool w
 | Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo the last stroke, scene load or clear (this also rewinds the simulation since) |
 | Ctrl+C / Ctrl+V | Copy: drag over an area (it is highlighted) to copy everything in it. Paste: the copy follows the cursor, see-through; click to put it down (it replaces what is there; solids come out whole, with their bonds, links, heat and lists). Esc or right-click cancels |
 | `/` | Search materials and tools by name; Esc closes it (or whatever is open) |
-| H / F / E / G / D | Heat / freeze / erase / fling / drag tool (drag carries whatever is in the brush and holds it up; metal it bends instead) |
+| H / E / G / D | Temperature / erase / fling / drag tool (drag carries whatever is in the brush and holds it up; metal it bends instead). The Temperature tool heats or cools what it is held on towards the temperature set on its gauge, which shows at the bottom left while the tool is on a mouse button: drag the gauge (or scroll over it) from absolute zero (-273.15 C) at the bottom, through room temperature halfway, to 15 million C (the heat at the core of the Sun) at the top. Things get there in a few seconds, wherever they start |
 | W / B | Wind tool (blows air along your stroke, and keeps blowing that way while held still) / blast tool (a burst of pressure on each click, which spreads out as a blast wave) |
 | M | Mic tool: click to place the microphone and hear the world (click elsewhere or drag to move it, click on it to take it away) |
 | Mouse wheel | Brush size |
@@ -44,7 +44,7 @@ Each mouse button has its own tool, as in Powder Toy: click a material or tool w
 | R / C | Reset the current scene / clear |
 | 1 | Look: the normal view |
 | 2 | Grid: every particle as a plain square |
-| 3 | Heat: everything coloured by temperature |
+| 3 | Heat: everything coloured by temperature, from near-black violet at absolute zero through blue, white, orange and white heat to blue-white and violet at a star's heat |
 | 4 | Stress: every bond in ice, stone and glass, and every link in metal (red = tension, blue = compression, brighter = nearer breaking; for metal, nearer bending for good or tearing) |
 | 5 | Air: pressure tinted red above the open air's and blue below, and the wind as streaks, longer and brighter where it is faster |
 | 6 | Sound: every sound spreads out as a ring at the speed of sound, bending round solids and fading through them (cyan for knocks and cracks, orange for blasts) |
@@ -53,6 +53,8 @@ Each mouse button has its own tool, as in Powder Toy: click a material or tool w
 **World options** (the gear at the top right):
 - **Edges:** *Walls* (a solid box, as before), *No edge* (no border: whatever leaves the world is gone, and the air is open all round) or *Loop* (the world wraps round: leave one side and come back on the other). Air, wind, pressure waves and heat all carry on across the join, and solid pieces cross it in one piece.
 - **Gravity:** *Gravity* (down), *Floating* (none: things stay where they are put and drift) or *Radial* (everything falls towards the middle, like a little planet). Hot air, steam and smoke rise against whichever way gravity pulls.
+- **Density:** how finely the world is made: Coarse, Normal, Fine or Very fine (bigger particles and fewer of them, or smaller and more, and slower). Changing it starts the scene again, remade from particles of the new size.
+- **Environment:** the temperature of the world around everything, from -100 to 400 C (20 C to start, the button resets it): exposed surfaces drift towards it, the air is that warm where nothing heats it, and anything painted starts at it (unless it has a heat of its own, like lava or fire). Freezing, water left out slowly freezes over; in a hot world, things that melt low go soft.
 - **Pump power:** how hard Pump and Vacuum blocks work, from a tenth to ten times the usual (both the pressure they reach and how fast they get there).
 - **Quality:** substeps per frame (more is steadier, slower).
 - **Sound:** on or off, the volume, and a level meter (see Sound below).

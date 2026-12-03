@@ -339,7 +339,11 @@ pub fn benchmark(w: &mut World, target: usize) {
 /// Colour for the heat view: deep blue (-50 deg C) through white (room temperature) to red,
 /// orange and yellow-white (2000 deg C and up).
 pub fn heat_color(t: f32) -> [f32; 3] {
-    let stops: [(f32, [f32; 3]); 7] = [
+    // Down to absolute zero (near-black violet) and up past white heat to a star's heat (blue
+    // white, then violet); above white heat the steps go by powers of ten.
+    let stops: [(f32, [f32; 3]); 12] = [
+        (-273.15, [0.03, 0.0, 0.10]),
+        (-200.0, [0.18, 0.04, 0.50]),
         (-50.0, [0.10, 0.20, 0.85]),
         (0.0, [0.45, 0.75, 1.00]),
         (20.0, [0.85, 0.88, 0.92]),
@@ -347,6 +351,9 @@ pub fn heat_color(t: f32) -> [f32; 3] {
         (500.0, [0.95, 0.35, 0.10]),
         (1200.0, [1.00, 0.60, 0.15]),
         (2000.0, [1.00, 0.97, 0.80]),
+        (10_000.0, [0.80, 0.90, 1.00]),
+        (500_000.0, [0.50, 0.55, 1.00]),
+        (15_000_000.0, [0.85, 0.40, 1.00]),
     ];
     if t <= stops[0].0 {
         return stops[0].1;
@@ -354,11 +361,36 @@ pub fn heat_color(t: f32) -> [f32; 3] {
     for w in stops.windows(2) {
         let ((t0, c0), (t1, c1)) = (w[0], w[1]);
         if t <= t1 {
-            let k = (t - t0) / (t1 - t0);
+            let k = if t0 >= 2000.0 { (t / t0).log10() / (t1 / t0).log10() } else { (t - t0) / (t1 - t0) };
             return [c0[0] + (c1[0] - c0[0]) * k, c0[1] + (c1[1] - c0[1]) * k, c0[2] + (c1[2] - c0[2]) * k];
         }
     }
-    stops[6].1
+    stops[stops.len() - 1].1
+}
+
+/// A temperature, short (for the gauge): "20 C", "376k C", "15M C".
+pub fn temperature_short(t: f32) -> String {
+    if t >= 1.0e6 {
+        let m = t / 1.0e6;
+        if m >= 9.95 { format!("{m:.0}M C") } else { format!("{m:.1}M C") }
+    } else if t >= 1.0e4 {
+        format!("{:.0}k C", t / 1.0e3)
+    } else {
+        format!("{t:.0} C")
+    }
+}
+
+/// A temperature for people: "20 C", "3.2 million C", and near absolute zero in kelvin too.
+pub fn temperature_text(t: f32) -> String {
+    if t >= 1.0e6 {
+        format!("{:.1} million C", t / 1.0e6)
+    } else if t >= 1.0e4 {
+        format!("{:.0} thousand C", t / 1.0e3)
+    } else if t < -250.0 {
+        format!("{:.1} C ({:.1} K)", t, t - crate::sim::ABSOLUTE_ZERO)
+    } else {
+        format!("{t:.0} C")
+    }
 }
 
 /// Linear RGB in 0..1.

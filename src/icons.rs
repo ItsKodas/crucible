@@ -15,7 +15,6 @@ pub enum Icon {
     Build,
     /// The tools.
     Heat,
-    Freeze,
     Erase,
     Fling,
     Drag,
@@ -104,21 +103,6 @@ pub fn draw(icon: Icon, c: Vec2, s: f32, col: Color) {
                     let p = vec2(x0 + (t * std::f32::consts::TAU).sin() * h * 0.16, c.y + h * 0.45 - t * h * 1.3);
                     draw_line(last.x, last.y, p.x, p.y, w * 1.3, col);
                     last = p;
-                }
-            }
-        }
-        Icon::Freeze => {
-            // A snowflake: three crossed arms, each tipped with a small V.
-            for k in 0..3 {
-                let a = std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 3.0;
-                let d = Vec2::from_angle(a) * h * 0.9;
-                draw_line(c.x - d.x, c.y - d.y, c.x + d.x, c.y + d.y, w * 1.3, col);
-                for end in [d, -d] {
-                    let tip = c + end * 0.62;
-                    for side in [-0.6f32, 0.6] {
-                        let b = Vec2::from_angle(a + side + if end == d { 0.0 } else { std::f32::consts::PI }) * h * 0.3;
-                        draw_line(tip.x, tip.y, tip.x + b.x, tip.y + b.y, w * 1.1, col);
-                    }
                 }
             }
         }

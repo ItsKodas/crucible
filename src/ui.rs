@@ -169,6 +169,19 @@ impl Ui {
         draw_circle(r.x + r.w * t, mid, knob, TEXT);
     }
 
+    /// A vertical slider over 0..1 (0 at the bottom), drawn by the caller. True while it is
+    /// being dragged.
+    pub fn slider_vertical(&mut self, id: u32, r: Rect, value: &mut f32) -> bool {
+        if self.pressed && self.over(r) {
+            self.drag = Some(id);
+        }
+        let held = self.drag == Some(id) && self.down;
+        if held {
+            *value = (1.0 - (self.my - r.y) / r.h).clamp(0.0, 1.0);
+        }
+        held
+    }
+
     /// A small upper-case section label.
     pub fn heading(&self, x: f32, y: f32, text: &str) {
         draw_text(text, x, y, 16.0, MUTED);

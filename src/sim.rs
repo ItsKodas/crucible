@@ -25,6 +25,37 @@ pub const DIAMETER: f32 = 2.0 * RADIUS;
 pub const WATER_H: f32 = 2.0 * DIAMETER;
 /// How far apart new gas particles are placed (see `World::spacing`).
 pub const GAS_SPACING: f32 = 1.8 * DIAMETER;
+/// The coldest anything gets: absolute zero (deg C), and the hottest: the heat at the core of
+/// the Sun.
+pub const ABSOLUTE_ZERO: f32 = -273.15;
+pub const HOTTEST: f32 = 15_000_000.0;
+
+/// The temperature tool: how fast it brings what it is held on to its target (a share of the
+/// way a second, from wherever it is: so a star's heat is seconds away, as is absolute zero).
+const TEMPERING: f32 = 2.0;
+
+/// A temperature tool's target as a place on its gauge (0 at the bottom, 1 at the top): the
+/// lower half from absolute zero to room temperature, the upper half up to `HOTTEST` by powers
+/// of ten (so both ends are as easy to reach).
+pub fn gauge_temperature(s: f32) -> f32 {
+    let s = s.clamp(0.0, 1.0);
+    if s <= 0.5 {
+        ABSOLUTE_ZERO + (AMBIENT_TEMP - ABSOLUTE_ZERO) * s / 0.5
+    } else {
+        AMBIENT_TEMP * (HOTTEST / AMBIENT_TEMP).powf((s - 0.5) / 0.5)
+    }
+}
+
+/// Where a temperature is on the gauge (the inverse of `gauge_temperature`).
+pub fn gauge_place(t: f32) -> f32 {
+    if t <= AMBIENT_TEMP {
+        0.5 * (t - ABSOLUTE_ZERO) / (AMBIENT_TEMP - ABSOLUTE_ZERO)
+    } else {
+        0.5 + 0.5 * (t / AMBIENT_TEMP).ln() / (HOTTEST / AMBIENT_TEMP).ln()
+    }
+    .clamp(0.0, 1.0)
+}
+
 /// Bricks are this long (world units; see `lay_bricks`).
 pub const BRICK_LONG: f32 = 8.0;
 /// Neighbour list capacity. A resting hex packing has 12 within `WATER_H`.
@@ -989,6 +1020,10 @@ pub struct Params {
     pub edges: Edges,
     pub gravity_mode: GravityMode,
     pub pump_power: f32,
+    /// The environment's temperature (deg C): what exposed surfaces drift to, what the air is
+    /// when nothing heats it, and what anything painted starts at (unless it has a heat of its
+    /// own, as lava and fire do).
+    pub ambient: f32,
     /// Whether the air (wind and pressure, see air.rs) acts on particles at all.
     pub air: bool,
     pub substeps: u32,
@@ -1064,6 +1099,7 @@ impl Default for Params {
             edges: Edges::Walls,
             gravity_mode: GravityMode::Down,
             pump_power: 1.0,
+            ambient: AMBIENT_TEMP,
             air: true,
             substeps: 12,
             iterations: 1,
@@ -1491,7 +1527,9 @@ impl World {
         self.vel.push(v);
         self.mat.push(m);
         self.tint.push(t);
-        self.temp.push(m.spawn_temp());
+        // (At the environment's temperature, unless it comes with a heat of its own.)
+        let t = m.spawn_temp();
+        self.temp.push(if t == AMBIENT_TEMP { self.params.ambient } else { t });
         self.rest.push(p);
         self.still.push(0);
         self.progress.push(0.0);
@@ -1701,19 +1739,33 @@ impl World {
     }
 
     /// Raise or lower the temperature of everything in a circle by up to `amount` degrees,
-    /// fading towards the edge, within -100..3000 deg C.
+    /// fading towards the edge, between absolute zero and `HOTTEST`.
     pub fn heat_circle(&mut self, c: Vec2, r: f32, amount: f32) {
         self.heat_in(&Area::circle(c, r), amount);
     }
 
     /// Raise or lower the temperature of everything in `area` by up to `amount` degrees
-    /// (fading towards the edge of a brush or line), within -100..3000 deg C.
+    /// (fading towards the edge of a brush or line), between absolute zero and `HOTTEST`.
     pub fn heat_in(&mut self, area: &Area, amount: f32) {
         for i in 0..self.pos.len() {
             let p = self.pos[i];
             if area.contains(p) {
-                self.temp[i] = (self.temp[i] + amount * area.strength(p)).clamp(-100.0, 3000.0);
+                self.temp[i] = (self.temp[i] + amount * area.strength(p)).clamp(ABSOLUTE_ZERO, HOTTEST);
             }
+        }
+    }
+
+    /// The temperature tool held on `area` for `dt` seconds: everything under it heats or
+    /// cools towards `target` (deg C), a share of the way a second (see `TEMPERING`).
+    pub fn temper_in(&mut self, area: &Area, target: f32, dt: f32) {
+        let target = target.clamp(ABSOLUTE_ZERO, HOTTEST);
+        for i in 0..self.pos.len() {
+            let p = self.pos[i];
+            if !area.contains(p) {
+                continue;
+            }
+            let k = 1.0 - (-TEMPERING * dt * area.strength(p)).exp();
+            self.temp[i] = (self.temp[i] + (target - self.temp[i]) * k).clamp(ABSOLUTE_ZERO, HOTTEST);
         }
     }
 
@@ -2949,6 +3001,97 @@ mod tests {
             }
         }
         (w.count(Material::Oil) as f32 / n, peak)
+    }
+
+    /// A blob of `m` held under the temperature tool set to `target` for `seconds`.
+    fn held_under(m: Material, target: f32, seconds: f32) -> World {
+        let mut w = World::new(120.0, 100.0);
+        w.fill_rect(Vec2::new(50.0, 80.0), Vec2::new(70.0, 100.0), m);
+        let area = Area::Rect { a: Vec2::new(40.0, 70.0), b: Vec2::new(80.0, 100.0) };
+        let dt = 1.0 / 60.0;
+        for _ in 0..(seconds / dt) as usize {
+            w.temper_in(&area, target, dt);
+            w.step(dt);
+        }
+        w
+    }
+
+    #[test]
+    fn the_temperature_tool_reaches_a_stars_heat_in_seconds() {
+        let w = held_under(Material::Stone, HOTTEST, 10.0);
+        let hottest = w.temp.iter().cloned().fold(f32::MIN, f32::max);
+        eprintln!("held under the heat for 10 s: {hottest:.0} C");
+        assert!(hottest > 1.0e6, "star hot ({hottest:.0} C)");
+        assert!(hottest <= HOTTEST, "but no hotter than the hottest ({hottest:.0} C)");
+        assert!(w.pos.iter().all(|p| p.is_finite()) && w.temp.iter().all(|t| t.is_finite()), "and the world holds together");
+        // A tap only warms it.
+        let mut tap = World::new(120.0, 100.0);
+        tap.fill_rect(Vec2::new(50.0, 80.0), Vec2::new(70.0, 100.0), Material::Stone);
+        tap.temper_in(&Area::Rect { a: Vec2::new(40.0, 70.0), b: Vec2::new(80.0, 100.0) }, 1000.0, 1.0 / 60.0);
+        assert!(tap.temp.iter().all(|&t| t < 60.0), "a tap at 1000 C warms it a little");
+    }
+
+    #[test]
+    fn freezing_gets_down_to_absolute_zero_and_no_further() {
+        let w = held_under(Material::Water, ABSOLUTE_ZERO, 10.0);
+        let coldest = w.temp.iter().cloned().fold(f32::MAX, f32::min);
+        eprintln!("held under the freeze for 10 s: {coldest:.2} C");
+        assert!(coldest < ABSOLUTE_ZERO + 1.0, "next to absolute zero ({coldest:.2} C)");
+        assert!(coldest >= ABSOLUTE_ZERO, "never below it ({coldest:.2} C)");
+        assert!(w.count(Material::Ice) > 0, "frozen solid");
+    }
+
+    #[test]
+    fn the_gauge_spans_absolute_zero_to_a_stars_heat() {
+        assert!((gauge_temperature(0.0) - ABSOLUTE_ZERO).abs() < 1e-3);
+        assert!((gauge_temperature(0.5) - AMBIENT_TEMP).abs() < 1e-3);
+        assert!((gauge_temperature(1.0) - HOTTEST).abs() / HOTTEST < 1e-4);
+        for s in [0.1, 0.3, 0.6, 0.8, 0.95] {
+            assert!((gauge_place(gauge_temperature(s)) - s).abs() < 1e-4, "round trip at {s}");
+        }
+    }
+
+    #[test]
+    fn the_environment_sets_what_things_start_at_and_drift_to() {
+        let mut w = World::new(120.0, 100.0);
+        w.params.ambient = -40.0;
+        w.fill_rect(Vec2::new(10.0, 90.0), Vec2::new(20.0, 100.0), Material::Sand);
+        w.fill_rect(Vec2::new(30.0, 90.0), Vec2::new(40.0, 100.0), Material::Lava);
+        let sand = |w: &World| (0..w.len()).filter(|&i| w.mat[i] == Material::Sand).map(|i| w.temp[i]).sum::<f32>() / w.count(Material::Sand) as f32;
+        assert!((sand(&w) + 40.0).abs() < 0.01, "painted sand starts at the environment's -40 ({:.1})", sand(&w));
+        assert!(w.temp.iter().any(|&t| t > 1000.0), "lava keeps its own heat");
+        // A hot stone block cools further in a freezing world than in a mild one.
+        let cooled = |ambient: f32| {
+            let mut w = World::new(120.0, 100.0);
+            w.params.ambient = ambient;
+            w.fill_rect(Vec2::new(50.0, 90.0), Vec2::new(60.0, 100.0), Material::Stone);
+            for t in w.temp.iter_mut() {
+                *t = 200.0;
+            }
+            for _ in 0..1200 {
+                w.step(1.0 / 60.0);
+            }
+            w.temp.iter().sum::<f32>() / w.len() as f32
+        };
+        let (mild, freezing) = (cooled(20.0), cooled(-40.0));
+        eprintln!("a 200 C stone block after 20 s: {mild:.1} C in a 20 C world, {freezing:.1} C in a -40 C one");
+        assert!(freezing < mild - 20.0, "it cools further towards the colder air ({mild:.1} vs {freezing:.1})");
+    }
+
+    #[test]
+    fn a_world_at_a_stars_heat_stays_sound() {
+        let mut w = World::new(160.0, 100.0);
+        w.fill_rect(Vec2::new(40.0, 60.0), Vec2::new(60.0, 100.0), Material::Sand);
+        w.fill_rect(Vec2::new(80.0, 70.0), Vec2::new(120.0, 100.0), Material::Water);
+        w.fill_rect(Vec2::new(130.0, 80.0), Vec2::new(150.0, 100.0), Material::Steel);
+        for t in w.temp.iter_mut() {
+            *t = HOTTEST;
+        }
+        for _ in 0..300 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(w.pos.iter().all(|p| p.is_finite()) && w.vel.iter().all(|v| v.is_finite()), "nothing flies off to infinity");
+        assert!(w.temp.iter().all(|&t| t.is_finite() && (ABSOLUTE_ZERO..=HOTTEST).contains(&t)), "and every heat stays in range");
     }
 
     #[test]

@@ -15,9 +15,8 @@ pub(super) const BOTTOM: f32 = 38.0;
 pub(super) const RAIL: f32 = 48.0;
 
 /// The tools, with their keys and icons (always showing, down the bottom of the rail).
-const TOOLS: [(Tool, &str, &str, Icon); 8] = [
-    (Tool::Heat, "Heat", "H", Icon::Heat),
-    (Tool::Cool, "Freeze", "F", Icon::Freeze),
+const TOOLS: [(Tool, &str, &str, Icon); 7] = [
+    (Tool::Temperature, "Temperature", "H", Icon::Heat),
     (Tool::Erase, "Erase", "E", Icon::Erase),
     (Tool::Fling, "Fling", "G", Icon::Fling),
     (Tool::Drag, "Drag", "D", Icon::Drag),
@@ -69,6 +68,8 @@ pub(super) struct Hud {
     save_now: bool,
     /// Crucible's mark, drawn once (see brand.rs).
     mark: Option<Texture2D>,
+    /// The temperature gauge's panel, while it shows (the temperature tool is on a button).
+    gauge: Option<Rect>,
 }
 
 /// One cell of a Makes or Eats row.
@@ -123,6 +124,9 @@ impl Hud {
         }
         if let Some(p) = self.picker_rect() {
             r.push(p);
+        }
+        if let Some(g) = self.gauge {
+            r.push(g);
         }
         match self.popover {
             Popover::Settings => r.push(settings_rect()),
@@ -315,7 +319,7 @@ const PANEL_W: f32 = 236.0;
 const MAX_RESULTS: usize = 8;
 /// Settings pop-up width and height, and the scenes pop-up's grid.
 const SETTINGS_W: f32 = 300.0;
-const SETTINGS_H: f32 = 392.0;
+const SETTINGS_H: f32 = 466.0;
 const SCENE_W: f32 = 96.0;
 
 /// Where the top bar's controls sit (shared by drawing and by hit-testing).
@@ -721,6 +725,59 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         }
     }
 
+    // --- The temperature gauge: shown while the temperature tool is on a button, at the
+    // bottom left over the world. Coloured as the Heat view colours temperatures; drag it (or
+    // scroll over it) to set what the tool heats or cools things to.
+    hud.gauge = None;
+    if c.tools.contains(&Tool::Temperature) {
+        let bar_h = (h - TOP - BOTTOM - 140.0).clamp(140.0, 320.0);
+        let bar = Rect::new(RAIL + 22.0, h - BOTTOM - 18.0 - bar_h, 22.0, bar_h);
+        // As wide as what it shows: the marks beside the bar, and the temperature above it.
+        let value = crate::scene::temperature_short(c.temperature);
+        let marks_right = bar.x + bar.w + 8.0 + measure_text("100k", None, 14, 1.0).width;
+        let value_right = bar.x + bar.w * 0.5 + 13.0 + measure_text(&value, None, 15, 1.0).width;
+        let left = bar.x - 12.0;
+        let back = Rect::new(left, bar.y - 40.0, marks_right.max(value_right) + 10.0 - left, bar_h + 52.0);
+        panel(back);
+        hud.gauge = Some(back);
+        let mut place = crate::sim::gauge_place(c.temperature);
+        let grab = Rect::new(bar.x - 10.0, bar.y - 6.0, bar.w + 20.0, bar.h + 12.0);
+        if ui.slider_vertical(6, grab, &mut place) {
+            c.temperature = crate::sim::gauge_temperature(place);
+        }
+        if ui.over(back) {
+            let wheel = mouse_wheel().1;
+            if wheel != 0.0 {
+                c.temperature = crate::sim::gauge_temperature(place + wheel.signum() * 0.01);
+            }
+        }
+        // The colours, bottom to top.
+        const SLICES: usize = 64;
+        for k in 0..SLICES {
+            let (s0, s1) = (k as f32 / SLICES as f32, (k + 1) as f32 / SLICES as f32);
+            let [r, g, b] = crate::scene::heat_color(crate::sim::gauge_temperature((s0 + s1) * 0.5));
+            let (y0, y1) = (bar.y + bar.h * (1.0 - s1), bar.y + bar.h * (1.0 - s0));
+            draw_rectangle(bar.x, y0, bar.w, y1 - y0 + 0.5, Color::new(r, g, b, 1.0));
+        }
+        draw_rectangle_lines(bar.x, bar.y, bar.w, bar.h, 1.0, Color::new(1.0, 1.0, 1.0, 0.25));
+        // Marks along it.
+        for (t, label) in [(crate::sim::ABSOLUTE_ZERO, "0 K"), (0.0, "0 C"), (100.0, "100"), (1000.0, "1k"), (100_000.0, "100k"), (crate::sim::HOTTEST, "15M")] {
+            let y = bar.y + bar.h * (1.0 - crate::sim::gauge_place(t));
+            draw_line(bar.x + bar.w, y, bar.x + bar.w + 5.0, y, 1.0, ui::MUTED);
+            draw_text(label, bar.x + bar.w + 8.0, y + 5.0, 14.0, ui::MUTED);
+        }
+        // Where it is set: a handle across it, and the temperature above.
+        let y = bar.y + bar.h * (1.0 - place);
+        draw_rectangle(bar.x - 5.0, y - 2.0, bar.w + 10.0, 4.0, WHITE);
+        draw_triangle(vec2(bar.x - 11.0, y - 6.0), vec2(bar.x - 11.0, y + 6.0), vec2(bar.x - 4.0, y), WHITE);
+        let [r, g, b] = crate::scene::heat_color(c.temperature);
+        draw_circle(bar.x + bar.w * 0.5, back.y + 16.0, 7.0, Color::new(r, g, b, 1.0));
+        draw_text(&value, bar.x + bar.w * 0.5 + 13.0, back.y + 21.0, 15.0, ui::TEXT);
+        if ui.over(back) {
+            hud.tip("What the Temperature tool heats or cools things to: drag, or scroll here", vec2(back.x + back.w + 8.0, back.y + 10.0));
+        }
+    }
+
     // --- Bottom bar ---
     draw_rectangle(0.0, h - BOTTOM, w, BOTTOM, ui::PANEL);
     draw_line(0.0, h - BOTTOM, w, h - BOTTOM, 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
@@ -884,6 +941,15 @@ fn settings(ui: &mut Ui, c: &mut Controls, params: &mut Params, audio: AudioStat
         }
     }
     y += row + 10.0;
+    ui.heading(x, y + 12.0, "DENSITY  (restarts the scene)");
+    y += 18.0;
+    let quarter = (w - 3.0 * gap) / 4.0;
+    for (k, (name, _)) in DENSITIES.iter().enumerate() {
+        if ui.button(Rect::new(x + k as f32 * (quarter + gap), y, quarter, row), name, c.density == k) && c.density != k {
+            act.density = Some(k);
+        }
+    }
+    y += row + 10.0;
     ui.heading(x, y + 12.0, "GRAVITY");
     y += 18.0;
     for (k, (g, label)) in [(GravityMode::Down, "Down"), (GravityMode::Off, "Floating"), (GravityMode::Radial, "Radial")].iter().enumerate() {
@@ -892,6 +958,16 @@ fn settings(ui: &mut Ui, c: &mut Controls, params: &mut Params, audio: AudioStat
         }
     }
     y += row + 12.0;
+    // The environment's temperature: what everything drifts to and new things start at.
+    let label = format!("Environment {:.0} C", params.ambient);
+    draw_text(&label, x, y + 14.0, 16.0, ui::MUTED);
+    let reset = Rect::new(x + w - 40.0, y - 2.0, 40.0, 22.0);
+    ui.slider(7, Rect::new(x + 150.0, y + 2.0, w - 150.0 - 48.0, 18.0), &mut params.ambient, -100.0, 400.0);
+    params.ambient = params.ambient.round();
+    if ui.button(reset, "20", (params.ambient - crate::sim::AMBIENT_TEMP).abs() < 0.5) {
+        params.ambient = crate::sim::AMBIENT_TEMP;
+    }
+    y += 26.0;
     let label = format!("Pump power x{:.1}", params.pump_power);
     draw_text(&label, x, y + 14.0, 16.0, ui::MUTED);
     ui.slider_log(2, Rect::new(x + 130.0, y + 2.0, w - 136.0, 18.0), &mut params.pump_power, 0.1, 10.0);

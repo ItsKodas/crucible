@@ -21,7 +21,7 @@
 //! Anything that sets into a bondable solid (ice, stone, glass) bonds to the same solid it
 //! touches (see rigid.rs), and bonds go when a particle changes material.
 use crate::sim::{
-    AMBIENT_TEMP, DIAMETER, MAX_NEIGHBORS, Material, NEIGHBOR_CHUNK, RADIUS, WATER_H, World,
+    DIAMETER, MAX_NEIGHBORS, Material, NEIGHBOR_CHUNK, RADIUS, WATER_H, World,
 };
 use glam::Vec2;
 use rayon::prelude::*;
@@ -61,6 +61,7 @@ impl World {
         }
         let k_scale = self.params.conduction;
         let air = self.params.air_cooling;
+        let ambient = self.params.ambient;
         let h = dt / HEAT_STEPS as f32;
         let h2 = WATER_H * WATER_H;
         let mut next = vec![0.0f32; n];
@@ -95,14 +96,14 @@ impl World {
                 // by nature, so it would always count as exposed; it trades heat with the air
                 // much more slowly, so a steam cloud lasts a few seconds before it rains out.
                 let exposure = (1.0 - near / 10.0).clamp(0.0, 1.0) * pi.air;
-                flow += air * exposure * pi.heat_capacity * (AMBIENT_TEMP - ti);
+                flow += air * exposure * pi.heat_capacity * (ambient - ti);
                 coupling += air * exposure * pi.heat_capacity;
                 let step = coupling * h / pi.heat_capacity;
                 let limit = if step > 0.45 { 0.45 / step } else { 1.0 };
                 let t = temp[i] + flow * limit * h / pi.heat_capacity;
                 // Last line of defence: a temperature that is not a number becomes room
                 // temperature instead of poisoning its neighbours.
-                *out = if t.is_finite() { t.clamp(-273.0, 6000.0) } else { AMBIENT_TEMP };
+                *out = if t.is_finite() { t.clamp(crate::sim::ABSOLUTE_ZERO, crate::sim::HOTTEST) } else { ambient };
             });
             std::mem::swap(&mut self.temp, &mut next);
         }
@@ -313,7 +314,7 @@ impl World {
                 let open = if room_above { skyward } else { away.normalize_or(skyward) };
                 // (The more gas it gives off, the bigger the fireball.)
                 let r = 1.2 * DIAMETER * (1.0 + b.gas / 5000.0);
-                self.flame.feed(self.pos[i] + open * DIAMETER, r, 1.0, b.heat - AMBIENT_TEMP, SOOT * dt);
+                self.flame.feed(self.pos[i] + open * DIAMETER, r, 1.0, b.heat - self.params.ambient, SOOT * dt);
                 if room_above && self.rand() < b.flames * dt {
                     let jitter = Vec2::new(self.rand() - 0.5, self.rand() - 0.5) * (0.4 * DIAMETER);
                     sparks.push(up + jitter);
@@ -414,9 +415,9 @@ impl World {
         for i in 0..n {
             let (m, t, p) = (self.mat[i], self.temp[i], self.pos[i]);
             if m == Material::Fire {
-                self.flame.feed(p, 0.6 * DIAMETER, 0.6, t - AMBIENT_TEMP, 0.0);
+                self.flame.feed(p, 0.6 * DIAMETER, 0.6, t - self.params.ambient, 0.0);
             } else if hot(m, t) {
-                self.flame.warm(p + skyward_at(sp, p) * DIAMETER, (t - AMBIENT_TEMP) * 0.3);
+                self.flame.warm(p + skyward_at(sp, p) * DIAMETER, (t - self.params.ambient) * 0.3);
             }
         }
         self.flame.step(dt);
@@ -427,7 +428,7 @@ impl World {
                 if m.is_gas() || m.props().inv_mass == 0.0 {
                     continue;
                 }
-                let air = self.flame.heat_at(self.pos[i]) + AMBIENT_TEMP;
+                let air = self.flame.heat_at(self.pos[i]) + self.params.ambient;
                 if air > self.temp[i] {
                     let k = 1.0 - (-AIR_HEATING * dt / m.props().heat_capacity).exp();
                     self.temp[i] += (air - self.temp[i]) * k;

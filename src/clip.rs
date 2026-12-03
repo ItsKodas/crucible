@@ -203,6 +203,82 @@ impl World {
     }
 }
 
+impl World {
+    /// Remake the whole of `src` in this world, scaled to fit it (this world's size over
+    /// `src`'s): the same shapes and materials made of smaller or larger particles. Each new
+    /// particle takes after the one of `src` under it (its material, heat, state, a clone's or
+    /// void's list), and pieces that were apart in `src` stay apart (two blocks touching don't
+    /// fuse into one).
+    pub fn resample(&mut self, src: &World) {
+        let f = self.width / src.width;
+        self.clear();
+        self.params = src.params.clone();
+        // Which piece each of `src`'s particles is in (joined by bonds or links).
+        let n = src.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        for (a, b) in src.bonds.iter().map(|b| (b.a, b.b)).chain(src.links.iter().map(|l| (l.a, l.b))) {
+            let (ra, rb) = (find(&mut parent, a as usize), find(&mut parent, b as usize));
+            parent[ra] = rb;
+        }
+        // `src`'s particles by cell, to find the one under each new one.
+        let cell = |p: Vec2| ((p.x / DIAMETER).floor() as i32, (p.y / DIAMETER).floor() as i32);
+        let mut cells: std::collections::HashMap<(i32, i32), Vec<usize>> = std::collections::HashMap::new();
+        for i in 0..n {
+            cells.entry(cell(src.pos[i])).or_default().push(i);
+        }
+        let reach2 = (0.75 * DIAMETER).powi(2);
+        let mut from = Vec::new();
+        for q in World::lattice_points_pub(Vec2::ZERO, Vec2::new(self.width, self.height)) {
+            if !self.in_bounds(q) {
+                continue;
+            }
+            let s = q / f;
+            let (cx, cy) = cell(s);
+            let mut best: Option<(f32, usize)> = None;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    for &j in cells.get(&(cx + dx, cy + dy)).map_or(&[][..], |v| &v[..]) {
+                        let d2 = (src.pos[j] - s).length_squared();
+                        if d2 < reach2 && best.is_none_or(|b| d2 < b.0) {
+                            best = Some((d2, j));
+                        }
+                    }
+                }
+            }
+            let Some((_, j)) = best else { continue };
+            // (A gas is spread thinner than solid stuff: only where it isn't crowded.)
+            if src.mat[j].is_gas() && from.iter().rev().take(64).any(|&(_, p): &(usize, Vec2)| (p - q).length() < crate::sim::GAS_SPACING * 0.85) {
+                continue;
+            }
+            let i = self.len();
+            self.add(q, src.mat[j], src.vel[j] * f);
+            self.temp[i] = src.temp[j];
+            if let Some(g) = self.progress.get_mut(i) {
+                *g = src.progress.get(j).copied().unwrap_or(0.0);
+            }
+            if let Some(k) = src.kits.get(&src.ids[j]) {
+                self.kits.insert(self.ids[i], *k);
+            }
+            from.push((j, q));
+        }
+        // Joined as painted things are, but only within what was one piece.
+        self.bond_new(0);
+        self.link_new(0);
+        let piece: Vec<usize> = from.iter().map(|&(j, _)| find(&mut parent, j)).collect();
+        self.bonds.retain(|b| piece[b.a as usize] == piece[b.b as usize]);
+        self.links.retain(|l| piece[l.a as usize] == piece[l.b as usize]);
+        self.bodies_dirty = true;
+        self.grid_valid = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +366,48 @@ mod tests {
         assert_eq!((back.bonds.len(), back.links.len()), (clip.bonds.len(), clip.links.len()));
         assert_eq!(back.to_text(), clip.to_text(), "every value the same");
         assert!(Clip::from_text("not a creation").is_none());
+    }
+
+    #[test]
+    fn a_world_remade_finer_keeps_its_shapes_and_pieces_apart() {
+        let mut src = World::new(100.0, 60.0);
+        src.fill_rect(Vec2::new(20.0, 40.0), Vec2::new(30.0, 60.0), Material::Stone);
+        src.fill_rect(Vec2::new(10.0, 32.0), Vec2::new(40.0, 39.9), Material::Stone);
+        src.fill_rect(Vec2::new(60.0, 50.0), Vec2::new(90.0, 60.0), Material::Water);
+        // (Painted against each other they bond into one: part them, a slab resting on a post.)
+        let on_post = |w: &World, i: u32| w.pos[i as usize].y > 39.95;
+        let parted: Vec<bool> = src.bonds.iter().map(|b| on_post(&src, b.a) == on_post(&src, b.b)).collect();
+        let mut k = parted.iter();
+        src.bonds.retain(|_| *k.next().unwrap());
+        let mut fine = World::new(200.0, 120.0);
+        fine.resample(&src);
+        let (stone, water) = (fine.count(Material::Stone), fine.count(Material::Water));
+        assert!((3.5..4.5).contains(&(stone as f32 / src.count(Material::Stone) as f32)), "twice as fine each way: four times the stone ({stone})");
+        assert!(water > 3 * src.count(Material::Water), "and the water ({water})");
+        // The slab resting on the post is still a piece of its own: two pieces of stone.
+        let mut parent: Vec<usize> = (0..fine.len()).collect();
+        fn find(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        for b in &fine.bonds {
+            let (ra, rb) = (find(&mut parent, b.a as usize), find(&mut parent, b.b as usize));
+            parent[ra] = rb;
+        }
+        let mut sizes: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for i in 0..fine.len() {
+            if fine.mat[i] == Material::Stone {
+                *sizes.entry(find(&mut parent, i)).or_default() += 1;
+            }
+        }
+        let big = sizes.values().filter(|&&s| s > 50).count();
+        assert_eq!(big, 2, "the slab and post stay two pieces ({sizes:?})");
+        let mut coarse = World::new(75.0, 45.0);
+        coarse.resample(&src);
+        assert!(coarse.count(Material::Stone) > 0 && coarse.count(Material::Stone) < src.count(Material::Stone), "coarser: fewer, bigger");
     }
 
     #[test]
