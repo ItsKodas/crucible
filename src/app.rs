@@ -14,7 +14,8 @@ type SimVec = ::glam::Vec2;
 const DT: f32 = 1.0 / 60.0;
 
 /// Width of the sidebar on the left, in pixels. The world view fills the rest.
-const SIDEBAR: f32 = 230.0;
+#[path = "hud.rs"]
+mod hud;
 
 pub fn window_conf() -> Conf {
     Conf {
@@ -34,14 +35,15 @@ struct View {
 }
 
 impl View {
-    /// Fit the world into the window right of `left` pixels.
-    fn fit(w: &World, left: f32) -> Self {
+    /// Fit the world into the window, inside `left`, `top` and `bottom` pixels of UI.
+    fn fit(w: &World, left: f32, top: f32, bottom: f32) -> Self {
         let avail = (screen_width() - left).max(1.0);
-        let scale = (avail / w.width).min(screen_height() / w.height);
+        let tall = (screen_height() - top - bottom).max(1.0);
+        let scale = (avail / w.width).min(tall / w.height);
         Self {
             scale,
             ox: left + (avail - w.width * scale) * 0.5,
-            oy: (screen_height() - w.height * scale) * 0.5,
+            oy: top + (tall - w.height * scale) * 0.5,
         }
     }
     fn to_world(&self, x: f32, y: f32) -> SimVec {
@@ -127,7 +129,7 @@ fn draw_mic(p: Vec2, scale: f32, on: bool) {
 
 /// A starting scene: its button label and how to build it.
 type Scene = (&'static str, fn(&mut World));
-const SCENES: [Scene; 15] = [
+const SCENES: [Scene; 16] = [
     ("Demo", scene::demo),
     ("Empty", World::clear),
     ("Smash", scene::ice_smash),
@@ -143,6 +145,7 @@ const SCENES: [Scene; 15] = [
     ("Pressure", scene::pressure),
     ("Workshop", scene::workshop),
     ("Foundry", scene::foundry),
+    ("Machines", scene::machines),
 ];
 
 /// Everything the sidebar can change.
@@ -155,8 +158,6 @@ struct Controls {
     /// Index into `SCENES`; R and Reset rebuild it.
     scene: usize,
     debug: bool,
-    /// Which tab of the material palette is showing (see `TABS`).
-    tab: usize,
     /// How fast simulated time runs against real time (below 1: slow motion).
     time_scale: f32,
     /// The microphone (see sound.rs), whether sound is on, and how loud. Kept here, not in the
@@ -164,50 +165,12 @@ struct Controls {
     mic: Option<SimVec>,
     sound_on: bool,
     volume: f32,
+    /// What newly painted clones make and voids eat (see machines.rs).
+    makes: crate::machines::Kit,
+    eats: crate::machines::Kit,
 }
 
-/// The material palette's tabs: a name and what is on it.
-const TABS: [(&str, &[Material]); 6] = [
-    ("Powder", &[Material::Sand, Material::Ash, Material::Gunpowder, Material::Rust]),
-    (
-        "Liquid",
-        &[
-            Material::Water,
-            Material::Oil,
-            Material::Lava,
-            Material::MoltenGlass,
-            Material::MoltenWax,
-            Material::MoltenIron,
-            Material::MoltenSteel,
-            Material::MoltenCopper,
-            Material::MoltenTin,
-            Material::MoltenBronze,
-        ],
-    ),
-    ("Gas", &[Material::Steam, Material::Smoke, Material::Fire]),
-    (
-        "Solid",
-        &[Material::Wall, Material::Ice, Material::Stone, Material::Glass, Material::Wood, Material::Wax, Material::Rubber, Material::String, Material::Fabric],
-    ),
-    ("Metal", &[Material::Iron, Material::Steel, Material::Copper, Material::Tin, Material::Bronze]),
-    ("Special", &[Material::Tnt, Material::Pump, Material::Vacuum]),
-];
-
-/// A material's short name for the palette (molten forms are "Hot ...").
-fn palette_label(m: Material) -> &'static str {
-    match m {
-        Material::MoltenGlass => "Hot glass",
-        Material::MoltenWax => "Hot wax",
-        Material::MoltenIron => "Hot iron",
-        Material::MoltenSteel => "Hot steel",
-        Material::MoltenCopper => "Hot copper",
-        Material::MoltenTin => "Hot tin",
-        Material::MoltenBronze => "Hot bronze",
-        _ => m.name(),
-    }
-}
-
-/// What the sidebar asked for this frame, beyond changing `Controls`.
+/// What the UI asked for this frame, beyond changing `Controls`.
 #[derive(Default)]
 struct Actions {
     step: bool,
@@ -235,7 +198,6 @@ fn material_color(m: Material) -> Color {
     Color::new(r, g, b, 1.0)
 }
 
-/// Draw and handle the sidebar. `info` lines go at the bottom.
 /// How the sound is doing, for the sidebar: not started yet, no audio device, or playing at
 /// this level (0..1).
 #[derive(Clone, Copy, PartialEq)]
@@ -243,210 +205,6 @@ enum AudioState {
     Idle,
     NoDevice,
     Playing(f32),
-}
-
-fn sidebar(ui: &mut Ui, c: &mut Controls, style: &mut Style, params: &mut Params, history: &History, audio: AudioState, info: &[String]) -> Actions {
-    let mut act = Actions::default();
-    draw_rectangle(0.0, 0.0, SIDEBAR, screen_height(), ui::PANEL);
-    draw_line(SIDEBAR, 0.0, SIDEBAR, screen_height(), 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
-    let (x, w) = (12.0, SIDEBAR - 24.0);
-    let (row, gap) = (24.0, 3.0);
-    let half = (w - gap) * 0.5;
-    // (The window title already says Particles; the top line shows what each button does.)
-    let mut y = 10.0;
-
-    // Which tool is on which button, in the buttons' colours.
-    let mut lx = x;
-    for (k, label) in ["L", "R", "M"].iter().enumerate() {
-        let text = format!("{} {}", label, tool_name(c.tools[k]));
-        draw_text(&text, lx, y + 12.0, 18.0, ui::SLOT_COLORS[k]);
-        lx += measure_text(&text, None, 18, 1.0).width + 12.0;
-    }
-    y += 22.0;
-
-    // Materials, a tab at a time (a tab with a material on one of the buttons is marked).
-    y += 4.0;
-    let third = (w - 2.0 * gap) / 3.0;
-    // Two rows of three tabs.
-    for (k, (name, mats)) in TABS.iter().enumerate() {
-        let r = Rect::new(x + (k % 3) as f32 * (third + gap), y + (k / 3) as f32 * (row - 4.0 + gap), third, row - 4.0);
-        let in_use = c.tools.iter().any(|t| matches!(t, Tool::Paint(m) if mats.contains(m)));
-        if ui.button(r, name, c.tab == k) {
-            c.tab = k;
-        }
-        if in_use && c.tab != k {
-            draw_rectangle(r.x + 2.0, r.y + r.h - 3.0, r.w - 4.0, 2.0, ui::ACCENT);
-        }
-    }
-    y += 2.0 * (row - 4.0 + gap) + 2.0;
-    // Three columns, room for four rows whatever the tab, so nothing below jumps about.
-    for (k, &m) in TABS[c.tab].1.iter().enumerate() {
-        let r = Rect::new(x + (k % 3) as f32 * (third + gap), y + (k / 3) as f32 * (row + gap), third, row);
-        let marks = c.tools.map(|t| t == Tool::Paint(m));
-        if let Some(slot) = ui.swatch_cell(r, material_color(m), palette_label(m), marks) {
-            c.tools[slot] = Tool::Paint(m);
-        }
-    }
-    y += 4.0 * (row + gap);
-
-    // Tools.
-    y += 8.0;
-    ui.heading(x, y + 12.0, "TOOLS   H F E G D W B M");
-    y += 20.0;
-    let tools = [
-        (Tool::Heat, "Heat"),
-        (Tool::Cool, "Freeze"),
-        (Tool::Erase, "Erase"),
-        (Tool::Fling, "Fling"),
-        (Tool::Drag, "Drag"),
-        (Tool::Wind, "Wind"),
-        (Tool::Blast, "Blast"),
-        (Tool::Mic, "Mic  M"),
-    ];
-    for (k, (t, label)) in tools.iter().enumerate() {
-        let r = Rect::new(x + (k % 3) as f32 * (third + gap), y + (k / 3) as f32 * (row + gap), third, row);
-        if let Some(slot) = ui.tool_button(r, label, c.tools.map(|x| x == *t)) {
-            c.tools[slot] = *t;
-        }
-    }
-    y += (tools.len() as f32 / 3.0).ceil() * (row + gap);
-
-    // Brush size.
-    y += 8.0;
-    ui.heading(x, y + 12.0, &format!("BRUSH  {:.0}      Tab: shape", c.brush));
-    y += 20.0;
-    for (k, s) in Shape::ALL.iter().enumerate() {
-        if ui.button(Rect::new(x + k as f32 * (third + gap), y, third, row), s.name(), c.shape == *s) {
-            c.shape = *s;
-        }
-    }
-    y += row + gap + 4.0;
-    ui.slider_log(1, Rect::new(x + 6.0, y, w - 12.0, 20.0), &mut c.brush, 1.0, 60.0);
-    y += 26.0;
-
-    // Simulation.
-    y += 4.0;
-    ui.heading(x, y + 12.0, "SIMULATION");
-    y += 20.0;
-    if ui.button(Rect::new(x, y, half, row), if c.paused { "Play  Space" } else { "Pause  Space" }, c.paused) {
-        c.paused = !c.paused;
-    }
-    if ui.button(Rect::new(x + half + gap, y, half, row), "Step  .", false) {
-        c.paused = true;
-        act.step = true;
-    }
-    y += row + gap;
-    // Reset, clear, undo, redo in one row (their keys: R, C, Ctrl+Z, Ctrl+Y).
-    let quarter = (w - 3.0 * gap) / 4.0;
-    if ui.button(Rect::new(x, y, quarter, row), "Reset", false) {
-        act.load_scene = Some(c.scene);
-    }
-    if ui.button(Rect::new(x + quarter + gap, y, quarter, row), "Clear", false) {
-        act.load_scene = Some(1);
-    }
-    let (undo, redo) = (history.can_undo(), history.can_redo());
-    if ui.button_if(Rect::new(x + 2.0 * (quarter + gap), y, quarter, row), "Undo", undo) {
-        act.undo = true;
-    }
-    if ui.button_if(Rect::new(x + 3.0 * (quarter + gap), y, quarter, row), "Redo", redo) {
-        act.redo = true;
-    }
-    y += row + gap;
-    // Quality (substeps) on the left, the stats overlay on the right.
-    let (small, stats_w) = (20.0, third);
-    let qw = w - stats_w - gap;
-    if ui.button(Rect::new(x, y, small, row), "-", false) {
-        params.substeps = params.substeps.saturating_sub(1).max(1);
-    }
-    let q = format!("quality {}", params.substeps);
-    let m = measure_text(&q, None, 15, 1.0);
-    draw_text(&q, x + (qw - m.width) * 0.5, y + (row + m.offset_y) * 0.5 - 1.0, 15.0, ui::TEXT);
-    if ui.button(Rect::new(x + qw - small, y, small, row), "+", false) {
-        params.substeps = (params.substeps + 1).min(32);
-    }
-    if ui.button(Rect::new(x + qw + gap, y, stats_w, row), "Stats F3", c.debug) {
-        c.debug = !c.debug;
-    }
-    y += row + gap;
-
-    // The world: its edges, its gravity, and how hard pumps work.
-    y += 4.0;
-    ui.heading(x, y + 12.0, "WORLD");
-    y += 20.0;
-    for (k, (e, label)) in [(Edges::Walls, "Walls"), (Edges::Void, "No edge"), (Edges::Loop, "Loop")].iter().enumerate() {
-        if ui.button(Rect::new(x + k as f32 * (third + gap), y, third, row), label, params.edges == *e) {
-            params.edges = *e;
-        }
-    }
-    y += row + gap;
-    for (k, (g, label)) in [(GravityMode::Down, "Gravity"), (GravityMode::Off, "Floating"), (GravityMode::Radial, "Radial")].iter().enumerate() {
-        if ui.button(Rect::new(x + k as f32 * (third + gap), y, third, row), label, params.gravity_mode == *g) {
-            params.gravity_mode = *g;
-        }
-    }
-    y += row + gap + 2.0;
-    let label = format!("pump power x{:.1}", params.pump_power);
-    let m = measure_text(&label, None, 16, 1.0);
-    draw_text(&label, x, y + (18.0 + m.offset_y) * 0.5, 16.0, ui::MUTED);
-    ui.slider_log(2, Rect::new(x + m.width + 10.0, y, w - m.width - 16.0, 18.0), &mut params.pump_power, 0.1, 10.0);
-    y += 22.0;
-    let label = format!("time x{:.2}", c.time_scale);
-    let m = measure_text(&label, None, 16, 1.0);
-    draw_text(&label, x, y + (18.0 + m.offset_y) * 0.5, 16.0, ui::MUTED);
-    ui.slider_log(3, Rect::new(x + m.width + 10.0, y, w - m.width - 16.0, 18.0), &mut c.time_scale, 0.05, 2.0);
-    y += 22.0;
-    // Sound: on/off, volume, and a level meter (place a mic with the Mic tool to hear).
-    let label = match (audio, c.sound_on) {
-        (AudioState::NoDevice, _) => "No audio",
-        (_, true) => "Sound on",
-        (_, false) => "Sound off",
-    };
-    if ui.button(Rect::new(x, y, third, row - 4.0), label, c.sound_on) {
-        c.sound_on = !c.sound_on;
-    }
-    let sx = x + third + gap + 8.0;
-    ui.slider(4, Rect::new(sx, y + 1.0, x + w - 16.0 - sx, 18.0), &mut c.volume, 0.0, 2.0);
-    let level = if let AudioState::Playing(l) = audio { l.clamp(0.0, 1.0) } else { 0.0 };
-    let (mx, mh) = (x + w - 6.0, row - 4.0);
-    draw_rectangle(mx, y, 6.0, mh, ui::BUTTON);
-    let col = if level > 0.9 { Color::new(1.0, 0.45, 0.3, 1.0) } else { ui::ACCENT };
-    draw_rectangle(mx, y + mh * (1.0 - level), 6.0, mh * level, col);
-    y += row;
-
-    // View.
-    y += 8.0;
-    ui.heading(x, y + 12.0, "VIEW");
-    y += 20.0;
-    let fifth = (w - 4.0 * gap) / 5.0;
-    for (k, (s, label)) in [(Style::Smooth, "Look"), (Style::Squares, "Grid"), (Style::Heat, "Heat"), (Style::Stress, "Stress"), (Style::Air, "Air")]
-        .iter()
-        .enumerate()
-    {
-        if ui.button(Rect::new(x + k as f32 * (fifth + gap), y, fifth, row), label, *style == *s) {
-            *style = *s;
-        }
-    }
-    y += row + gap;
-
-    // Scenes.
-    y += 8.0;
-    ui.heading(x, y + 12.0, "SCENES");
-    y += 20.0;
-    for (k, (name, _)) in SCENES.iter().enumerate() {
-        let r = Rect::new(x + (k % 3) as f32 * (third + gap), y + (k / 3) as f32 * (row + gap), third, row);
-        if ui.button(r, name, c.scene == k && k != 1) {
-            act.load_scene = Some(k);
-        }
-    }
-    y += (SCENES.len() as f32 / 3.0).ceil() * (row + gap);
-
-    // Readout, pinned to the bottom (or just below the scenes on a short window).
-    let lines = info.len() as f32;
-    let first = (screen_height() - 12.0 - 18.0 * (lines - 1.0)).max(y + 18.0);
-    for (k, line) in info.iter().enumerate() {
-        draw_text(line, x, first + 18.0 * k as f32, 16.0, ui::MUTED);
-    }
-    act
 }
 
 pub async fn run() {
@@ -460,11 +218,12 @@ pub async fn run() {
         paused: false,
         scene: 0,
         debug: false,
-        tab: 0,
         time_scale: 1.0,
         mic: None,
         sound_on: true,
         volume: 1.0,
+        makes: crate::machines::bit(Material::Water),
+        eats: crate::machines::ALL,
     };
     // The sound card, opened the first time a mic is placed (and whether that failed).
     let mut output: Option<crate::audio::Output> = None;
@@ -475,9 +234,14 @@ pub async fn run() {
     let mut ui = Ui::new();
     let mut history = History::new();
     let mut accumulator = 0.0;
+    // The continuous sounds last heard, and how enclosed the mic was (held between the steps of
+    // slow motion).
+    let mut last_heard = ([[0.0f32; crate::sound::TEXTURES]; 2], 0.0f32);
     let mut last_mouse: Option<SimVec> = None;
     // Which way the wind tool is blowing (it keeps blowing while held still).
     let mut wind_dir = SimVec::ZERO;
+    // A Mic click that picked the microphone up (so holding the button doesn't put it back).
+    let mut mic_removed = false;
     // A left-button stroke belongs to whatever it started on: the sidebar or the world.
     let mut in_world = [false; 3];
 
@@ -501,6 +265,9 @@ pub async fn run() {
     }
     if args.iter().any(|a| a == "--air") {
         renderer.style = Style::Air;
+    }
+    if args.iter().any(|a| a == "--sound-view") {
+        renderer.style = Style::Sound;
     }
     // World options: `--loop` / `--void` edges, `--radial` / `--floating` gravity.
     for (flag, set) in [
@@ -533,6 +300,7 @@ pub async fn run() {
             Some("pressure") => "Pressure",
             Some("workshop") => "Workshop",
             Some("foundry") => "Foundry",
+            Some("machines") => "Machines",
             _ => "Demo",
         };
         c.scene = SCENES.iter().position(|s| s.0 == name).unwrap_or(0);
@@ -547,13 +315,36 @@ pub async fn run() {
     }
     // `--no-ui` hides the sidebar (for screenshots of the world alone).
     let show_ui = !args.iter().any(|a| a == "--no-ui");
-    let left = if show_ui { SIDEBAR } else { 0.0 };
+    let (left, top, bottom) = if show_ui { (hud::RAIL, hud::TOP, hud::BOTTOM) } else { (0.0, 0.0, 0.0) };
+    let mut hud = hud::Hud::default();
+    // For screenshots of the UI: `--open N` opens rail panel N (0..5), `--settings`,
+    // `--scenes` and `--search text` open those.
+    if let Some(k) = args.iter().position(|a| a == "--open") {
+        hud.open = args.get(k + 1).and_then(|s| s.parse().ok()).filter(|&k: &usize| k < 6);
+    }
+    // `--pick clone|void` opens the Build panel with that list's grid.
+    if let Some(k) = args.iter().position(|a| a == "--pick") {
+        hud.open = Some(5);
+        hud.picking = Some(if args.get(k + 1).is_some_and(|s| s == "void") { Material::Void } else { Material::Clone });
+    }
+    if args.iter().any(|a| a == "--settings") {
+        hud.popover = hud::Popover::Settings;
+    }
+    if args.iter().any(|a| a == "--scenes") {
+        hud.popover = hud::Popover::Scenes;
+    }
+    if let Some(k) = args.iter().position(|a| a == "--search") {
+        hud.searching = true;
+        hud.query = args.get(k + 1).cloned().unwrap_or_default();
+    }
     let mut shot_frame = 0u32;
 
     loop {
         let frame_dt = get_frame_time();
-        let view = View::fit(&world, left);
+        let view = View::fit(&world, left, top, bottom);
         ui.begin();
+        // Typing into the search takes the keyboard (every shortcut is off meanwhile).
+        let typing = show_ui && hud.keyboard(&mut c);
 
         // --- Keys ----------------------------------------------------------------------
         // Ctrl+Z undoes, Ctrl+Y or Ctrl+Shift+Z redoes. While Ctrl is held the one-letter
@@ -562,15 +353,19 @@ pub async fn run() {
         let shift_held = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
         let mut undo = ctrl && !shift_held && is_key_pressed(KeyCode::Z);
         let mut redo = ctrl && (is_key_pressed(KeyCode::Y) || (shift_held && is_key_pressed(KeyCode::Z)));
-        let hit = |k: KeyCode| !ctrl && is_key_pressed(k);
-        let number_keys = [
-            KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5,
-            KeyCode::Key6, KeyCode::Key7, KeyCode::Key8, KeyCode::Key9,
-        ];
+        let hit = |k: KeyCode| !ctrl && !typing && is_key_pressed(k);
+        // 1-6: the views (as in Powder Toy).
+        let number_keys = [KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5, KeyCode::Key6];
         for (k, key) in number_keys.iter().enumerate() {
             if hit(*key) {
-                c.tools[0] = Tool::Paint(Material::ALL[k]);
+                renderer.style = hud::VIEWS[k].0;
             }
+        }
+        if show_ui && hit(KeyCode::Slash) {
+            hud.open_search();
+        }
+        if show_ui && hit(KeyCode::Escape) {
+            hud.escape();
         }
         if hit(KeyCode::Tab) {
             c.shape = c.shape.next();
@@ -615,10 +410,15 @@ pub async fn run() {
 
         // --- Mouse in the world -------------------------------------------------------------
         let (mx, my) = (ui.mx, ui.my);
-        let over_ui = show_ui && mx < SIDEBAR;
+        let covers = if show_ui { hud.covers() } else { Vec::new() };
+        let over_ui = covers.iter().any(|r| r.contains(vec2(mx, my)));
         // Each mouse button (slot) uses its own tool. A stroke belongs to the world only if it
         // started there (not on the sidebar).
-        let pressed = ui::SLOT_BUTTONS.map(is_mouse_button_pressed);
+        let mut pressed = ui::SLOT_BUTTONS.map(is_mouse_button_pressed);
+        // A click away from an open pop-up (settings, scenes, search) only closes it.
+        if show_ui && hud.has_popup() && pressed.iter().any(|&p| p) && !over_ui && hud.click_away(vec2(mx, my)) {
+            pressed = [false; 3];
+        }
         let down = ui::SLOT_BUTTONS.map(is_mouse_button_down);
         for k in 0..3 {
             if pressed[k] {
@@ -689,8 +489,21 @@ pub async fn run() {
                             world.blast(mouse, c.brush.max(3.0), 40000.0);
                         }
                     }
-                    // Put the microphone here (dragging moves it).
-                    Tool::Mic => c.mic = Some(mouse),
+                    // Click on the microphone to take it away; anywhere else puts it there
+                    // (and dragging moves it).
+                    Tool::Mic => {
+                        if pressed[k] {
+                            // Within the drawn icon (about 2 units, or 12 pixels when zoomed out).
+                            let reach = (12.0 / view.scale).max(2.0);
+                            mic_removed = c.mic.is_some_and(|m| m.distance(mouse) < reach);
+                            if mic_removed {
+                                c.mic = None;
+                            }
+                        }
+                        if !mic_removed {
+                            c.mic = Some(mouse);
+                        }
+                    }
                     // Grab what is under the brush when the button goes down, then carry it.
                     Tool::Drag => {
                         dragging = true;
@@ -712,7 +525,16 @@ pub async fn run() {
         let t_render = Instant::now();
         clear_background(ui::BG);
         draw_rectangle(view.ox, view.oy, world.width * view.scale, world.height * view.scale, Color::from_rgba(14, 16, 22, 255));
-        renderer.draw(&world, view.ox, view.oy, view.scale);
+        // In slow motion steps come less often than frames: draw everything where it is
+        // between the last step's start and end.
+        let between = if c.time_scale < 0.999 && !c.paused && shot.is_none() { world.between_steps(accumulator / DT) } else { None };
+        if let Some(mut p) = between {
+            std::mem::swap(&mut world.pos, &mut p);
+            renderer.draw(&world, view.ox, view.oy, view.scale);
+            std::mem::swap(&mut world.pos, &mut p);
+        } else {
+            renderer.draw(&world, view.ox, view.oy, view.scale);
+        }
         if shot.is_none() {
             // The brush (or the line or rectangle being drawn) as an outline.
             if let Some(area) = &shaped_area {
@@ -726,12 +548,15 @@ pub async fn run() {
         }
         render_ms.add(t_render.elapsed().as_secs_f32() * 1000.0);
 
-        // --- Sidebar ----------------------------------------------------------------------
+        // --- The UI ------------------------------------------------------------------------
         let probe = (0..world.len())
             .filter(|_| !over_ui)
             .min_by(|&a, &b| world.pos[a].distance_squared(mouse).total_cmp(&world.pos[b].distance_squared(mouse)))
             .filter(|&i| world.pos[i].distance(mouse) < 2.0)
-            .map(|i| format!("{} {:.0} C", world.mat[i].name(), world.temp[i]))
+            .map(|i| match world.mat[i] {
+                Material::Clone | Material::Void => crate::machines::describe(world.mat[i], world.kit_of(i)),
+                m => format!("{} {:.0} C", m.name(), world.temp[i]),
+            })
             .unwrap_or_default();
         // The air pressure under the cursor, when it is off the open air's.
         let pressure = world.air.pressure_at(mouse);
@@ -742,17 +567,19 @@ pub async fn run() {
         } else {
             format!("{probe}   air {pressure:+.0}")
         };
-        let info = [
-            format!("{} fps   {} particles", get_fps(), world.len()),
-            if probe.is_empty() { "point at something".to_owned() } else { probe },
-        ];
         if show_ui {
             let audio = match &output {
                 _ if audio_failed => AudioState::NoDevice,
                 Some(o) => AudioState::Playing(o.level()),
                 None => AudioState::Idle,
             };
-            let act = sidebar(&mut ui, &mut c, &mut renderer.style, &mut world.params, &history, audio, &info);
+            let info = hud::Info {
+                fps: get_fps(),
+                particles: world.len(),
+                probe,
+                world: Rect::new(view.ox, view.oy, world.width * view.scale, world.height * view.scale),
+            };
+            let act = hud::draw(&mut ui, &mut hud, &mut c, &mut renderer.style, &mut world.params, &history, audio, &info);
             step_once |= act.step;
             undo |= act.undo;
             redo |= act.redo;
@@ -819,12 +646,16 @@ pub async fn run() {
 
         // --- Simulation: fixed 60 Hz steps ----------------------------------------------
         // If a step costs more than a frame, run one step per frame (slow motion) rather than
-        // falling further and further behind. Slowed down (time scale below 1), each step moves
-        // the world on by less, so slow motion stays smooth; sped up, more steps run.
-        let sim_dt = DT * c.time_scale.min(1.0);
+        // falling further and further behind. The step is always the same length (the solver
+        // turns its corrections into velocity by dividing by it, so shorter steps made packed
+        // water and piles jump): slowed down (time scale below 1) steps just come less often,
+        // and the drawing slides between them; sped up, more steps run.
+        let sim_dt = DT;
         // The microphone listens (the sound card opens the first time one is placed).
         world.sound.mic = c.mic;
+        (world.makes, world.eats) = (c.makes, c.eats);
         world.sound.on = c.sound_on;
+        world.sound.show = renderer.style == Style::Sound;
         if c.mic.is_some() && c.sound_on && output.is_none() && !audio_failed && shot.is_none() {
             output = crate::audio::Output::open();
             audio_failed = output.is_none();
@@ -835,7 +666,7 @@ pub async fn run() {
             steps += 1;
             last_stats = world.stats;
         } else if !c.paused {
-            accumulator = (accumulator + frame_dt * c.time_scale.max(1.0)).min(DT * 4.0);
+            accumulator = (accumulator + frame_dt * c.time_scale).min(DT * 4.0);
             let budget = Instant::now();
             while accumulator >= DT {
                 let t = Instant::now();
@@ -851,20 +682,36 @@ pub async fn run() {
             }
         }
 
-        // What the mic heard this frame, to the speakers: the loudest of the steps run, played
-        // over this frame, pitched by how fast the simulation ran against real time.
+        // What the mic heard this frame, to the speakers: every strike that arrived, and the
+        // loudest of the continuous sounds over the steps run, played over this frame, pitched
+        // by how fast the simulation ran against real time.
         let heard = world.sound.take_frames();
-        if let (Some(o), false) = (&output, heard.is_empty()) {
-            let mut hear = crate::sound::Hearing::default();
-            for f in &heard {
-                for v in 0..crate::sound::VOICES {
-                    hear.left[v] = hear.left[v].max(f.left[v]);
-                    hear.right[v] = hear.right[v].max(f.right[v]);
-                }
+        // (In slow motion most frames run no step: the continuous sounds carry on as they were
+        // rather than fading between steps.)
+        if let (Some(o), true, false) = (&output, heard.is_empty(), c.paused) {
+            if c.time_scale < 0.999 && c.mic.is_some() {
+                let held = crate::sound::Heard { strikes: Vec::new(), texture: last_heard.0, enclosure: last_heard.1, pressure: Vec::new() };
+                o.push(crate::audio::Control { heard: held, speed: c.time_scale, volume: c.volume, seconds: frame_dt.clamp(1e-3, 0.1) });
             }
+        }
+        if let (Some(o), false) = (&output, heard.is_empty()) {
+            let mut all = crate::sound::Heard::default();
+            for h in heard {
+                all.strikes.extend(h.strikes);
+                all.pressure.extend(h.pressure);
+                for ear in 0..2 {
+                    for k in 0..crate::sound::TEXTURES {
+                        all.texture[ear][k] = all.texture[ear][k].max(h.texture[ear][k]);
+                    }
+                }
+                all.enclosure = h.enclosure;
+            }
+            // How fast the simulation runs against real time: the time scale, or slower if the
+            // steps can't keep up.
             let ran = steps as f32 * sim_dt;
-            let speed = ran / frame_dt.max(1e-3);
-            o.push(crate::audio::Control { hear, speed, volume: c.volume, seconds: frame_dt.clamp(1e-3, 0.1) });
+            let speed = if c.time_scale < 0.999 { c.time_scale } else { ran / frame_dt.max(1e-3) };
+            last_heard = (all.texture, all.enclosure);
+            o.push(crate::audio::Control { heard: all, speed, volume: c.volume, seconds: frame_dt.clamp(1e-3, 0.1) });
         }
 
         // --- Screenshot mode: run N frames, save the screen, quit -----------------------

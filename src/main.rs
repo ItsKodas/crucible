@@ -3,9 +3,12 @@ mod app;
 mod audio;
 mod bench;
 mod brush;
+mod catalog;
 mod flame;
 mod grid;
 mod history;
+mod icons;
+mod machines;
 mod render;
 mod rigid;
 mod scene;
@@ -23,6 +26,8 @@ fn main() {
         bench::thermal_tests();
     } else if args.iter().any(|a| a == "--rest") {
         bench::rest_tests();
+    } else if args.iter().any(|a| a == "--wav") {
+        bench::record_wav(&args);
     } else if args.iter().any(|a| a == "--snapshot") {
         bench::snapshots();
     } else {

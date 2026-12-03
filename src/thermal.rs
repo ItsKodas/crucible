@@ -120,6 +120,7 @@ impl World {
         let (lo, hi) = (RADIUS + 0.6, (self.width - RADIUS - 0.6, self.height - RADIUS - 0.6));
         let touch2 = TOUCH * TOUCH;
         let mut set = Vec::new();
+        let mut relink = Vec::new();
         let mut unset = false;
         for i in 0..n {
             let t = self.temp[i];
@@ -154,12 +155,15 @@ impl World {
             if next.is_bondable() {
                 set.push(i);
             }
+            if next.props().link.is_some() {
+                relink.push(i);
+            }
             if next.is_gas() != m.is_gas() {
                 let gas = if next.is_gas() { BOIL_GAS } else { -BOIL_GAS };
                 self.air.add_pressure(self.pos[i], gas);
                 // A liquid boiling hisses.
                 if next.is_gas() && m.is_fluid() {
-                    self.sound.emit(self.pos[i], crate::sound::HISS, crate::sound::BOIL);
+                    self.boil_sound(self.pos[i]);
                 }
             }
             self.mat[i] = next;
@@ -173,6 +177,10 @@ impl World {
         }
         if !set.is_empty() {
             self.bond_set(&set);
+        }
+        // Melted rubber setting is tied together again.
+        if !relink.is_empty() {
+            self.link_these(&relink);
         }
     }
 }

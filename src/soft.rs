@@ -9,6 +9,14 @@
 //!     drapes over things and tears under a hard pull.
 //!   * Rubber (`Weave::Solid`): tied in all three directions with soft links, so it keeps its
 //!     shape but squashes when hit and springs back, which is what makes it bounce.
+//!   * Metal (`Weave::Solid` with `Plastic`): tied in all three directions with stiff links
+//!     that give: strained past its yield a link takes on its new length, so metal dents and
+//!     bends and keeps the shape; heat makes it softer and quicker to give. Stretched past how
+//!     far the metal can be drawn out (its ductility), or with its two ends plainly apart, a link
+//!     tears; torn ends still pressed against the same metal tie straight back on, so metal
+//!     squashed hard flows like forged metal instead of crumbling, while metal pulled apart parts.
+//!     Every link is solved together with the contacts, so metal can't be squeezed into itself:
+//!     crushed, it bulges out at its weak points.
 //! A flexible particle painted against any solid (a wall, a stone block, a plank) is tied to
 //! it too, so ropes can hang from a wall or hold up a weight. Links snap when stretched past
 //! the material's limit, and go when either end stops being what it was (burnt, melted).
@@ -33,14 +41,100 @@ pub struct Linkage {
     pub stiffness: f32,
     /// A link snaps when stretched to this many times its length.
     pub snaps_at: f32,
+    /// Putty (melted rubber): the share of the difference between a link's length and where
+    /// it is held that it gives way to per substep, so the goo slumps and spreads slowly and
+    /// keeps whatever shape it is pulled into. 0: it springs back.
+    pub creep: f32,
+    /// Metal: how its links give and tear (none: they spring back, and snap at `snaps_at`).
+    pub plastic: Option<Plastic>,
 }
 
-/// A link between two particles, at rest `rest` apart.
+/// How a metal's links give and tear.
+#[derive(Clone, Copy, Debug)]
+pub struct Plastic {
+    /// A link strained (stretched or squashed) past this share of its length gives, taking on
+    /// the new length (less when hot).
+    pub yield_strain: f32,
+    /// A link drawn out past this share beyond the length it was made at tears.
+    pub ductility: f32,
+}
+
+/// A link between two particles, at rest `rest` apart (made `made` apart: metal's links change
+/// length as it gives).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Link {
     pub a: u32,
     pub b: u32,
     pub rest: f32,
+    pub made: f32,
+}
+
+/// Below this many metal links a substep, they are solved on one thread (see
+/// `solve_metal_links`).
+const METAL_SPREAD: usize = 4000;
+
+/// The threads metal is solved on: a few (each colour of each pass is little work, and the
+/// more threads, the longer they wait on each other).
+fn metal_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = (rayon::current_num_threads() / 2).clamp(1, 8);
+        rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("metal-{i}")).build().expect("metal threads")
+    })
+}
+
+/// A barrier for threads that are all running at once (see `solve_metal_links`): each waits,
+/// spinning, until all have arrived. What each wrote before it is seen by all after it.
+struct SpinBarrier {
+    arrived: std::sync::atomic::AtomicUsize,
+    round: std::sync::atomic::AtomicUsize,
+    n: usize,
+}
+
+impl SpinBarrier {
+    fn new(n: usize) -> Self {
+        Self { arrived: Default::default(), round: Default::default(), n }
+    }
+
+    fn wait(&self) {
+        use std::sync::atomic::Ordering::*;
+        let round = self.round.load(Acquire);
+        if self.arrived.fetch_add(1, AcqRel) + 1 == self.n {
+            self.arrived.store(0, Relaxed);
+            self.round.fetch_add(1, Release);
+        } else {
+            // Spinning a little, then letting the others have the core (one of them may be
+            // waiting for it).
+            let mut spins = 0u32;
+            while self.round.load(Acquire) == round {
+                if spins < 256 {
+                    spins += 1;
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+}
+
+/// A metal link as `solve_metal_links` works on it: packed with what solving it needs.
+#[derive(Clone, Copy, Default)]
+struct Tie {
+    /// Which link it is.
+    k: u32,
+    a: u32,
+    b: u32,
+    rest: f32,
+    made: f32,
+    /// The ends' inverse masses.
+    wa: f32,
+    wb: f32,
+    /// How hard it pulls back to its length (its stiffness and strength over both ends' mass).
+    pull: f32,
+    /// The strain past which it gives (less when hot).
+    give: f32,
+    ductility: f32,
 }
 
 /// Particles of the same flexible material this close (as a multiple of the diameter) are
@@ -55,6 +149,45 @@ const CATCH_UP: f32 = 0.004;
 /// Constraint passes over the links per substep, alternately forwards and backwards (string
 /// and fabric hang from walls and hold weights, so they need several to stay taut).
 const PASSES: usize = 6;
+/// Passes over metal's links each substep (in parallel, see `solve_metal_links`), and the size of
+/// the cells they are shared out by (world units: more than twice as far as a metal link can
+/// reach before it tears).
+const METAL_PASSES: usize = 30;
+const METAL_CELL: f32 = 4.0;
+/// A springy link material (rubber) starts softening at `SOFT_FROM` deg C, falling away
+/// steeply (as the square of how far it is to melting) to `SOFTEST` of its stiffness just
+/// below its melting point. (The links get several passes a substep, so only a steep fall
+/// makes it feel much softer.)
+const SOFT_FROM: f32 = 40.0;
+const SOFTEST: f32 = 0.03;
+/// Metal: how much of its stiffness and yield it keeps at its hottest (just below melting).
+const METAL_HOTTEST: f32 = 0.35;
+/// Metal links whose ends are this much (diameters) further apart than their length have torn
+/// apart, and torn metal ties back on to the same metal within `REJOIN_RANGE`.
+const METAL_GAP: f32 = 0.6;
+/// Metal ties to the same metal this far round each particle (diameters): its neighbours and
+/// the ring beyond, so it is stiff to bend as well as to stretch.
+const METAL_REACH: f32 = 2.2;
+const REJOIN_RANGE: f32 = 1.0;
+/// A gap opening in metal (as in a crush) doesn't tear a link if either end would be left with
+/// this few links or fewer (so crushed metal doesn't crumble into grains), unless its ends are
+/// `METAL_GAP_WIDE` (diameters) further apart than its length: then it has plainly parted.
+const KEEP_LINKS: u8 = 3;
+const METAL_GAP_WIDE: f32 = 2.0;
+/// Contact push (world units a substep, summed round a particle) past which metal counts as
+/// squeezed: drawn out, it flows on instead of tearing.
+const SQUEEZED: f32 = 0.01;
+/// A squashed metal link never gets shorter than this (diameters): about as close as contact
+/// lets its two particles sit.
+const METAL_SHORTEST: f32 = 0.95;
+
+/// How much of its cold strength a metal keeps at `temp`: all of it when cold, falling towards
+/// its melting point.
+fn metal_strength_at(m: Material, temp: f32) -> f32 {
+    let melt = m.props().melt.map_or(1500.0, |p| p.at);
+    let x = ((temp - 20.0) / (melt - 20.0)).clamp(0.0, 1.0);
+    ((1.0 - x) * (1.0 - x)).max(METAL_HOTTEST)
+}
 
 /// Whether a particle of `m` can be the other end of a link (anything solid, but not a liquid
 /// or a gas).
@@ -66,8 +199,15 @@ impl World {
     /// Tie the freshly added particles of flexible materials (from `first` on) to each other and
     /// to the solids they touch, by their materials' weaves.
     pub fn link_new(&mut self, first: usize) {
+        let these: Vec<usize> = (first..self.len()).collect();
+        self.link_these(&these);
+    }
+
+    /// Tie each of `these` (where it is a link material) to its neighbours, as `link_new` does
+    /// for new particles: for melted rubber setting again, say.
+    pub(crate) fn link_these(&mut self, these: &[usize]) {
         let n = self.len();
-        if (first..n).all(|i| self.mat[i].props().link.is_none()) {
+        if these.iter().all(|&i| self.mat[i].props().link.is_none()) {
             return;
         }
         let sp = self.space();
@@ -80,16 +220,20 @@ impl World {
         }
         let mut tied: std::collections::HashSet<(u32, u32)> = self.links.iter().map(|l| (l.a.min(l.b), l.a.max(l.b))).collect();
         let (r2, anchor2) = ((TIE_RANGE * DIAMETER).powi(2), (ANCHOR_RANGE * DIAMETER).powi(2));
-        for i in first..n {
+        for &i in these {
             let Some(kind) = self.mat[i].props().link else { continue };
             let mut near: Vec<(f32, usize)> = Vec::new();
+            // (Metal ties only to the same metal: painted against a wall, it doesn't stick to it.)
+            let metal = kind.plastic.is_some();
+            // (Metal ties to its next ring of neighbours too, which makes it stiff to bend.)
+            let own = if metal { (METAL_REACH * DIAMETER).powi(2) } else { r2 };
             self.grid.for_each_near(self.pos[i], |j| {
                 if j == i || j >= n {
                     return;
                 }
                 let d2 = sp.d(self.pos[j] - self.pos[i]).length_squared();
-                let reach = if self.mat[j] == self.mat[i] { r2 } else { anchor2 };
-                if d2 < reach && (self.mat[j] == self.mat[i] || holds(self.mat[j])) {
+                let reach = if self.mat[j] == self.mat[i] { own } else { anchor2 };
+                if d2 < reach && (self.mat[j] == self.mat[i] || (!metal && holds(self.mat[j]))) {
                     near.push((d2, j));
                 }
             });
@@ -119,7 +263,8 @@ impl World {
                 count[j] = count[j].saturating_add(1);
                 // (Never shorter than the particles' own width: contacts push them that far
                 // apart at once, which would read as a stretch and snap the link.)
-                self.links.push(Link { a: i as u32, b: j as u32, rest: d.length().max(DIAMETER) });
+                let rest = d.length().max(DIAMETER);
+                self.links.push(Link { a: i as u32, b: j as u32, rest, made: rest });
             }
         }
     }
@@ -135,11 +280,17 @@ impl World {
         }
         let sp = self.space();
         let mut snapped = false;
+        let mut torn_metal = Vec::new();
         let n_links = self.links.len();
+        // (Metal's links are solved apart, in parallel: `solve_metal_links`.)
+        let is_metal = |k: usize| self.mat[self.links[k].a as usize].props().link.is_some_and(|l| l.plastic.is_some());
+        let others: Vec<usize> = (0..n_links).filter(|&k| !is_metal(k)).collect();
+        let has_metal = others.len() < n_links;
         for pass in 0..PASSES {
-            for step in 0..n_links {
-                let k = if pass % 2 == 0 { step } else { n_links - 1 - step };
-                let Link { a, b, rest } = self.links[k];
+            let count = others.len();
+            for step in 0..count {
+                let k = others[if pass % 2 == 0 { step } else { count - 1 - step }];
+                let Link { a, b, rest, made } = self.links[k];
                 let (a, b) = (a as usize, b as usize);
                 let (ma, mb) = (self.mat[a], self.mat[b]);
                 let kind = ma.props().link.or(mb.props().link);
@@ -165,17 +316,36 @@ impl World {
                 if len < 1e-6 {
                     continue;
                 }
+                let _ = made;
                 if pass == 0 && len > rest * kind.snaps_at {
                     self.links[k].rest = -1.0;
                     snapped = true;
                     continue;
                 }
+                // Putty gives way to where it is held (never shorter than particles touch).
+                let rest = if pass == 0 && kind.creep > 0.0 && rest > 0.0 {
+                    let r = (rest + (len - rest) * kind.creep).max(0.9 * DIAMETER);
+                    self.links[k].rest = r;
+                    r
+                } else {
+                    rest
+                };
                 // String and fabric only hold against stretching: slack, a rope doesn't push.
                 // (Rubber pushes back too: that is its spring.)
                 if rest < 0.0 || (len < rest && kind.weave != Weave::Solid) {
                     continue;
                 }
-                let fix = d / len * ((len - rest) * kind.stiffness / (wa + wb));
+                // Rubber softens as it warms towards melting.
+                let warm = |m: Material, t: f32| {
+                    let melt = m.props().melt.map_or(f32::INFINITY, |p| p.at);
+                    if kind.weave != Weave::Solid || !melt.is_finite() {
+                        return 1.0;
+                    }
+                    let x = ((t - SOFT_FROM) / (melt - SOFT_FROM)).clamp(0.0, 1.0);
+                    ((1.0 - x) * (1.0 - x)).max(SOFTEST)
+                };
+                let k = kind.stiffness * warm(ma, self.temp[a]).min(warm(mb, self.temp[b]));
+                let fix = d / len * ((len - rest) * k / (wa + wb));
                 for (end, piece, w, sign) in [(a, pa, wa, 1.0f32), (b, pb, wb, -1.0)] {
                     match piece {
                         Some((s, e)) => {
@@ -189,6 +359,15 @@ impl World {
                 }
             }
         }
+        let (mut piece, mut squeeze) = (Vec::new(), Vec::new());
+        if has_metal {
+            // Which piece each metal particle is in before anything tears (torn bits only join
+            // back to their own piece).
+            piece = self.metal_pieces();
+            squeeze = self.squeeze();
+            torn_metal = self.solve_metal_links();
+            snapped |= !torn_metal.is_empty();
+        }
         if snapped {
             if self.sound.listening() {
                 let gone: Vec<(usize, usize)> = self.links.iter().filter(|l| l.rest < 0.0).map(|l| (l.a as usize, l.b as usize)).collect();
@@ -198,7 +377,271 @@ impl World {
             }
             self.links.retain(|l| l.rest >= 0.0);
         }
+        // Torn metal still pressed against the same metal ties straight back on (it flows).
+        if !torn_metal.is_empty() {
+            self.rejoin_metal(&torn_metal, &piece, &squeeze);
+        }
         self.hang_from_anchors();
+    }
+
+    /// Metal's links: `METAL_PASSES` passes a substep (metal is stiff, and a long beam needs its
+    /// corrections carried right along it), solved in parallel. Each link belongs to the cell
+    /// (`METAL_CELL` square) its first end is in; cells are coloured 3 by 3, so cells of a
+    /// colour are far enough apart that no two of their links share a particle (a metal link
+    /// never reaches far: it tears first), and each colour's cells run at once. In a looped
+    /// world whose cells don't divide by three, the cells along the join go last, one by one.
+    /// Gives past the yield, and tears (returns the ends of the links torn).
+    fn solve_metal_links(&mut self) -> Vec<usize> {
+        use rayon::prelude::*;
+        let sp = self.space();
+        let wrap = self.params.edges == crate::sim::Edges::Loop;
+        let (ncx, ncy) = ((self.width / METAL_CELL).ceil().max(1.0) as usize, (self.height / METAL_CELL).ceil().max(1.0) as usize);
+        // The cell each metal link belongs to (`seam`: the looped join's, solved last).
+        let seam = ncx * ncy;
+        let (mat, temp, pos) = (&self.mat, &self.temp, &self.pos);
+        let cell_of = |l: &Link| -> Option<usize> {
+            let kind = mat[l.a as usize].props().link?;
+            kind.plastic?;
+            if l.rest < 0.0 {
+                return None;
+            }
+            let p = pos[l.a as usize];
+            let cx = ((p.x / METAL_CELL).floor() as isize).clamp(0, ncx as isize - 1) as usize;
+            let cy = ((p.y / METAL_CELL).floor() as isize).clamp(0, ncy as isize - 1) as usize;
+            // (Looped: cells by the join whose colours don't carry on across it go last.)
+            let by_join = wrap && ((ncx % 3 != 0 && (cx >= ncx - 3 || cx < 3)) || (ncy % 3 != 0 && (cy >= ncy - 3 || cy < 3)));
+            Some(if by_join { seam } else { cy * ncx + cx })
+        };
+        let cell: Vec<Option<usize>> = self.links.par_iter().with_min_len(4096).map(cell_of).collect();
+        // The metal links, packed cell by cell (a counting sort), with what solving them needs.
+        let mut start = vec![0u32; seam + 2];
+        for c in cell.iter().flatten() {
+            start[c + 1] += 1;
+        }
+        for c in 0..=seam {
+            start[c + 1] += start[c];
+        }
+        let mut fill = start.clone();
+        let mut ties = vec![Tie::default(); start[seam + 1] as usize];
+        for (k, c) in cell.iter().enumerate() {
+            let Some(c) = *c else { continue };
+            let l = self.links[k];
+            let (a, b) = (l.a as usize, l.b as usize);
+            let kind = mat[a].props().link.unwrap();
+            let plastic = kind.plastic.unwrap();
+            let soft = metal_strength_at(mat[a], 0.5 * (temp[a] + temp[b]));
+            let (wa, wb) = (mat[a].props().inv_mass, mat[b].props().inv_mass);
+            ties[fill[c] as usize] = Tie {
+                k: k as u32,
+                a: l.a,
+                b: l.b,
+                rest: l.rest,
+                made: l.made,
+                wa,
+                wb,
+                pull: if wa + wb > 0.0 { kind.stiffness * soft / (wa + wb) } else { 0.0 },
+                give: plastic.yield_strain * soft,
+                ductility: plastic.ductility,
+            };
+            fill[c] += 1;
+        }
+        let colours: Vec<Vec<usize>> = (0..9)
+            .map(|k| (0..seam).filter(|&i| (i % ncx) % 3 == k % 3 && (i / ncx) % 3 == k / 3 && start[i + 1] > start[i]).collect())
+            .collect();
+        // Links at each particle (so a tear never strips a particle bare).
+        let mut count = vec![0u8; self.pos.len()];
+        for l in &self.links {
+            if l.rest >= 0.0 {
+                count[l.a as usize] = count[l.a as usize].saturating_add(1);
+                count[l.b as usize] = count[l.b as usize].saturating_add(1);
+            }
+        }
+        let count = crate::sim::SharedSlice::new(&mut count);
+        let pos = crate::sim::SharedSlice::new(&mut self.pos);
+        let shared = crate::sim::SharedSlice::new(&mut ties);
+        // One link: give, tear (on the first pass) and hold.
+        // SAFETY: links of different cells of one colour share no particle (see above), and
+        // each link is in one cell; the seam's run alone.
+        let solve = |t: usize, first: bool| unsafe {
+            let mut l = shared.get(t);
+            if l.rest < 0.0 {
+                return;
+            }
+            let (a, b) = (l.a as usize, l.b as usize);
+            let (pa, pb) = (pos.get(a), pos.get(b));
+            let d = sp.d(pb - pa);
+            let len = d.length();
+            if len < 1e-6 {
+                return;
+            }
+            if first {
+                // Drawn out past its ductility it tears (that is metal breaking), as long as
+                // neither end is left with no links at all (a neck parts; no grain is stripped
+                // bare); a gap opening (as in a crush) tears it only if both ends keep a few
+                // others, or once plainly wide.
+                let drawn = l.rest / l.made - 1.0 > l.ductility;
+                let gap = len > l.rest + METAL_GAP * DIAMETER;
+                let wide = len > l.rest + METAL_GAP_WIDE * DIAMETER;
+                let (ca, cb) = (count.get(a), count.get(b));
+                if wide || (drawn && ca > 1 && cb > 1) || (gap && ca > KEEP_LINKS && cb > KEEP_LINKS) {
+                    l.rest = -1.0;
+                    shared.set(t, l);
+                    count.set(a, ca - 1);
+                    count.set(b, cb - 1);
+                    return;
+                }
+                let strain = (len - l.rest) / l.rest;
+                if strain.abs() > l.give {
+                    l.rest = (l.rest + (len - l.rest) * (1.0 - l.give / strain.abs())).max(METAL_SHORTEST * DIAMETER);
+                    shared.set(t, l);
+                }
+            }
+            let fix = d * ((len - l.rest) / len * l.pull);
+            pos.set(a, pa + fix * l.wa);
+            pos.set(b, pb - fix * l.wb);
+        };
+        let run = |c: usize, pass: usize| {
+            let (s, e) = (start[c] as usize, start[c + 1] as usize);
+            if pass % 2 == 0 {
+                (s..e).for_each(|t| solve(t, pass == 0));
+            } else {
+                (s..e).rev().for_each(|t| solve(t, pass == 0));
+            }
+        };
+        if ties.len() < METAL_SPREAD {
+            for pass in 0..METAL_PASSES {
+                for colour in &colours {
+                    colour.iter().for_each(|&c| run(c, pass));
+                }
+                run(seam, pass);
+            }
+        } else {
+            // Every thread works through all the passes together, each taking its share of a
+            // colour's cells and waiting for the others before the next colour (handing each
+            // colour of each pass out afresh costs more than solving it, for a few pieces).
+            let pool = metal_pool();
+            let barrier = SpinBarrier::new(pool.current_num_threads());
+            pool.broadcast(|ctx| {
+                let (me, all) = (ctx.index(), ctx.num_threads());
+                for pass in 0..METAL_PASSES {
+                    for colour in &colours {
+                        colour.iter().skip(me).step_by(all).for_each(|&c| run(c, pass));
+                        barrier.wait();
+                    }
+                    if me == 0 {
+                        run(seam, pass);
+                    }
+                    barrier.wait();
+                }
+            });
+        }
+        // What gave and what tore, back to the links.
+        let mut torn = Vec::new();
+        for t in &ties {
+            self.links[t.k as usize].rest = t.rest;
+            if t.rest < 0.0 {
+                torn.extend([t.a as usize, t.b as usize]);
+            }
+        }
+        torn
+    }
+
+    /// Tie each of `ends` (metal) to the same metal it is now pressed against (within
+    /// `REJOIN_RANGE`), at the length it is now.
+    /// How hard each particle is being squeezed by its neighbours this substep (the contact
+    /// pushes on it): metal squeezed hard flows on without tearing, as in forging, and joins up
+    /// again where it is pressed together.
+    fn squeeze(&self) -> Vec<f32> {
+        let n = self.pos.len();
+        let mut squeeze = vec![0.0f32; n];
+        if self.neighbor_count.len() == n && self.pair_push.len() == n * crate::sim::MAX_NEIGHBORS {
+            for i in 0..n {
+                for s in 0..self.neighbor_count[i] as usize {
+                    let push = self.pair_push[i * crate::sim::MAX_NEIGHBORS + s];
+                    if push > 0.0 {
+                        let j = self.neighbors[i * crate::sim::MAX_NEIGHBORS + s] as usize;
+                        squeeze[i] += push;
+                        if j < n {
+                            squeeze[j] += push;
+                        }
+                    }
+                }
+            }
+        }
+        squeeze
+    }
+
+    /// Which piece (joined by links) each particle is in, as a label (its own index if alone).
+    /// For the Stress view: every metal link between nearest neighbours as (a, b, load), the
+    /// load as a share of what bends it for good (+ stretched, - squashed), or, if more, of how
+    /// far it can be drawn out before it tears.
+    pub fn metal_link_loads(&self) -> impl Iterator<Item = (usize, usize, f32)> + '_ {
+        let sp = self.space();
+        self.links.iter().filter_map(move |l| {
+            let (a, b) = (l.a as usize, l.b as usize);
+            let plastic = self.mat.get(a)?.props().link?.plastic?;
+            if l.rest < 0.0 || l.made > 1.2 * DIAMETER || b >= self.pos.len() {
+                return None;
+            }
+            let len = sp.d(self.pos[b] - self.pos[a]).length();
+            let give = plastic.yield_strain * metal_strength_at(self.mat[a], 0.5 * (self.temp[a] + self.temp[b]));
+            let bend = (len - l.rest) / l.rest / give.max(1e-6);
+            let drawn = (l.rest / l.made - 1.0) / plastic.ductility.max(1e-6);
+            Some((a, b, if drawn > bend.abs() { drawn } else { bend }))
+        })
+    }
+
+    pub(crate) fn metal_pieces(&self) -> Vec<u32> {
+        let n = self.len();
+        let mut parent: Vec<u32> = (0..n as u32).collect();
+        fn find(p: &mut [u32], i: u32) -> u32 {
+            let mut r = i;
+            while p[r as usize] != r {
+                p[r as usize] = p[p[r as usize] as usize];
+                r = p[r as usize];
+            }
+            r
+        }
+        for l in &self.links {
+            let (ra, rb) = (find(&mut parent, l.a), find(&mut parent, l.b));
+            if ra != rb {
+                parent[ra as usize] = rb;
+            }
+        }
+        (0..n as u32).map(|i| find(&mut parent, i)).collect()
+    }
+
+    fn rejoin_metal(&mut self, ends: &[usize], piece: &[u32], squeeze: &[f32]) {
+        let sp = self.space();
+        let r2 = (REJOIN_RANGE * DIAMETER).powi(2);
+        let n = self.len();
+        let mut tied: std::collections::HashSet<(u32, u32)> = self.links.iter().map(|l| (l.a.min(l.b), l.a.max(l.b))).collect();
+        // Only to its own piece, as it was before this substep's tearing (so two pieces pressed
+        // together don't fuse, and a bit torn right off still joins back).
+        let kin = |i: usize, j: usize| piece.get(i).is_some_and(|p| piece.get(j) == Some(p));
+        let mut new = Vec::new();
+        for &i in ends {
+            if self.neighbor_count.len() != n {
+                break;
+            }
+            // (Only metal pressed together joins up: pulled apart, it stays torn.)
+            if squeeze.get(i).copied().unwrap_or(0.0) < SQUEEZED {
+                continue;
+            }
+            let list = &self.neighbors[i * crate::sim::MAX_NEIGHBORS..i * crate::sim::MAX_NEIGHBORS + self.neighbor_count[i] as usize];
+            for &j in list {
+                let j = j as usize;
+                if j >= n || self.mat[j] != self.mat[i] {
+                    continue;
+                }
+                let d2 = sp.d(self.pos[j] - self.pos[i]).length_squared();
+                if d2 < r2 && kin(i, j) && tied.insert((i.min(j) as u32, i.max(j) as u32)) {
+                    let rest = d2.sqrt().max(METAL_SHORTEST * DIAMETER);
+                    new.push(Link { a: i as u32, b: j as u32, rest, made: rest });
+                }
+            }
+        }
+        self.links.extend(new);
     }
 
     /// Whatever hangs from something fixed (a rope tied to a wall, and the weight tied to the

@@ -11,7 +11,9 @@ frozen form.
 cargo run --release
 ```
 
-The sidebar on the left has clickable buttons for everything: the material palette, tools (heat, freeze, erase, fling, drag, wind, blast), brush shape and size, undo/redo, play/pause/step, reset/clear, quality, view mode and the test scenes. Each mouse button has its own tool, as in Powder Toy: click a material or tool with the left, right or middle button to put it on that button. Their outlines and the line at the top show which is which (left red, right blue, middle green; by default sand, erase and fling). Every button also has a key (keys set the left button's tool):
+**The screen.** The top bar has play/pause and step, the time-scale slider, undo/redo, reset and clear, a search box, the views (1-6) and, at the right, the world and sound settings (the gear) and the test scenes. Down the left is a rail of icons, one per category: Earth, Water, Metal, Fire, Soft and Build, and below them the tools, always showing: heat, freeze, erase, fling, drag, wind, blast and the mic (hover one for its name and key; click it with any mouse button to put it on that button). Click an icon to open its panel of substances; picking a substance with more than one state (water: water, ice, steam; iron: iron, molten iron, rust) shows its states to pick from. The panel stays open while you paint, so you can try several; Esc or its icon closes it. Or press `/` and type a name: "steam", "cop", "erase" (Enter puts the first match on the left button). The bottom bar shows what each mouse button holds, the brush shape and size, and the frame rate; a small card in the corner of the world shows what is under the cursor.
+
+Each mouse button has its own tool, as in Powder Toy: click a material or tool with the left, right or middle button to put it on that button (left red, right blue, middle green; by default sand, erase and fling). Tools also have keys (which set the left button's tool):
 
 | Input | Action |
 |---|---|
@@ -20,41 +22,45 @@ The sidebar on the left has clickable buttons for everything: the material palet
 | Ctrl + drag | Rectangle from where you pressed to where you let go |
 | Tab | Brush shape: circle / square / triangle |
 | Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo the last stroke, scene load or clear (this also rewinds the simulation since) |
-| 1-9 | Paint sand / water / wall / ice / steam / lava / stone / glass / molten glass (wood, oil, fire, smoke and ash from the palette) |
-| H / F / E / G / D | Heat / freeze / erase / fling / drag tool (drag carries whatever is in the brush and holds it up) |
+| `/` | Search materials and tools by name; Esc closes it (or whatever is open) |
+| H / F / E / G / D | Heat / freeze / erase / fling / drag tool (drag carries whatever is in the brush and holds it up; metal it bends instead) |
 | W / B | Wind tool (blows air along your stroke, and keeps blowing that way while held still) / blast tool (a burst of pressure on each click, which spreads out as a blast wave) |
-| M | Mic tool: click to place the microphone (click or drag again to move it) and hear the world |
+| M | Mic tool: click to place the microphone and hear the world (click elsewhere or drag to move it, click on it to take it away) |
 | Mouse wheel | Brush size |
 | Up / Down | Substeps (quality vs speed) |
 | Space | Pause (`.` steps one frame while paused) |
 | R / C | Reset the current scene / clear |
-| V | Toggle smooth rendering / plain squares |
-| T | Heat view (everything coloured by temperature) |
-| S | Stress view (every bond in ice, stone and glass: red = tension, blue = compression, brighter = nearer breaking) |
-| A | Air view (pressure tinted red above the open air's and blue below, and the wind as streaks, longer and brighter where it is faster) |
+| 1 | Look: the normal view |
+| 2 | Grid: every particle as a plain square |
+| 3 | Heat: everything coloured by temperature |
+| 4 | Stress: every bond in ice, stone and glass, and every link in metal (red = tension, blue = compression, brighter = nearer breaking; for metal, nearer bending for good or tearing) |
+| 5 | Air: pressure tinted red above the open air's and blue below, and the wind as streaks, longer and brighter where it is faster |
+| 6 | Sound: every sound spreads out as a ring at the speed of sound, bending round solids and fading through them (cyan for knocks and cracks, orange for blasts) |
+| F3 | Stats (timings and counts over the world) |
 
-**World options** (the WORLD section of the sidebar):
+**World options** (the gear at the top right):
 - **Edges:** *Walls* (a solid box, as before), *No edge* (no border: whatever leaves the world is gone, and the air is open all round) or *Loop* (the world wraps round: leave one side and come back on the other). Air, wind, pressure waves and heat all carry on across the join, and solid pieces cross it in one piece.
 - **Gravity:** *Gravity* (down), *Floating* (none: things stay where they are put and drift) or *Radial* (everything falls towards the middle, like a little planet). Hot air, steam and smoke rise against whichever way gravity pulls.
 - **Pump power:** how hard Pump and Vacuum blocks work, from a tenth to ten times the usual (both the pressure they reach and how fast they get there).
+- **Quality:** substeps per frame (more is steadier, slower).
 - **Sound:** on or off, the volume, and a level meter (see Sound below).
-- **Time:** how fast the world runs, from 0.05× (slow motion) to 2×. Below 1× each frame takes a smaller step, so slow motion is the same physics in finer steps, not a stutter; above 1× extra steps run each frame.
+- **Time:** how fast the world runs, from 0.05× (slow motion) to 2×. The physics always takes the same size of step, so slow motion is exactly the same physics: below 1× steps just come less often and the drawing slides smoothly between them; above 1× extra steps run each frame.
 
 Start with `--loop` or `--void` edges, or `--radial` or `--floating` gravity, too.
 
-Start in a test scene with `--scene smash|steam|beam|snow|stone|glass|erosion|fire|wood|wind|pressure|workshop|foundry` (add `--air` to start in the Air view).
-
-**Palette.** The materials are in six tabs: Powder, Liquid, Gas, Solid, Metal and Special. A tab with a material on one of the mouse buttons is marked.
+Start in a test scene with `--scene smash|steam|beam|snow|stone|glass|erosion|fire|wood|wind|pressure|workshop|foundry|machines` (add `--air` to start in the Air view).
 
 **String, fabric and rubber** (`src/soft.rs`). These are tied together by links rather than set solid. String ties each bit to at most two others, so it hangs as a rope or chain; fabric ties in a woven pattern, so it drapes and folds; rubber is tied every way, so it squashes and bounces back. String and fabric only pull (they go slack instead of pushing). Every link snaps if stretched too far, so a hard enough jerk breaks a rope. Tied to a wall, string and fabric hang from it, and a solid piece tied to a hanging rope hangs from the rope. They burn and melt like anything else.
 
-**Metals.** Iron, steel, copper, tin and bronze are heavy solids that bend instead of cracking. Each particle is held both by its piece's rigid shape and by its own small cluster (itself and what it is bonded to), so a metal piece can flex; strained past its yield, a bond takes on its new length and the piece keeps the dent or the bend. A knock dents it, a weight landing on a beam bends it, a bar dropped across a post folds over it, and the Drag tool bends metal instead of carrying it whole: grab the middle of a bar and pull. Copper and tin bend most, steel least. Hot metal is softer: as it nears its melting point it holds its rigid shape less and yields sooner, so red-hot steel sags under its own weight and is easy to bend. Metal tears only once it has been bent further than it can take (copper and tin take a lot, iron and bronze less) or is wrenched apart. The brushed texture is stamped per particle and turns with the piece, following a bend. Copper conducts heat fastest. Each melts into its molten form (glowing, glossy) and casts again when it cools. Molten copper and molten tin that meet make bronze; molten iron with ash (carbon) makes steel. Iron left in water slowly rusts into a red-brown powder.
+**Metals.** Iron, steel, copper, tin and bronze are heavy pieces held together by stiff links between neighbouring particles, so they bend and dent instead of cracking. A link pushed or pulled past the metal's yield takes on its new length and keeps it: a knock leaves a dent, a weight landing on a bar or a drag with the Drag tool (which pulls on the part under the brush) bends it, and it stays bent. Hot metal yields much sooner, so a red-hot bar sags under its own weight. Pulled further than it can stretch (copper and tin furthest, bronze and iron least), metal necks and tears, and a link tears wherever a gap opens up, so metal never holds across empty space. Crushed, it squashes and bulges out at the sides rather than bursting into bits. Two pieces pressed together stay two pieces; only a piece's own torn edges join back where they are squeezed together. Copper conducts heat fastest. Each melts into its molten form (glowing, glossy) and casts again when it cools. Molten copper and molten tin that meet make bronze; molten iron with ash (carbon) makes steel. Iron left in water slowly rusts into a red-brown powder.
+
+**Rubber** softens as it warms and above 220 °C slumps into a thick, sticky goo (melted rubber): still holding together, it sags and spreads slowly and pulls out into strands, and it sets back into springy rubber as it cools. Hotter still, it burns with thick smoke.
 
 **Wax** melts at about 62 °C into a liquid that floats on water, and sets again as it cools.
 
 **Surface tension.** Liquids pull on each other where they meet (water, lava, molten glass and molten metal most strongly; oil not at all), so drops round up, thin streams bead into droplets and small puddles hold together instead of spreading to a film.
 
-**Sound** (`src/sound.rs`, `src/audio.rs`). Place a microphone with the Mic tool and the world comes out of your speakers. Things make sound where they happen: impacts by what hit (a thud for stone, sand and wood, a clang for metal, a tink for glass and ice, a splash for liquids), bonds cracking and ropes snapping, blasts and explosives, fire crackling, liquids boiling and pumps humming. The sound travels to the mic over a grid of its own (the air's cells) as waves at the simulation's speed of sound, the same as the visible blast waves: far things arrive late and quiet, solids reflect sound and muffle what goes through them, it leaks through gaps and rings round sealed spaces, and the mic hears in stereo by the way the sound arrives. What reaches the mic drives a synthesizer (noise through resonators tuned to each material, then a soft limiter, so nothing clips). Slow motion slows the sound and lowers its pitch, as does a heavy scene that slows the game down; pausing fades it out. With no mic placed none of this runs. Start with a mic in place with `--mic x,y` (world units).
+**Sound** (`src/sound.rs`, `src/audio.rs`). Place a microphone with the Mic tool and the world comes out of your speakers, in two parts. The first is real: the mic's two ears sit in the simulated air and record its pressure every pressure step, so blasts, a pump working, things landing and anything else that pushes the air are heard as the air actually carried them, as booms and rumbles, with their real delay, echoes and muffling (steady pressure is no sound; a mic hears changes, and a little overdrive brings the deepest rumble up into hearing). Every hard knock pushes the air with a puff sized by how hard it was, mic or no mic, so a block landing puffs the air around it. The second part is synthesized, because the air grid is far too coarse to carry audible pitches: a solid piece that hits something rings once as the thing would (a metal bar a long ding, glass a short tink, stone a dull thud, wood a knock, rubber a soft thump; lower for a bigger piece, louder for a harder hit), and doesn't strike again while it only settles or grinds. Its sound travels to the mic along the shortest way round whatever is in the way (muffled through solids) at the speed of sound, arriving late and quiet from far off and panned by the direction it comes from, and the more enclosed the mic, the more it echoes. Cracking, the fizz of a burning fuse and the boom of a charge going off, sand pouring, water sloshing, rope and cloth rustling, boiling, fire and pumps all sound too. A limiter keeps even a barrage of explosions loud but clean. Slow motion slows the sound and lowers its pitch; pausing fades it out. Start with a mic in place with `--mic x,y` (world units).
 
 The Workshop scene has a weight on a rope, a fabric banner, a rubber ball, steel and copper beams struck by stones and a copper bar over lava. The Foundry scene has pools of molten copper and tin, molten iron and ash, molten wax and iron in water.
 
@@ -62,15 +68,15 @@ The Workshop scene has a weight on a rope, a fabric banner, a rubber ball, steel
 
 **Air.** There is air everywhere (`src/air.rs`): a coarse, always-on grid fluid over the whole world, two units to a cell. Particles and air push each other. Wherever particles fill a cell, that cell is an obstacle moving at their average speed, so a falling block shoves the air out of its way and draws it in behind, and the air flows around piles and walls. In return the air drags particles towards its own speed, each material by how much the wind catches it: smoke, steam and sparks go where the air goes, ash and snow drift, sand only moves in a strong wind, and water and rock hardly notice. Inside a solid piece the air moves with the piece, so only its surface feels the wind, and a block of ice isn't blown about like snow. A wind strong enough to matter keeps grains from falling asleep, so it can pick them up. Fire's heat lifts the air into a rising column that carries smoke and sparks, and the wind carries the flames in turn (the fine flame grid follows the coarse air where it holds heat, flame or smoke), so they lean in a breeze. When nothing moves and nothing is hot the air is skipped, so a scene at rest costs nothing extra.
 
-**Pressure.** The air also holds pressure (`src/air.rs`), which travels as waves at a slowed speed of sound. A blast sends a front outward that bounces off walls; a sealed space keeps its pressure, or its vacuum, for as long as it stays sealed, and air rushes out of (or into) any hole until it evens out. Out in the open, pressure soon spreads away. Pressure pushes on surfaces, so a wall with high pressure on one side is pushed across and cracks: a glass box with a **Pump** (a fixed block that pumps air in) sealed inside bursts, one with a **Vacuum** (which sucks air out) caves in. Gas made inside things pushes outward: water boiling in a sealed jar builds pressure until the jar bursts, and explosives give off a burst of gas. **Gunpowder** carries its own oxygen and burns through a pile (or along a trail laid as a fuse) in a fast rush from where it was lit, throwing what lies on it. **TNT** is a solid charge that goes off all at once when heated or hit by a strong enough blast, which also sets off TNT nearby. The Pressure scene has one of each to try. The pressure under the cursor shows at the bottom of the sidebar.
+**Clone and Void** (`src/machines.rs`). Two more fixed blocks under Build. A **Clone** makes particles into the open space beside it, a steady stream from its surface; a **Void** removes the particles that touch it. In the Build panel, Clone has a **Makes** list and Void an **Eats** list: click **+** to open a grid of every material and tick what you want (several make a mix), and click a material on the list to take it off. Void's list starts as **All** (everything that moves); walls, pumps and the blocks themselves are never eaten. Each block keeps the list it was painted with, so a water clone and a sand clone can sit side by side; hover one to see its list. The Machines scene has both.
+
+**Pressure.** The air also holds pressure (`src/air.rs`), which travels as waves at a slowed speed of sound. A blast sends a front outward that bounces off walls; a sealed space keeps its pressure, or its vacuum, for as long as it stays sealed, and air rushes out of (or into) any hole until it evens out. Out in the open, pressure soon spreads away. Pressure pushes on surfaces, so a wall with high pressure on one side is pushed across and cracks: a glass box with a **Pump** (a fixed block that pumps air in) sealed inside bursts, one with a **Vacuum** (which sucks air out) caves in. Gas made inside things pushes outward: water boiling in a sealed jar builds pressure until the jar bursts, and explosives give off a burst of gas. **Gunpowder** carries its own oxygen and burns through a pile (or along a trail laid as a fuse) in a fast rush from where it was lit, throwing what lies on it. **TNT** is a solid charge that goes off all at once when heated or hit by a strong enough blast, which also sets off TNT nearby. The Pressure scene has one of each to try. The pressure under the cursor shows in the hover card.
 
 **Wood grain.** Wood has a grain along its longest axis when placed (a plank's runs its length). Bonds along the grain are strong fibres and bonds across it are weak and also give way when the layers slide past each other, so wood splits lengthwise and splinters instead of cracking into chunks like stone. The grain is drawn as streaks that turn with the wood.
 
 **Erosion.** Water flowing past stone wears it, by how fast it moves (still water does nothing). Worn surface stone breaks off as rubble, and rubble tumbling in the flow wears into sand that the water carries away, so a stream slowly carves channels and undercuts rock until it falls.
 
-The bottom of the sidebar shows FPS, the particle count, and the material and temperature under
-the cursor. F3 (or Show stats) adds timings and per-material counts over the world. `--no-ui`
-hides the sidebar.
+The bottom bar shows FPS and the particle count, and the hover card the material, temperature and air pressure under the cursor. F3 (or Stats in the settings) adds timings and per-material counts over the world. `--no-ui` hides the UI.
 
 ## How it works
 
@@ -143,6 +149,7 @@ cargo run --release -- --thermal    # freezing, ice/stone/glass drops, floating,
 cargo test --release                # material table: phase changes, viscosity curves, strengths
 cargo run --release -- --snapshot   # renders the demo to target/snapshots/*.png (plain squares)
 cargo run --release -- --shot target/shot.png 240   # runs the game for 240 frames, saves a screenshot
+cargo run --release -- --wav target/sound.wav 6 --scene workshop --mic 160,120   # records what a mic hears to a WAV (--ignite x,y lights a spot after a second; --air-only keeps just the real air)
 ```
 
 Environment variables override parameters for experiments: `P_SUB`, `P_ITERS`, `P_SOFT`, `P_VISC`, `P_WET`, `P_FRIC`, `P_SLEEP`, `P_DELAY`, `P_COUNTS`, `P_ONLY`, `P_TRACE`.
@@ -160,6 +167,6 @@ Environment variables override parameters for experiments: `P_SUB`, `P_ITERS`, `
 - Stone is much stronger squeezed than stretched, so a blast tends to throw a stone wall whole rather than shatter it. Thin glass can't span much under its own weight.
 - Surface tension is cohesion only (liquid pulling on liquid), with no curvature term, which made still pools churn. A long thin strip of water beads up into a row of droplets, as it should.
 - Ropes and fabric don't catch the wind (a rope swinging a weight would otherwise drag the air along with it and flail itself to pieces).
-- Cold metal is a little springy (it flexes slightly under a hard knock before springing back), since its stiffness comes from how many solver passes run rather than a real elastic modulus.
+- A heavy weight resting on a metal bar bends it deep but seldom tears it through: metal tears when it is pulled apart. Metal is solved many times a substep to stay stiff, so a great deal of it costs more than other solids.
 - Only two alloys: bronze (copper + tin) and steel (iron + ash). There is no zinc, so no brass.
-- Sound isn't a real waveform: the sound grid is as coarse as the air's, so it carries how loud each kind of sound is (thud, clang, tink, hiss) and the synthesizer makes the tone. One microphone at a time.
+- Only the low end of the sound is real pressure: the air grid (two units a cell, sound at 150 units/s) carries nothing above about 37 Hz, so the pitched ringing of things struck is synthesized, travelling by a worked-out path rather than as a wave, with echo from how enclosed the mic is. One microphone at a time.

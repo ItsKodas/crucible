@@ -452,17 +452,25 @@ void main() {
         a *= 0.93;
     } else if (kind < 5.5) {
         col *= 0.74 + 0.5 * grain;
-    } else {
+    } else if (kind < 6.5) {
         float n = vnoise(vec2(wp.x * 0.4 + time * 0.6, wp.y * 0.4));
         col *= 0.9 + 0.2 * n;
         col += vec3(0.35) * pow(max(lit, 0.0), 3.0) * edge;
+    } else {
+        // Clone (7) / void (8): metal with a moving hatch of its colour, flowing out of a clone
+        // and into a void (like the pumps).
+        float dir = kind < 7.5 ? 1.0 : -1.0;
+        float hatch = smoothstep(0.35, 0.5, abs(fract((wp.x + wp.y) * 0.25 - dir * time * 1.5) - 0.5));
+        float inner = smoothstep(T + 0.1, T + 0.4, k);
+        col = mix(vec3(0.42, 0.44, 0.48), base, inner * (0.55 + 0.45 * hatch));
+        col *= 1.0 + 0.4 * lit * edge;
     }
     gl_FragColor = vec4(min(col, vec3(1.0)), a);
 }
 "#;
 
 /// The materials drawn by `GENERIC_FRAG`: (material, look, blob size).
-const GENERIC: [(Material, f32, f32); 16] = [
+const GENERIC: [(Material, f32, f32); 19] = [
     (Material::String, 3.0, 1.8),
     (Material::Fabric, 2.0, 2.6),
     (Material::Rubber, 1.0, 3.0),
@@ -479,6 +487,9 @@ const GENERIC: [(Material, f32, f32); 16] = [
     (Material::MoltenTin, 6.0, 2.8),
     (Material::MoltenBronze, 6.0, 2.8),
     (Material::Rust, 5.0, 2.6),
+    (Material::MoltenRubber, 1.0, 2.9),
+    (Material::Clone, 7.0, 3.0),
+    (Material::Void, 8.0, 3.0),
 ];
 
 /// Gunpowder, TNT and the pumps. Sixth field: red = gunpowder, green = TNT, blue = pump or
@@ -515,11 +526,10 @@ void main() {
         col = vec3(0.16, 0.155, 0.15) * mix(0.7, 1.45, grain);
         col *= 1.0 + 0.25 * lit(grad(0)) * edge;
     } else if (f.g >= f.b) {
-        // TNT: a red block with a pale bevel and a darker band of wrapping.
-        float n = vnoise(wp * 1.5) * 0.15;
-        col = vec3(0.72, 0.13, 0.10) * (0.92 + n);
-        float band = smoothstep(0.42, 0.5, abs(fract(wp.y * 0.18) - 0.5));
-        col = mix(col, vec3(0.86, 0.80, 0.62), band * 0.35);
+        // TNT: a red block with a pale bevel, its grain stamped per particle (it moves with it).
+        vec4 d = texture2D(Detail, uv);
+        float grain = d.a > 0.02 ? clamp(d.r / d.a, 0.0, 1.0) : 0.5;
+        col = vec3(0.72, 0.13, 0.10) * mix(0.82, 1.1, grain);
         col *= 1.0 + 0.45 * lit(grad(1)) * edge;
     } else {
         // Pump / vacuum: metal with a moving hatch, red flowing out or blue flowing in.
@@ -638,6 +648,8 @@ pub enum Style {
     Stress,
     /// The normal look with the wind drawn over it as streaks (see air.rs).
     Air,
+    /// The normal look, dimmed, with sound spreading out over it as rings (see sound.rs).
+    Sound,
 }
 
 pub struct Renderer {
@@ -911,6 +923,10 @@ impl Renderer {
                 self.draw_smooth(world, ox, oy, scale);
                 draw_wind(world, ox, oy, scale);
             }
+            Style::Sound => {
+                self.draw_smooth(world, ox, oy, scale);
+                draw_sound(world, ox, oy, scale);
+            }
         }
     }
 
@@ -1129,25 +1145,7 @@ impl Renderer {
         let ds = DETAIL_SIZE * DIAMETER;
         // Wood stamps long streaks along its grain instead, so the grain shows and turns with it.
         let grain = if world.mat.contains(&Material::Wood) { world.grain_dirs() } else { Vec::new() };
-        // Metal stamps short brushed streaks, turned as its piece has turned (and bent).
-        let metal = |m: Material| matches!(m, Material::Iron | Material::Steel | Material::Copper | Material::Tin | Material::Bronze);
-        let turns = if world.mat.iter().any(|&m| metal(m)) { world.turns() } else { Vec::new() };
         for i in 0..world.len() {
-            if metal(world.mat[i]) {
-                let p = world.pos[i];
-                let t = world.tint[i];
-                let angle = turns.get(i).copied().unwrap_or(0.0);
-                let (gw, gh) = (ds * 2.6, ds * 0.8);
-                let (at, n) = images(vec2(p.x, p.y), gw * 0.5);
-                for q in &at[..n] {
-                    draw_texture_ex(&self.grain, q.x - gw * 0.5, q.y - gh * 0.5, Color::new(1.0, 0.15 + 0.85 * t, 1.0, 1.0), DrawTextureParams {
-                        dest_size: Some(vec2(gw, gh)),
-                        rotation: angle,
-                        ..Default::default()
-                    });
-                }
-                continue;
-            }
             if world.mat[i] == Material::Wood {
                 let p = world.pos[i];
                 let t = world.tint[i];
@@ -1165,7 +1163,7 @@ impl Renderer {
                 continue;
             }
             let sandy = world.mat[i] == Material::Glass && world.wear(i) > 0.0;
-            if !matches!(world.mat[i], Material::Sand | Material::Stone | Material::Ash | Material::Gunpowder | Material::Rust | Material::Fabric | Material::Wax) && !snow[i] && !sandy {
+            if !matches!(world.mat[i], Material::Sand | Material::Stone | Material::Ash | Material::Gunpowder | Material::Tnt | Material::Rust | Material::Fabric | Material::Wax | Material::Iron | Material::Steel | Material::Copper | Material::Tin | Material::Bronze) && !snow[i] && !sandy {
                 continue;
             }
             let p = world.pos[i];
@@ -1229,7 +1227,7 @@ impl Renderer {
             gl_use_default_material();
             set_default_camera();
             let [mut r, mut g, mut b] = crate::scene::color(m, 0.5, 0.0, m.spawn_temp());
-            if kind > 5.5 {
+            if (5.5..6.5).contains(&kind) {
                 // Molten metal: towards a white-hot orange, by how hot it melts (tin, melting
                 // at a low heat, stays silvery).
                 let t = glow(m.spawn_temp()).sqrt();
@@ -1303,11 +1301,33 @@ fn draw_cracks(world: &World, ox: f32, oy: f32, scale: f32) {
     }
 }
 
-/// Every ice bond as a line: red for tension, blue for compression, brighter and thicker as
-/// it nears its breaking load.
+/// Sound spreading out: the world dimmed, and every air cell its sound has reached right now
+/// lit, cyan for knocks and cracks and orange for blasts, brighter for louder.
+fn draw_sound(world: &World, ox: f32, oy: f32, scale: f32) {
+    draw_rectangle(ox, oy, world.width * scale, world.height * scale, Color::new(0.0, 0.0, 0.0, 0.55));
+    let (field, boom, nx, ny) = world.sound.wave_field();
+    if field.iter().all(|&v| v < 0.005) {
+        return;
+    }
+    // One texel per air cell, drawn stretched over the world with smoothing, so the rings are
+    // soft lines rather than squares.
+    let mut rgba = vec![0u8; nx * ny * 4];
+    for i in 0..nx * ny {
+        let a = (field[i].sqrt() * 0.9).min(0.85);
+        let (r, g, b) = if boom[i] { (255, 160, 70) } else { (110, 225, 255) };
+        rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, (a * 255.0) as u8]);
+    }
+    let tex = Texture2D::from_rgba8(nx as u16, ny as u16, &rgba);
+    tex.set_filter(FilterMode::Linear);
+    draw_texture_ex(&tex, ox, oy, WHITE, DrawTextureParams { dest_size: Some(vec2(nx as f32 * crate::air::CELL * scale, ny as f32 * crate::air::CELL * scale)), ..Default::default() });
+}
+
+/// Every bond of a rigid solid (and every metal link between neighbours) as a line: red for
+/// tension, blue for compression, brighter and thicker as it nears breaking (metal: as it
+/// nears bending for good, or tearing).
 fn draw_stress(world: &World, ox: f32, oy: f32, scale: f32) {
     draw_rectangle(ox, oy, world.width * scale, world.height * scale, Color::new(0.0, 0.0, 0.0, 0.65));
-    for (a, b, load) in world.bond_loads() {
+    for (a, b, load) in world.bond_loads().chain(world.metal_link_loads()) {
         // sqrt so that moderate loads already show clearly.
         let k = load.abs().min(1.0).sqrt();
         let (r, g, bl) = if load >= 0.0 { (1.0, 0.25 + 0.5 * (1.0 - k), 0.2) } else { (0.25, 0.55 + 0.3 * (1.0 - k), 1.0) };

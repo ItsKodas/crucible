@@ -233,6 +233,28 @@ pub fn foundry(w: &mut World) {
     }
 }
 
+/// Clone and void blocks: on the left a water clone and a sand clone pour onto a void that
+/// eats only water (the sand piles up); on the right a clone making water and oil pours into a
+/// void that eats everything.
+pub fn machines(w: &mut World) {
+    use crate::machines::{ALL, bit};
+    w.clear();
+    let floor = WORLD_H;
+    let (makes, eats) = (w.makes, w.eats);
+    w.eats = bit(Material::Water);
+    w.fill_rect(Vec2::new(30.0, floor - 6.0), Vec2::new(170.0, floor), Material::Void);
+    w.eats = ALL;
+    w.fill_rect(Vec2::new(200.0, floor - 6.0), Vec2::new(300.0, floor), Material::Void);
+    w.fill_rect(Vec2::new(196.0, floor - 40.0), Vec2::new(200.0, floor), Material::Wall);
+    w.makes = bit(Material::Water);
+    w.fill_rect(Vec2::new(60.0, 30.0), Vec2::new(68.0, 36.0), Material::Clone);
+    w.makes = bit(Material::Sand);
+    w.fill_rect(Vec2::new(120.0, 30.0), Vec2::new(128.0, 36.0), Material::Clone);
+    w.makes = bit(Material::Water) | bit(Material::Oil);
+    w.fill_rect(Vec2::new(246.0, 30.0), Vec2::new(254.0, 36.0), Material::Clone);
+    (w.makes, w.eats) = (makes, eats);
+}
+
 /// A long ice bar resting on two stone pillars, with a block of sand about to drop onto it.
 pub fn ice_beam(w: &mut World) {
     w.clear();
@@ -372,6 +394,9 @@ pub fn color(m: Material, tint: f32, speed: f32, temp: f32) -> [f32; 3] {
         // Machines: wall-grey with a coloured face (red pumps air in, blue sucks it out).
         Material::Pump => [0.72, 0.30, 0.26],
         Material::Vacuum => [0.26, 0.42, 0.75],
+        // Clone makes (yellow), void takes away (dark violet).
+        Material::Clone => [0.86, 0.74, 0.22],
+        Material::Void => [0.22, 0.12, 0.30],
         Material::String => {
             let k = 0.85 + 0.15 * tint;
             [0.86 * k, 0.80 * k, 0.64 * k]
@@ -381,6 +406,7 @@ pub fn color(m: Material, tint: f32, speed: f32, temp: f32) -> [f32; 3] {
             [0.62 * k, 0.22 * k, 0.28 * k]
         }
         Material::Rubber => [0.16, 0.15, 0.17],
+        Material::MoltenRubber => [0.11, 0.1, 0.11],
         Material::Wax | Material::MoltenWax => [0.94, 0.88, 0.72],
         Material::Iron | Material::MoltenIron => [0.46, 0.46, 0.49],
         Material::Steel | Material::MoltenSteel => [0.64, 0.67, 0.72],

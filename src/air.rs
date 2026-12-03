@@ -75,6 +75,8 @@ const OUTDOOR_FADE: f32 = 1.5;
 /// how much of the wave the outermost cell takes per pressure step.
 const SPONGE: usize = 6;
 const SPONGE_TAKE: f32 = 0.25;
+/// How far (cells) a puff looks for open air round a solid.
+const PUFF_REACH: isize = 12;
 /// Pressure-solve iterations per frame for the flow (red-black Gauss-Seidel with
 /// over-relaxation), and the over-relaxation factor.
 const PRESSURE_ITERS: usize = 14;
@@ -127,6 +129,10 @@ pub struct Air {
     /// open to the sky; with none it is open all round; looped, the air wraps round too.
     pub edges: Edges,
     scratch: [Vec<f32>; 2],
+    /// A microphone's two ears (see sound.rs): the pressure at each is recorded after every
+    /// pressure step into `heard`, the real air's sound (taken and cleared by the sound).
+    pub ears: Option<[Vec2; 2]>,
+    pub heard: Vec<[f32; 2]>,
 }
 
 /// A cell's neighbour: another cell, the open sky past the sides and top, or the floor.
@@ -162,6 +168,8 @@ impl Air {
             pumps: Vec::new(),
             edges: Edges::Walls,
             scratch: std::array::from_fn(|_| vec![0.0; n]),
+            ears: None,
+            heard: Vec::new(),
         }
     }
 
@@ -259,6 +267,40 @@ impl Air {
         self.p[i] = (self.p[i] + amount).clamp(-VACUUM, MAX_PRESSURE);
     }
 
+    /// A puff of pressure from something at `p` (a knock): into the open air around it, shared
+    /// between the open cells nearest it (the air inside a solid is no air).
+    pub fn puff(&mut self, p: Vec2, amount: f32) {
+        let (nx, ny) = (self.nx as isize, self.ny as isize);
+        let c = self.cell_of(p) as isize;
+        let (cx, cy) = (c % nx, c / nx);
+        for reach in 0..=PUFF_REACH {
+            let mut open = Vec::new();
+            for dy in -reach..=reach {
+                for dx in -reach..=reach {
+                    if dx.abs().max(dy.abs()) != reach {
+                        continue;
+                    }
+                    let (x, y) = (cx + dx, cy + dy);
+                    let (x, y) = if self.edges == Edges::Loop { (x.rem_euclid(nx), y.rem_euclid(ny)) } else { (x, y) };
+                    if x < 0 || y < 0 || x >= nx || y >= ny {
+                        continue;
+                    }
+                    let j = (y * nx + x) as usize;
+                    if !self.solid[j] {
+                        open.push(j);
+                    }
+                }
+            }
+            if !open.is_empty() {
+                let each = amount / open.len() as f32;
+                for j in open {
+                    self.p[j] = (self.p[j] + each).clamp(-VACUUM, MAX_PRESSURE);
+                }
+                return;
+            }
+        }
+    }
+
     /// A pump at `p`: the open cells around it (and its own, if open) move share `k` of the
     /// way towards pressure `target`.
     pub fn hold_pressure(&mut self, p: Vec2, target: f32, k: f32) {
@@ -354,6 +396,9 @@ impl Air {
             for v in [&mut self.vx, &mut self.vy, &mut self.flow_p, &mut self.p, &mut self.fx, &mut self.fy, &mut self.ax, &mut self.ay] {
                 v.iter_mut().for_each(|x| *x = 0.0);
             }
+            if self.ears.is_some() {
+                self.heard.extend(std::iter::repeat_n([0.0; 2], SOUND_STEPS));
+            }
             return;
         }
         let nx = self.nx;
@@ -395,6 +440,12 @@ impl Air {
             self.leak();
             self.sound_step(h);
             self.soak_edges();
+            // What the mic's ears hear: the pressure where each is.
+            if let Some(ears) = self.ears {
+                let at = |p: Vec2| self.sample(&self.p, p.x / CELL - 0.5, p.y / CELL - 0.5);
+                let s = [at(ears[0]), at(ears[1])];
+                self.heard.push(s);
+            }
         }
         let (fade, outdoor_fade) = ((-PRESSURE_FADE * dt).exp(), (-(PRESSURE_FADE + OUTDOOR_FADE) * dt).exp());
         let outdoors = self.outdoors();

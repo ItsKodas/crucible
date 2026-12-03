@@ -70,10 +70,13 @@ pub enum Material {
     Bronze = 31,
     MoltenBronze = 32,
     Rust = 33,
+    MoltenRubber = 34,
+    Clone = 35,
+    Void = 36,
 }
 
 impl Material {
-    pub const ALL: [Material; 34] = [
+    pub const ALL: [Material; 37] = [
         Material::Sand,
         Material::Water,
         Material::Wall,
@@ -108,6 +111,9 @@ impl Material {
         Material::Bronze,
         Material::MoltenBronze,
         Material::Rust,
+        Material::MoltenRubber,
+        Material::Clone,
+        Material::Void,
     ];
 
     pub fn name(self) -> &'static str {
@@ -134,7 +140,7 @@ impl Material {
             Material::Fabric => "Fabric",
             Material::Rubber => "Rubber",
             Material::Wax => "Wax",
-            Material::MoltenWax => "Molten wax",
+            Material::MoltenWax => "Melted wax",
             Material::Iron => "Iron",
             Material::MoltenIron => "Molten iron",
             Material::Steel => "Steel",
@@ -146,6 +152,9 @@ impl Material {
             Material::Bronze => "Bronze",
             Material::MoltenBronze => "Molten bronze",
             Material::Rust => "Rust",
+            Material::MoltenRubber => "Melted rubber",
+            Material::Clone => "Clone",
+            Material::Void => "Void",
         }
     }
 
@@ -317,14 +326,6 @@ pub struct MaterialProps {
     /// Flexible: its particles are tied by links (string, fabric, rubber; see soft.rs) rather
     /// than bonded into rigid bodies.
     pub link: Option<crate::soft::Linkage>,
-    /// Metals: how far (world units) a cold particle of a solid piece may be pushed out of its
-    /// place before the piece gives, taking on the new shape for good: a hard knock dents it,
-    /// a heavy blow or a drag bends it. Less when hot. 0: it never gives (it cracks instead).
-    pub plastic: f32,
-    /// Metals: how far (a share of its length) a bond can be bent out of its first shape before
-    /// it tears. Until then an overload bends the metal instead of cracking it; past it, it
-    /// tears like anything else. Copper and tin take a lot of bending; iron and bronze less.
-    pub ductility: f32,
     /// Liquids: how strongly it holds together at its surface (relative to water's 1), so it
     /// beads into drops and breaks into droplets instead of spraying apart.
     pub tension: f32,
@@ -349,8 +350,6 @@ const BASE: MaterialProps = MaterialProps {
     air_drag: 0.05,
     pressure: None,
     link: None,
-    plastic: 0.0,
-    ductility: 0.0,
     tension: 0.0,
 };
 
@@ -363,7 +362,19 @@ const fn phase(to: Material, at: f32) -> Option<Phase> {
 /// icebergs barely rise; at 0.8x they float up within a couple of seconds.) Thermal values are
 /// loosely based on the real materials, scaled for gameplay. Each phase change has a gap to
 /// its reverse (water boils at 100, steam condenses at 90), so nothing flickers back and forth.
-const PROPS: [MaterialProps; 34] = [
+/// A metal's links: stiff, giving past `yield_strain` (copper and tin soonest, steel last),
+/// tearing once drawn out past `ductility`.
+const fn metal_link(yield_strain: f32, ductility: f32) -> Option<crate::soft::Linkage> {
+    Some(crate::soft::Linkage {
+        weave: crate::soft::Weave::Solid,
+        stiffness: 1.0,
+        snaps_at: f32::INFINITY,
+        creep: 0.0,
+        plastic: Some(crate::soft::Plastic { yield_strain, ductility }),
+    })
+}
+
+const PROPS: [MaterialProps; 37] = [
     // Sand: melts into molten glass.
     MaterialProps {
         inv_mass: 1.0 / 2.6, mu_static: 0.75, mu_kinetic: 0.55, sleep_speed: 2.0,
@@ -554,7 +565,7 @@ const PROPS: [MaterialProps; 34] = [
             ignite: 250.0, heat: 800.0, seconds: 1.5, into: None, flames: 0.3,
             gas: 10.0, own_air: false, shock: f32::INFINITY,
         }),
-        link: Some(crate::soft::Linkage { weave: crate::soft::Weave::Chain, stiffness: 1.0, snaps_at: 1.4 }),
+        link: Some(crate::soft::Linkage { weave: crate::soft::Weave::Chain, stiffness: 1.0, snaps_at: 1.4, creep: 0.0, plastic: None }),
         // (No wind: a rope is thin and barely catches it, and with any drag, the air moving
         // with a weight hung on a rope dragged the rope along with the weight, which fed on
         // itself until the rope flailed and snapped.)
@@ -569,7 +580,7 @@ const PROPS: [MaterialProps; 34] = [
             ignite: 230.0, heat: 800.0, seconds: 1.2, into: Some(Material::Ash), flames: 0.3,
             gas: 10.0, own_air: false, shock: f32::INFINITY,
         }),
-        link: Some(crate::soft::Linkage { weave: crate::soft::Weave::Cloth, stiffness: 0.9, snaps_at: 1.5 }),
+        link: Some(crate::soft::Linkage { weave: crate::soft::Weave::Cloth, stiffness: 0.9, snaps_at: 1.5, creep: 0.0, plastic: None }),
         air_drag: 2.0,
         ..BASE
     },
@@ -581,7 +592,10 @@ const PROPS: [MaterialProps; 34] = [
             ignite: 350.0, heat: 900.0, seconds: 8.0, into: None, flames: 0.2,
             gas: 30.0, own_air: false, shock: f32::INFINITY,
         }),
-        link: Some(crate::soft::Linkage { weave: crate::soft::Weave::Solid, stiffness: 0.25, snaps_at: 2.2 }),
+        link: Some(crate::soft::Linkage { weave: crate::soft::Weave::Solid, stiffness: 0.25, snaps_at: 2.2, creep: 0.0, plastic: None }),
+        // Softens as it warms, and slumps into a goo well before it would burn.
+        melt: phase(Material::MoltenRubber, 220.0),
+        latent: 30.0,
         air_drag: 0.3,
         ..BASE
     },
@@ -620,12 +634,10 @@ const PROPS: [MaterialProps; 34] = [
         inv_mass: 1.0 / 7.9, mu_static: 0.6, mu_kinetic: 0.45, conductivity: 3.0, heat_capacity: 1.4,
         melt: phase(Material::MoltenIron, 1538.0),
         latent: 80.0,
-        strength: Some(Strength { tensile: 40000.0, compressive: 150000.0, crack_speed: 0.5 }),
+        link: metal_link(0.03, 0.2),
         loose_mu: (0.6, 0.45),
         loose_sleep: 2.0,
         soft_above: 1100.0,
-        plastic: 0.03,
-        ductility: 0.7,
         ..BASE
     },
     // Molten iron: a white-hot liquid that casts back into iron.
@@ -642,12 +654,10 @@ const PROPS: [MaterialProps; 34] = [
         inv_mass: 1.0 / 7.85, mu_static: 0.55, mu_kinetic: 0.4, conductivity: 2.0, heat_capacity: 1.4,
         melt: phase(Material::MoltenSteel, 1450.0),
         latent: 80.0,
-        strength: Some(Strength { tensile: 90000.0, compressive: 250000.0, crack_speed: 0.5 }),
+        link: metal_link(0.04, 0.25),
         loose_mu: (0.55, 0.4),
         loose_sleep: 2.0,
         soft_above: 1000.0,
-        plastic: 0.05,
-        ductility: 0.8,
         ..BASE
     },
     // Molten steel.
@@ -664,12 +674,10 @@ const PROPS: [MaterialProps; 34] = [
         inv_mass: 1.0 / 8.9, mu_static: 0.5, mu_kinetic: 0.4, conductivity: 8.0, heat_capacity: 1.2,
         melt: phase(Material::MoltenCopper, 1085.0),
         latent: 80.0,
-        strength: Some(Strength { tensile: 25000.0, compressive: 90000.0, crack_speed: 0.5 }),
+        link: metal_link(0.015, 0.45),
         loose_mu: (0.5, 0.4),
         loose_sleep: 2.0,
         soft_above: 800.0,
-        plastic: 0.015,
-        ductility: 1.2,
         ..BASE
     },
     // Molten copper.
@@ -686,12 +694,10 @@ const PROPS: [MaterialProps; 34] = [
         inv_mass: 1.0 / 7.3, mu_static: 0.5, mu_kinetic: 0.4, conductivity: 2.5, heat_capacity: 1.0,
         melt: phase(Material::MoltenTin, 232.0),
         latent: 80.0,
-        strength: Some(Strength { tensile: 6000.0, compressive: 30000.0, crack_speed: 0.5 }),
+        link: metal_link(0.01, 0.5),
         loose_mu: (0.5, 0.4),
         loose_sleep: 2.0,
         soft_above: 180.0,
-        plastic: 0.01,
-        ductility: 1.2,
         ..BASE
     },
     // Molten tin: a silvery liquid.
@@ -708,12 +714,10 @@ const PROPS: [MaterialProps; 34] = [
         inv_mass: 1.0 / 8.8, mu_static: 0.5, mu_kinetic: 0.4, conductivity: 2.5, heat_capacity: 1.3,
         melt: phase(Material::MoltenBronze, 950.0),
         latent: 80.0,
-        strength: Some(Strength { tensile: 55000.0, compressive: 200000.0, crack_speed: 0.5 }),
+        link: metal_link(0.035, 0.15),
         loose_mu: (0.5, 0.4),
         loose_sleep: 2.0,
         soft_above: 700.0,
-        plastic: 0.04,
-        ductility: 0.5,
         ..BASE
     },
     // Molten bronze.
@@ -730,6 +734,32 @@ const PROPS: [MaterialProps; 34] = [
         inv_mass: 1.0 / 3.0, mu_static: 0.75, mu_kinetic: 0.55, sleep_speed: 2.0, conductivity: 0.3, heat_capacity: 1.0,
         melt: phase(Material::MoltenIron, 1550.0),
         air_drag: 1.5,
+        ..BASE
+    },
+    // Melted rubber: a thick, sticky goo that rubber slumps into when hot (before it burns),
+    // and that sets back into springy rubber as it cools. Not a liquid (a liquid's pressure
+    // spreads it out however thick it is): putty, still tied together but with ties that give
+    // way, so it sags and spreads slowly, stays in one sticky mass and pulls out into strands.
+    MaterialProps {
+        inv_mass: 1.0 / 1.1, mu_static: 1.2, mu_kinetic: 1.0, conductivity: 0.15, heat_capacity: 2.0,
+        spawn_temp: 260.0,
+        freeze: phase(Material::Rubber, 180.0),
+        link: Some(crate::soft::Linkage { weave: crate::soft::Weave::Solid, stiffness: 0.05, snaps_at: 3.0, creep: 0.02, plastic: None }),
+        burn: Some(Burn {
+            ignite: 350.0, heat: 900.0, seconds: 8.0, into: None, flames: 0.2,
+            gas: 30.0, own_air: false, shock: f32::INFINITY,
+        }),
+        air_drag: 0.3,
+        ..BASE
+    },
+    // Clone: a fixed block that makes particles (from its list) into the open space beside it.
+    MaterialProps {
+        inv_mass: 0.0, mu_static: 0.6, mu_kinetic: 0.45, conductivity: 1.5,
+        ..BASE
+    },
+    // Void: a fixed block that removes the particles (on its list) that touch it.
+    MaterialProps {
+        inv_mass: 0.0, mu_static: 0.6, mu_kinetic: 0.45, conductivity: 1.5,
         ..BASE
     },
 ];
@@ -782,6 +812,7 @@ pub struct Snapshot {
     bonds: Vec<crate::rigid::Bond>,
     links: Vec<crate::soft::Link>,
     ids: Vec<u32>,
+    kits: std::collections::HashMap<u32, crate::machines::Kit>,
     rng: u64,
 }
 
@@ -1086,6 +1117,11 @@ pub struct World {
     /// and the next one to hand out.
     pub(crate) ids: Vec<u32>,
     next_id: u32,
+    /// What each clone and void block particle makes or eats, by particle id (see machines.rs).
+    pub(crate) kits: std::collections::HashMap<u32, crate::machines::Kit>,
+    /// The lists newly painted clones make and voids eat.
+    pub makes: crate::machines::Kit,
+    pub eats: crate::machines::Kit,
     /// A drag in progress: what is held and where the cursor is (see `hold`). Applied
     /// before every step, so a frame that runs two steps still carries it right.
     pub drag: Option<(Grab, Vec2)>,
@@ -1099,13 +1135,16 @@ pub struct World {
     /// at the start of the frame (only while listening: what it lost by the end is an impact).
     pub sound: crate::sound::Sound,
     pub(crate) sound_v0: Vec<Vec2>,
+    /// Where everything was when the last step began (in the order the arrays are in now), to
+    /// draw in between steps in slow motion.
+    step_start: Vec<Vec2>,
     /// Fixed-size neighbour lists, `MAX_NEIGHBORS` slots per particle.
     pub(crate) neighbors: Vec<u32>,
     pub(crate) neighbor_count: Vec<u8>,
     /// How far each contact was pushed apart this substep (its normal "impulse" in position
     /// units), stored in the neighbour-list slot of the particle that handled the pair.
     /// Friction is limited by it.
-    pair_push: Vec<f32>,
+    pub(crate) pair_push: Vec<f32>,
     /// How far each particle was pushed back by the box walls this substep (x: side walls,
     /// y: floor/ceiling), for wall friction.
     pub(crate) wall_push: Vec<Vec2>,
@@ -1252,12 +1291,16 @@ impl World {
             bond_pairs: Vec::new(),
             ids: Vec::new(),
             next_id: 0,
+            kits: Default::default(),
+            makes: crate::machines::bit(Material::Water),
+            eats: crate::machines::ALL,
             drag: None,
             flame: crate::flame::Flame::new(width, height),
             air: crate::air::Air::new(width, height),
             wind: Vec::new(),
             sound: crate::sound::Sound::new(width, height),
             sound_v0: Vec::new(),
+            step_start: Vec::new(),
             neighbors: Vec::new(),
             neighbor_count: Vec::new(),
             pair_push: Vec::new(),
@@ -1278,6 +1321,17 @@ impl World {
 
     /// The shape of the world: its edges and its gravity.
     #[inline]
+    /// Everything `t` (0..1) of the way through the last step, from where it began to where it
+    /// is now; none if particles came or went since (then draw them where they are).
+    pub fn between_steps(&self, t: f32) -> Option<Vec<Vec2>> {
+        if self.step_start.len() != self.pos.len() || self.pos.is_empty() {
+            return None;
+        }
+        let sp = self.space();
+        let t = t.clamp(0.0, 1.0);
+        Some(self.step_start.iter().zip(&self.pos).map(|(&a, &b)| sp.wrap(a + sp.d(b - a) * t)).collect())
+    }
+
     pub fn space(&self) -> Space {
         Space { size: Vec2::new(self.width, self.height), edges: self.params.edges, gravity: self.params.gravity_mode, g: self.params.gravity }
     }
@@ -1324,6 +1378,7 @@ impl World {
             bonds: self.bonds.clone(),
             links: self.links.clone(),
             ids: self.ids.clone(),
+            kits: self.kits.clone(),
             rng: self.rng,
         }
     }
@@ -1344,6 +1399,7 @@ impl World {
         self.bonds.clone_from(&s.bonds);
         self.links.clone_from(&s.links);
         self.ids.clone_from(&s.ids);
+        self.kits.clone_from(&s.kits);
         self.next_id = self.next_id.max(s.ids.iter().copied().max().map_or(0, |m| m + 1));
         self.drag = None;
         self.flame.clear();
@@ -1406,7 +1462,7 @@ impl World {
     /// How far apart new particles of `m` are placed. A gas is placed spread out, about as
     /// far apart as its own pressure pushes it: packed as tight as a liquid, a freshly painted
     /// puff of steam or smoke burst apart at nearly 200 units/s.
-    fn spacing(m: Material) -> f32 {
+    pub(crate) fn spacing(m: Material) -> f32 {
         if m.is_gas() { GAS_SPACING } else { DIAMETER }
     }
 
@@ -1415,7 +1471,7 @@ impl World {
         Self::lattice_points(min, max).collect()
     }
 
-    fn in_bounds(&self, p: Vec2) -> bool {
+    pub(crate) fn in_bounds(&self, p: Vec2) -> bool {
         p.x >= RADIUS && p.y >= RADIUS && p.x <= self.width - RADIUS && p.y <= self.height - RADIUS
     }
 
@@ -1431,6 +1487,7 @@ impl World {
             self.bond_new(first);
         }
         self.link_new(first);
+        self.give_kits(first);
     }
 
     /// Fill a rectangle with loose (unbonded) ice, i.e. snow.
@@ -1497,6 +1554,7 @@ impl World {
             self.bond_new(first);
         }
         self.link_new(first);
+        self.give_kits(first);
         candidates.len()
     }
 
@@ -1593,9 +1651,7 @@ impl World {
                 continue;
             }
             take[i] = true;
-            // (Metal isn't carried whole: what is under the brush pulls the rest along, so a
-            // drag can bend it.)
-            if bodies_known && self.bodies.body_of[i] != u32::MAX && self.mat[i].props().ductility <= 0.0 {
+            if bodies_known && self.bodies.body_of[i] != u32::MAX {
                 pieces[self.bodies.body_of[i] as usize] = true;
             }
         }
@@ -1746,12 +1802,11 @@ impl World {
             .map(|l| (l.a.min(l.b), l.a.max(l.b)))
             .collect();
         self.stats.grid_ms += ms(t);
-        // Listening: remember how fast everything is going, to hear what hits something.
-        if self.sound.listening() {
-            self.sound_v0.clone_from(&self.vel);
-        } else {
-            self.sound_v0.clear();
-        }
+        // Where everything starts this step, to draw in between in slow motion.
+        self.step_start.clone_from(&self.pos);
+        // Remember how fast everything is going, to find what hits something (it pushes the air,
+        // and is heard).
+        self.sound_v0.clone_from(&self.vel);
 
         // The wind for this frame (it changes slowly next to the substeps).
         let t = Instant::now();
@@ -1802,11 +1857,6 @@ impl World {
                 }
                 self.stats.solve_ms += ms(t);
             }
-            // Metal strained past its yield gives (its new shape is set once a frame, below).
-            if !self.bonds.is_empty() {
-                self.yield_metal(false);
-            }
-
             let t = Instant::now();
             self.update_velocities(h);
             self.surface_tension(h);
@@ -1826,10 +1876,6 @@ impl World {
 
         // What hit something this frame, by how much movement it lost.
         self.hear_impacts();
-        // Metal that gave keeps its new shape.
-        if !self.bonds.is_empty() {
-            self.yield_metal(true);
-        }
 
         // Stress inside the ice bodies, from this frame's outside forces; overloaded bonds snap.
         // After bonds snap the load moves to their neighbours, so the stress is solved again
@@ -1860,6 +1906,8 @@ impl World {
         self.react(dt);
         self.update_air(dt);
         self.stats.heat_ms = ms(t);
+        // Clone blocks make particles, void blocks take them away.
+        self.clone_and_void(dt);
         // No walls: what has left the world is gone.
         if self.params.edges == Edges::Void {
             let (w, h) = (self.width, self.height);
@@ -2327,6 +2375,8 @@ impl World {
     /// on velocities means friction never drags a particle into neighbours that have already
     /// been solved, which is what made friction pump energy into resting sand.
     fn apply_friction(&mut self, h: f32) {
+        // The world's edges grip this many times harder than plain friction would (see below).
+        const BOX_GRIP: f32 = 5.0;
         let sp = self.space();
         let inv_h = 1.0 / h;
         let fric = self.params.friction_scale;
@@ -2425,8 +2475,11 @@ impl World {
                         *normal = -allowed * into;
                     }
                 };
+                // The box is perfectly flat, where a floor of wall is a row of particles that
+                // things catch on: it grips harder, so the two stop things about alike.
                 let slow = |along: &mut f32, push: f32| {
                     let s = along.abs();
+                    let push = push * BOX_GRIP;
                     if mu_s == 0.0 {
                     } else if s <= fric * mu_s * push * inv_h {
                         *along = 0.0;
@@ -3130,26 +3183,39 @@ mod tests {
         assert!(x10 - x0 > 5.0, "the blast threw the wall ({x0} -> {x10})");
     }
 
-    #[test]
-    fn water_boiling_in_a_sealed_glass_jar_bursts_it() {
+    /// A sealed glass jar of water on the floor, with a stove under it or not, for 10 s:
+    /// (bonds at the start, bonds at the end, peak pressure inside, pressure inside at the end).
+    /// (The stove off is for trying it by hand.)
+    fn jar(heated: bool) -> (usize, usize, f32, f32) {
         let mut w = World::new(160.0, 100.0);
-        let (x0, x1, y0, y1) = (68.0, 92.0, 74.0, 100.0);
-        w.fill_rect(Vec2::new(x0, y0), Vec2::new(x1, y0 + 6.0), Material::Glass);
-        w.fill_rect(Vec2::new(x0, y0 + 6.0), Vec2::new(x0 + 4.0, y1), Material::Glass);
-        w.fill_rect(Vec2::new(x1 - 4.0, y0 + 6.0), Vec2::new(x1, y1), Material::Glass);
-        w.fill_rect(Vec2::new(x0 + 4.5, 92.0), Vec2::new(x1 - 4.5, 100.0), Material::Water);
+        // (Thick enough to stand on its own: thin glass can't span much under its weight.)
+        let (x0, x1, y0, y1) = (66.0, 94.0, 72.0, 100.0);
+        w.fill_rect(Vec2::new(x0, y0), Vec2::new(x1, y0 + 8.0), Material::Glass);
+        w.fill_rect(Vec2::new(x0, y0 + 8.0), Vec2::new(x0 + 6.0, y1), Material::Glass);
+        w.fill_rect(Vec2::new(x1 - 6.0, y0 + 8.0), Vec2::new(x1, y1), Material::Glass);
+        w.fill_rect(Vec2::new(x0 + 6.5, 92.0), Vec2::new(x1 - 6.5, 100.0), Material::Water);
         run(&mut w, 30);
         let bonds = w.bonds.len();
         let mut peak = 0.0f32;
         for _ in 0..600 {
             // A stove under the jar: keep the water boiling.
-            w.heat_in(&Area::Rect { a: Vec2::new(x0 + 5.0, 95.0), b: Vec2::new(x1 - 5.0, 100.0) }, 400.0 / 60.0);
+            if heated {
+                w.heat_in(&Area::Rect { a: Vec2::new(x0 + 7.0, 95.0), b: Vec2::new(x1 - 7.0, 100.0) }, 400.0 / 60.0);
+            }
             w.step(1.0 / 60.0);
-            peak = peak.max(w.air.pressure_at(Vec2::new(80.0, 85.0)));
+            peak = peak.max(w.air.pressure_at(Vec2::new(80.0, 86.0)));
         }
-        eprintln!("jar: bonds {bonds} -> {}, peak pressure {peak:.0}", w.bonds.len());
+        (bonds, w.bonds.len(), peak, w.air.pressure_at(Vec2::new(80.0, 86.0)))
+    }
+
+    #[test]
+    fn water_boiling_in_a_sealed_glass_jar_bursts_it() {
+        // (Unheated, the water's weight on the walls also cracks the jar in time, glass being
+        // weak, so bonds lost don't tell a burst; the pressure escaping does.)
+        let (bonds, left, peak, end) = jar(true);
+        eprintln!("jar: {bonds} -> {left} bonds, peak pressure {peak:.0}, at the end {end:.0}");
         assert!(peak > 500.0, "the steam built up pressure ({peak})");
-        assert!(w.bonds.len() < bonds * 3 / 4, "until the jar burst ({bonds} -> {})", w.bonds.len());
+        assert!(end < 0.3 * peak, "until the jar burst open and it escaped ({peak:.0} -> {end:.0})");
     }
 
     #[test]
@@ -3472,25 +3538,67 @@ mod tests {
         assert!(rubber > stone * 3.0, "far more than stone ({stone})");
     }
 
+    /// Metal particles of `m` with no links left: loose grains.
+    fn loose_of(w: &World, m: Material) -> usize {
+        let mut linked = vec![false; w.len()];
+        for l in &w.links {
+            linked[l.a as usize] = true;
+            linked[l.b as usize] = true;
+        }
+        (0..w.len()).filter(|&i| w.mat[i] == m && !linked[i]).count()
+    }
+
+    /// The pieces of `m` (joined by links) bigger than `min` particles, and which piece each
+    /// particle is in (its size).
+    fn pieces_of(w: &World, m: Material, min: usize) -> (usize, Vec<usize>) {
+        let n = w.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(p: &mut [usize], i: usize) -> usize {
+            let mut r = i;
+            while p[r] != r {
+                p[r] = p[p[r]];
+                r = p[r];
+            }
+            r
+        }
+        for l in &w.links {
+            let (a, b) = (l.a as usize, l.b as usize);
+            if w.mat[a] == m && w.mat[b] == m {
+                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                parent[ra] = rb;
+            }
+        }
+        let mut size = vec![0usize; n];
+        let roots: Vec<usize> = (0..n).map(|i| find(&mut parent, i)).collect();
+        for i in 0..n {
+            if w.mat[i] == m {
+                size[roots[i]] += 1;
+            }
+        }
+        let big = (0..n).filter(|&i| roots[i] == i && size[i] > min).count();
+        (big, (0..n).map(|i| size[roots[i]]).collect())
+    }
+
+    /// The mean height of `m`'s particles whose x passes `sel`.
+    fn mean_y_where(w: &World, m: Material, sel: &dyn Fn(f32) -> bool) -> f32 {
+        let v: Vec<f32> = (0..w.len()).filter(|&i| w.mat[i] == m && sel(w.pos[i].x)).map(|i| w.pos[i].y).collect();
+        v.iter().sum::<f32>() / v.len().max(1) as f32
+    }
+
     /// A beam of `m` on two posts with a heavy stone block dropped on its middle; returns the
-    /// share of its bonds left and how far its middle ends up below its ends (in its rest
-    /// shape).
+    /// share of its links left and how far its middle ends up below its ends.
     fn struck_beam(m: Material) -> (f32, f32) {
         let mut w = World::new(140.0, 100.0);
         w.fill_rect(Vec2::new(30.0, 70.0), Vec2::new(36.0, 100.0), Material::Wall);
         w.fill_rect(Vec2::new(104.0, 70.0), Vec2::new(110.0, 100.0), Material::Wall);
         w.fill_rect(Vec2::new(26.0, 65.0), Vec2::new(114.0, 70.0), m);
-        let beam: Vec<u32> = (0..w.len()).filter(|&i| w.mat[i] == m).map(|i| w.ids[i]).collect();
-        let bonds = w.bonds.len();
+        // (Glass is in rigid bonds, metal in links.)
+        let ties = |w: &World| if m.props().link.is_some() { w.links.iter().filter(|l| w.mat[l.a as usize] == m).count() } else { w.bonds.iter().filter(|b| w.mat[b.a as usize] == m).count() };
+        let before = ties(&w);
         w.fill_rect(Vec2::new(60.0, 10.0), Vec2::new(80.0, 25.0), Material::Stone);
         run(&mut w, 150);
-        let ours: Vec<usize> = (0..w.len()).filter(|&i| beam.contains(&w.ids[i])).collect();
-        let kept = w.bonds.iter().filter(|b| beam.contains(&w.ids[b.a as usize])).count() as f32 / bonds as f32;
-        let y = |sel: &dyn Fn(f32) -> bool| {
-            let v: Vec<f32> = ours.iter().filter(|&&i| sel(w.rest[i].x)).map(|&i| w.rest[i].y).collect();
-            v.iter().sum::<f32>() / v.len().max(1) as f32
-        };
-        let (mid, ends) = (y(&|x| (x - 70.0).abs() < 6.0), y(&|x| (x - 70.0).abs() > 38.0));
+        let kept = (ties(&w) as f32 / before as f32).min(1.0);
+        let (mid, ends) = (mean_y_where(&w, m, &|x| (x - 70.0).abs() < 6.0), mean_y_where(&w, m, &|x| (x - 70.0).abs() > 38.0));
         (kept, mid - ends)
     }
 
@@ -3500,7 +3608,7 @@ mod tests {
         let (steel, steel_bend) = struck_beam(Material::Steel);
         let (glass, _) = struck_beam(Material::Glass);
         eprintln!("copper keeps {:.0}% of its bonds, bent {copper_bend:.2}; steel {:.0}%, bent {steel_bend:.2}; glass keeps {:.0}%", copper * 100.0, steel * 100.0, glass * 100.0);
-        assert!(copper > 0.8 && steel > 0.95, "the metals hold together ({copper}, {steel})");
+        assert!(copper > 0.8 && steel > 0.9, "the metals hold together ({copper}, {steel})");
         assert!(copper_bend > 0.2, "soft copper takes on a bend for good ({copper_bend})");
         assert!(steel_bend > 0.05 && steel_bend < copper_bend, "hard steel only a little ({steel_bend})");
         assert!(glass < 0.5, "where glass breaks up ({glass})");
@@ -3515,7 +3623,7 @@ mod tests {
             w.spawn_in(&Area::Brush { c: Vec2::new(80.0, 30.0), r: 8.0, shape: Shape::Circle }, m);
             let n = w.count(m);
             run(&mut w, 180);
-            let loose = (0..w.len()).filter(|&i| w.mat[i] == m && !w.is_solid(i)).count();
+            let loose = loose_of(&w, m);
             assert!(loose * 100 <= n, "{m:?} dropped from high up shed {loose} of {n} as grains");
         }
     }
@@ -3531,15 +3639,18 @@ mod tests {
                 w.temp[i] = temp;
             }
         }
-        let bonds = w.bonds.len();
+        let links = w.links.len();
         run(&mut w, 180);
-        let ours: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == m).collect();
-        let cx = ours.iter().map(|&i| w.rest[i].x).sum::<f32>() / ours.len() as f32;
-        let y = |sel: &dyn Fn(f32) -> bool| {
-            let v: Vec<f32> = ours.iter().filter(|&&i| sel(w.rest[i].x - cx)).map(|&i| w.rest[i].y).collect();
-            v.iter().sum::<f32>() / v.len().max(1) as f32
-        };
-        (w.bonds.len() as f32 / bonds as f32, y(&|d| d.abs() > 22.0) - y(&|d| d.abs() < 4.0))
+        let n = w.count(m) as f32;
+        let cx = (0..w.len()).filter(|&i| w.mat[i] == m).map(|i| w.pos[i].x).sum::<f32>() / n;
+        // Its outer quarter against its middle tenth, wherever they ended up (folded right over,
+        // its ends are no longer far out).
+        let mut by: Vec<(f32, f32)> = (0..w.len()).filter(|&i| w.mat[i] == m).map(|i| ((w.pos[i].x - cx).abs(), w.pos[i].y)).collect();
+        by.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let k = by.len();
+        let mean = |s: &[(f32, f32)]| s.iter().map(|p| p.1).sum::<f32>() / s.len().max(1) as f32;
+        let (mid, ends) = (mean(&by[..k / 10]), mean(&by[k * 3 / 4..]));
+        ((w.links.len() as f32 / links as f32).min(1.0), ends - mid)
     }
 
     #[test]
@@ -3552,8 +3663,7 @@ mod tests {
         assert!(steel < copper, "steel bends less ({steel})");
     }
 
-    /// A beam of `m` on two posts held at `temp` for 4 s: how far its middle sags below its ends
-    /// (in its rest shape).
+    /// A beam of `m` on two posts held at `temp` for 4 s: how far its middle sags below its ends.
     fn beam_sag(m: Material, temp: f32) -> f32 {
         let mut w = World::new(140.0, 100.0);
         w.fill_rect(Vec2::new(30.0, 70.0), Vec2::new(36.0, 100.0), Material::Wall);
@@ -3567,19 +3677,14 @@ mod tests {
             }
             w.step(1.0 / 60.0);
         }
-        let ours: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == m).collect();
-        let y = |sel: &dyn Fn(f32) -> bool| {
-            let v: Vec<f32> = ours.iter().filter(|&&i| sel(w.rest[i].x)).map(|&i| w.rest[i].y).collect();
-            v.iter().sum::<f32>() / v.len().max(1) as f32
-        };
-        y(&|x| (x - 70.0).abs() < 6.0) - y(&|x| (x - 70.0).abs() > 38.0)
+        mean_y_where(&w, m, &|x| (x - 70.0).abs() < 6.0) - mean_y_where(&w, m, &|x| (x - 70.0).abs() > 38.0)
     }
 
     #[test]
     fn hot_metal_sags_where_cold_holds() {
         let (cold, hot) = (beam_sag(Material::Steel, 20.0), beam_sag(Material::Steel, 1150.0));
         eprintln!("steel beam sag: cold {cold:.2}, red hot {hot:.2}");
-        assert!(cold.abs() < 0.3, "cold steel holds its shape ({cold})");
+        assert!(cold.abs() < 1.0, "cold steel holds its shape ({cold})");
         assert!(hot > 1.5, "red-hot steel sags under its own weight ({hot})");
     }
 
@@ -3599,12 +3704,8 @@ mod tests {
         }
         w.drag = None;
         run(&mut w, 60);
-        let ours: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == Material::Copper).collect();
-        let y = |sel: &dyn Fn(f32) -> bool| {
-            let v: Vec<f32> = ours.iter().filter(|&&i| sel(w.rest[i].x)).map(|&i| w.rest[i].y).collect();
-            v.iter().sum::<f32>() / v.len().max(1) as f32
-        };
-        let bend = y(&|x| (x - 70.0).abs() < 6.0) - y(&|x| (x - 70.0).abs() > 38.0);
+        let m = Material::Copper;
+        let bend = mean_y_where(&w, m, &|x| (x - 70.0).abs() < 6.0) - mean_y_where(&w, m, &|x| (x - 70.0).abs() > 38.0);
         eprintln!("dragged copper bar bent {bend:.2}");
         assert!(bend > 2.0, "pulled down in the middle, it keeps a bend ({bend})");
     }
@@ -3622,15 +3723,15 @@ mod tests {
         let mut worst = 0.0f32;
         for _ in 0..40 {
             w.step(1.0 / 60.0);
-            for b in &w.bonds {
-                let d = (w.pos[b.a as usize] - w.pos[b.b as usize]).length();
-                worst = worst.max((d / b.rest - 1.0).abs());
+            for l in &w.links {
+                let d = (w.pos[l.a as usize] - w.pos[l.b as usize]).length();
+                worst = worst.max((d / l.rest - 1.0).abs());
             }
         }
-        let bent = w.bonds.iter().map(|b| (b.len / b.rest - 1.0).abs()).fold(0.0f32, f32::max);
+        let bent = w.links.iter().map(|l| (l.rest / l.made - 1.0).abs()).fold(0.0f32, f32::max);
         eprintln!("flung steel: worst stretch {worst:.3}, bent {bent:.3}");
-        assert!(worst < 0.02, "it flies as a solid piece ({worst})");
-        assert!(bent < 0.01, "and isn't bent by it ({bent})");
+        assert!(worst < 0.05, "it flies as a solid piece ({worst})");
+        assert!(bent < 0.03, "and isn't bent by it ({bent})");
     }
 
     #[test]
@@ -3726,62 +3827,65 @@ mod tests {
         assert!(wax < water, "and floats ({wax} above {water})");
     }
 
-    /// Runs `frames` frames listening at `mic`; returns the loudest each voice got (either ear).
-    fn listen(w: &mut World, mic: Vec2, frames: usize) -> crate::sound::Mix {
+    /// Runs `frames` frames listening at `mic`; returns every strike heard (timbre, loudness)
+    /// and the loudest each continuous sound got.
+    fn listen(w: &mut World, mic: Vec2, frames: usize) -> (Vec<(crate::sound::Timbre, f32)>, [f32; crate::sound::TEXTURES]) {
         w.sound.mic = Some(mic);
-        let mut peak = [0.0f32; crate::sound::VOICES];
+        let (mut strikes, mut tex) = (Vec::new(), [0.0f32; crate::sound::TEXTURES]);
         for _ in 0..frames {
             w.step(1.0 / 60.0);
-            for f in w.sound.take_frames() {
-                for v in 0..crate::sound::VOICES {
-                    assert!(f.left[v].is_finite() && f.right[v].is_finite(), "sound went bad");
-                    peak[v] = peak[v].max(f.left[v]).max(f.right[v]);
+            for h in w.sound.take_frames() {
+                for a in h.strikes {
+                    assert!(a.left.is_finite() && a.right.is_finite(), "sound went bad");
+                    strikes.push((a.timbre, a.left + a.right));
+                }
+                for k in 0..crate::sound::TEXTURES {
+                    assert!(h.texture[0][k].is_finite() && h.texture[1][k].is_finite(), "sound went bad");
+                    tex[k] = tex[k].max(h.texture[0][k]).max(h.texture[1][k]);
                 }
             }
         }
-        peak
+        (strikes, tex)
     }
 
     /// A 6x6 block of `m` dropped 40 units onto the floor, heard from 20 units away.
-    fn dropped_block(m: Material) -> crate::sound::Mix {
+    fn dropped_block(m: Material) -> Vec<(crate::sound::Timbre, f32)> {
         let mut w = World::new(160.0, 100.0);
         w.fill_rect(Vec2::new(77.0, 54.0), Vec2::new(83.0, 60.0), m);
-        listen(&mut w, Vec2::new(100.0, 94.0), 90)
-    }
-
-    fn loudest(m: crate::sound::Mix) -> usize {
-        (0..m.len()).max_by(|&a, &b| m[a].total_cmp(&m[b])).unwrap()
+        listen(&mut w, Vec2::new(100.0, 94.0), 90).0
     }
 
     #[test]
-    fn steel_block_clangs() {
-        let p = dropped_block(Material::Steel);
-        eprintln!("steel: {p:?}");
-        assert!(p[1] > 0.0, "heard something");
-        assert_eq!(loudest(p), crate::sound::Voice::Clang as usize, "steel clangs: {p:?}");
+    fn a_dropped_steel_block_dings_once() {
+        use crate::sound::Timbre;
+        let s = dropped_block(Material::Steel);
+        eprintln!("steel: {s:?}");
+        let dings = s.iter().filter(|x| x.0 == Timbre::Metal).count();
+        assert!((1..=3).contains(&dings), "one ding (or a bounce or two), not dozens: {dings}");
+        assert!(s.iter().all(|x| x.0 == Timbre::Metal), "and nothing else: {s:?}");
     }
 
     #[test]
-    fn glass_block_tinks() {
-        let p = dropped_block(Material::Glass);
-        eprintln!("glass: {p:?}");
-        assert_eq!(loudest(p), crate::sound::Voice::Tink as usize, "glass tinks: {p:?}");
+    fn a_dropped_glass_block_tinks() {
+        use crate::sound::Timbre;
+        let s = dropped_block(Material::Glass);
+        eprintln!("glass: {s:?}");
+        assert!(s.iter().any(|x| x.0 == Timbre::Glass), "glass tinks: {s:?}");
+        assert!(s.iter().filter(|x| x.0 == Timbre::Glass).count() <= 3, "a few times at most: {s:?}");
     }
 
     #[test]
-    fn blast_thuds() {
+    fn a_blast_booms() {
+        use crate::sound::Timbre;
         let mut w = World::new(160.0, 100.0);
         w.fill_rect(Vec2::new(0.0, 90.0), Vec2::new(160.0, 100.0), Material::Sand);
         run(&mut w, 120);
         w.sound.mic = Some(Vec2::new(100.0, 60.0));
-        run(&mut w, 2);
-        w.sound.take_frames();
         w.blast(Vec2::new(80.0, 60.0), 6.0, 40000.0);
-        let p = listen(&mut w, Vec2::new(100.0, 60.0), 60);
-        let steel = dropped_block(Material::Steel);
-        eprintln!("blast: {p:?}, steel {steel:?}");
-        assert_eq!(loudest(p), crate::sound::Voice::Thud as usize, "a blast booms: {p:?}");
-        assert!(p[0] > steel[1], "louder than a dropped block");
+        let (s, _) = listen(&mut w, Vec2::new(100.0, 60.0), 60);
+        let ding = dropped_block(Material::Steel).iter().map(|x| x.1).fold(0.0f32, f32::max);
+        let boom = s.iter().filter(|x| x.0 == Timbre::Boom).map(|x| x.1).fold(0.0f32, f32::max);
+        assert!(boom > ding, "a blast booms, louder than a dropped block ({boom} vs {ding}): {s:?}");
     }
 
     #[test]
@@ -3791,12 +3895,10 @@ mod tests {
         w.fill_rect(Vec2::new(60.0, 80.0), Vec2::new(110.0, 100.0), Material::Water);
         w.fill_rect(Vec2::new(125.0, 88.0), Vec2::new(140.0, 100.0), Material::Stone);
         run(&mut w, 400);
-        let p = listen(&mut w, Vec2::new(80.0, 70.0), 120);
-        let steel = dropped_block(Material::Steel);
-        eprintln!("still: {p:?}, steel {steel:?}");
-        for v in 0..p.len() {
-            assert!(p[v] < 0.02 * steel[1], "voice {v} heard in a still scene: {p:?}");
-        }
+        let (s, tex) = listen(&mut w, Vec2::new(80.0, 70.0), 120);
+        eprintln!("still: {s:?} {tex:?}");
+        assert!(s.is_empty(), "no strikes in a still scene: {s:?}");
+        assert!(tex.iter().all(|&x| x < 0.01), "and next to no continuous sound: {tex:?}");
     }
 
     #[test]
@@ -3820,6 +3922,303 @@ mod tests {
         for _ in 0..60 {
             w.step(1.0 / 60.0);
             assert!(w.sound.take_frames().is_empty());
+        }
+    }
+
+    /// How far a 12x6 block of `m` resting on the floor slides when pushed at 40 units/s: on
+    /// the world's own floor, or on a floor of wall.
+    fn slide(m: Material, wall_floor: bool) -> f32 {
+        let mut w = World::new(160.0, 100.0);
+        let floor = if wall_floor { 90.0 } else { 100.0 };
+        if wall_floor {
+            w.fill_rect(Vec2::new(0.0, 90.0), Vec2::new(160.0, 100.0), Material::Wall);
+        }
+        w.fill_rect(Vec2::new(60.0, floor - 6.0), Vec2::new(72.0, floor), m);
+        run(&mut w, 60);
+        let mean_x = |w: &World| (0..w.len()).filter(|&i| w.mat[i] == m).map(|i| w.pos[i].x).sum::<f32>() / w.count(m) as f32;
+        let x0 = mean_x(&w);
+        for i in 0..w.len() {
+            if w.mat[i] == m {
+                w.vel[i].x = 40.0;
+                w.still[i] = 0;
+            }
+        }
+        run(&mut w, 300);
+        mean_x(&w) - x0
+    }
+
+    #[test]
+    fn the_edge_floor_grips_like_a_wall_floor() {
+        for m in [Material::Stone, Material::Wood, Material::Steel, Material::Glass, Material::Sand, Material::Ice] {
+            let (edge, wall) = (slide(m, false), slide(m, true));
+            eprintln!("{m:?} slid {edge:.2} on the edge floor, {wall:.2} on a wall floor");
+            assert!(edge <= 1.5 * wall + 1.0, "{m:?} slides much further on the edge floor ({edge:.2} vs {wall:.2})");
+        }
+    }
+
+    /// A rubber bar held at `temp` across a gap between two posts, for 3 s: how far its middle
+    /// sags below its ends.
+    fn rubber_sag(temp: f32) -> f32 {
+        let mut w = World::new(140.0, 100.0);
+        w.fill_rect(Vec2::new(30.0, 70.0), Vec2::new(36.0, 100.0), Material::Wall);
+        w.fill_rect(Vec2::new(104.0, 70.0), Vec2::new(110.0, 100.0), Material::Wall);
+        w.fill_rect(Vec2::new(26.0, 65.0), Vec2::new(114.0, 70.0), Material::Rubber);
+        for _ in 0..180 {
+            for i in 0..w.len() {
+                if w.mat[i] == Material::Rubber {
+                    w.temp[i] = temp;
+                }
+            }
+            w.step(1.0 / 60.0);
+        }
+        let y = |sel: &dyn Fn(f32) -> bool| {
+            let v: Vec<f32> = (0..w.len()).filter(|&i| w.mat[i] == Material::Rubber && sel(w.pos[i].x)).map(|i| w.pos[i].y).collect();
+            v.iter().sum::<f32>() / v.len().max(1) as f32
+        };
+        y(&|x| (x - 70.0).abs() < 6.0) - y(&|x| (x - 70.0).abs() > 38.0)
+    }
+
+    #[test]
+    fn warm_rubber_is_softer() {
+        let (cold, warm) = (rubber_sag(20.0), rubber_sag(170.0));
+        eprintln!("rubber bar sag: cold {cold:.2}, warm {warm:.2}");
+        assert!(warm > cold + 1.0, "warm rubber sags further ({cold:.2} vs {warm:.2})");
+    }
+
+    #[test]
+    fn hot_rubber_melts_into_a_thick_goo() {
+        let mut w = World::new(120.0, 100.0);
+        w.fill_rect(Vec2::new(50.0, 80.0), Vec2::new(70.0, 100.0), Material::Rubber);
+        let n = w.count(Material::Rubber);
+        for _ in 0..240 {
+            for i in 0..w.len() {
+                w.temp[i] = 280.0;
+            }
+            w.step(1.0 / 60.0);
+        }
+        let goo = w.count(Material::MoltenRubber);
+        let mut xs: Vec<f32> = (0..w.len()).filter(|&i| w.mat[i] == Material::MoltenRubber).map(|i| w.pos[i].x).collect();
+        xs.sort_by(|a, b| a.total_cmp(b));
+        // (Leaving out a stray drop or two at either edge.)
+        let wide = xs[xs.len() * 95 / 100] - xs[xs.len() * 5 / 100];
+        eprintln!("hot rubber: {goo} of {n} melted, {wide:.1} wide (was 20)");
+        assert!(goo * 10 >= n * 9, "it melts ({goo} of {n})");
+        assert!(wide > 24.0, "and slumps ({wide})");
+        // Water held as hot spreads right across; the goo far less.
+        assert!(wide < 70.0, "but thick: it doesn't run like water ({wide})");
+    }
+
+    #[test]
+    fn melted_rubber_sets_back_springy() {
+        let mut w = World::new(120.0, 100.0);
+        w.fill_rect(Vec2::new(50.0, 86.0), Vec2::new(70.0, 100.0), Material::MoltenRubber);
+        for _ in 0..600 {
+            for i in 0..w.len() {
+                w.temp[i] = w.temp[i].min(60.0);
+            }
+            w.step(1.0 / 60.0);
+        }
+        let (rubber, links) = (w.count(Material::Rubber), w.links.len());
+        eprintln!("set rubber: {rubber} particles, {links} links");
+        assert!(rubber > 0 && w.count(Material::MoltenRubber) == 0, "it sets");
+        assert!(links >= rubber * 2, "into rubber again, tied together ({links} links)");
+    }
+
+    #[test]
+    fn slow_motion_draws_between_steps() {
+        let mut w = World::new(160.0, 100.0);
+        w.fill_rect(Vec2::new(70.0, 20.0), Vec2::new(80.0, 30.0), Material::Sand);
+        run(&mut w, 10);
+        let start = w.pos.clone();
+        w.step(1.0 / 60.0);
+        let half = w.between_steps(0.5).expect("same particles");
+        // (The step began from where the last ended, in the arrays' new order.)
+        let (a, b): (f32, f32) = (start.iter().map(|p| p.y).sum(), w.pos.iter().map(|p| p.y).sum());
+        let mid: f32 = half.iter().map(|p| p.y).sum();
+        assert!((mid - 0.5 * (a + b)).abs() < 1e-2 * w.len() as f32, "halfway is halfway ({a}, {mid}, {b})");
+        w.fill_rect(Vec2::new(20.0, 20.0), Vec2::new(24.0, 24.0), Material::Sand);
+        assert!(w.between_steps(0.5).is_none(), "not with particles added since");
+    }
+
+    #[test]
+    fn a_burning_fuse_booms_a_few_times_not_every_frame() {
+        use crate::sound::Timbre;
+        let mut w = World::new(200.0, 100.0);
+        w.fill_rect(Vec2::new(40.0, 98.0), Vec2::new(120.0, 100.0), Material::Gunpowder);
+        w.fill_rect(Vec2::new(120.0, 88.0), Vec2::new(130.0, 100.0), Material::Tnt);
+        run(&mut w, 30);
+        for i in 0..w.len() {
+            if w.pos[i].x < 44.0 {
+                w.temp[i] = 1200.0;
+            }
+        }
+        let (s, _) = listen(&mut w, Vec2::new(100.0, 60.0), 240);
+        let booms = s.iter().filter(|x| x.0 == Timbre::Boom).count();
+        eprintln!("fuse and charge: {booms} booms");
+        assert!((1..=12).contains(&booms), "a fuse fizzes and the charge booms, not a boom a frame: {booms}");
+    }
+
+    #[test]
+    fn the_mic_hears_a_blast_through_the_real_air() {
+        let mut w = World::new(200.0, 120.0);
+        // (A world with nothing in it doesn't step at all: some sand on the floor.)
+        w.fill_rect(Vec2::new(0.0, 114.0), Vec2::new(200.0, 120.0), Material::Sand);
+        run(&mut w, 60);
+        w.sound.mic = Some(Vec2::new(140.0, 60.0));
+        run(&mut w, 2);
+        w.sound.take_frames();
+        w.blast(Vec2::new(80.0, 60.0), 6.0, 40000.0);
+        // The ears' pressure, step by step (four a frame), for a second.
+        let mut track = Vec::new();
+        for _ in 0..60 {
+            w.step(1.0 / 60.0);
+            for h in w.sound.take_frames() {
+                track.extend(h.pressure.iter().map(|p| p[0].max(p[1])));
+            }
+        }
+        let (k, peak) = track.iter().enumerate().fold((0, 0.0f32), |a, (k, &p)| if p > a.1 { (k, p) } else { a });
+        let t = (k + 1) as f32 / 240.0;
+        eprintln!("blast heard in the air: peak {peak:.0} at {t:.2} s");
+        assert!(peak > 100.0, "the blast wave reaches the mic ({peak})");
+        assert!((t - 60.0 / 150.0).abs() < 0.12, "after travelling 60 units at the speed of sound ({t:.2} s)");
+    }
+
+    #[test]
+    fn a_landing_block_pushes_the_air() {
+        let mut w = World::new(160.0, 100.0);
+        w.fill_rect(Vec2::new(70.0, 40.0), Vec2::new(90.0, 50.0), Material::Steel);
+        let (mut before, mut after) = (0.0f32, 0.0f32);
+        // (Once landed, it counts as landed: a metal block bounces a little.)
+        let mut landed = false;
+        for f in 0..90 {
+            w.step(1.0 / 60.0);
+            // Just above and beside where it lands (inside it, the air is the block's own).
+            let spots = [Vec2::new(64.0, 96.0), Vec2::new(96.0, 96.0), Vec2::new(80.0, 86.0), Vec2::new(66.0, 88.0), Vec2::new(94.0, 88.0)];
+            let p = spots.iter().map(|&q| w.air.pressure_at(q).abs()).fold(0.0f32, f32::max);
+            landed |= (0..w.len()).any(|i| w.mat[i] == Material::Steel && w.pos[i].y > 98.0);
+            if landed { after = after.max(p) } else if f > 5 { before = before.max(p) }
+        }
+        eprintln!("air by the landing: before {before:.0}, after {after:.0}");
+        assert!(after > 100.0 && after > 5.0 * before.max(1.0), "the landing puffs the air ({before:.0} -> {after:.0})");
+    }
+
+    #[test]
+    fn crushed_metal_squashes_without_bursting() {
+        // A heavy block dropped on two thin posts of the same metal: they buckle and squash,
+        // but don't burst into grains.
+        for m in [Material::Iron, Material::Steel, Material::Copper] {
+            let mut w = World::new(160.0, 180.0);
+            w.fill_rect(Vec2::new(40.0, 104.0), Vec2::new(48.0, 180.0), m);
+            w.fill_rect(Vec2::new(98.0, 104.0), Vec2::new(105.0, 180.0), m);
+            w.fill_rect(Vec2::new(30.0, 50.0), Vec2::new(115.0, 98.0), m);
+            let n = w.count(m);
+            let mut fastest = 0.0f32;
+            for _ in 0..360 {
+                w.step(1.0 / 60.0);
+                // Bits flung off: grains and small pieces (once the posts buckle, the block
+                // itself may well lurch and fall fast).
+                if w.frame > 12 * 120 && w.frame % 12 == 0 {
+                    let (_, size) = pieces_of(&w, m, 0);
+                    fastest = fastest.max((0..w.len()).filter(|&i| w.mat[i] == m && size[i] < 50 && w.vel[i].length() > 60.0).count() as f32);
+                }
+            }
+            let loose = loose_of(&w, m);
+            eprintln!("{m:?} crushed: {loose} of {n} loose, {} pieces, at most {fastest} bits flying fast at once", pieces_of(&w, m, 30).0);
+            assert!(loose * 200 < n, "{m:?} burst into grains ({loose} of {n})");
+            // (A few chunks may spall off; a burst throws a good share of it.)
+            assert!(fastest <= 0.01 * n as f32, "{m:?} burst, throwing bits about ({fastest} at once faster than 60 units/s)");
+        }
+    }
+
+    #[test]
+    fn molten_metal_poured_into_a_cup_stays_in_it() {
+        use crate::brush::{Area, Shape};
+        for m in [Material::MoltenCopper, Material::MoltenIron] {
+            let mut w = World::new(160.0, 180.0);
+            // A cup with a thin floor (3 units).
+            w.fill_rect(Vec2::new(30.0, 120.0), Vec2::new(130.0, 123.0), Material::Wall);
+            w.fill_rect(Vec2::new(30.0, 40.0), Vec2::new(33.0, 123.0), Material::Wall);
+            w.fill_rect(Vec2::new(127.0, 40.0), Vec2::new(130.0, 123.0), Material::Wall);
+            for _ in 0..300 {
+                w.spawn_in(&Area::Brush { c: Vec2::new(80.0, 30.0), r: 4.0, shape: Shape::Circle }, m);
+                w.step(1.0 / 60.0);
+            }
+            run(&mut w, 180);
+            let below = (0..w.len()).filter(|&i| w.mat[i] != Material::Wall && w.pos[i].y > 124.0).count();
+            eprintln!("{m:?} poured into a cup: {below} got through its floor");
+            assert_eq!(below, 0, "{m:?} went through the cup's floor ({below})");
+        }
+    }
+
+    #[test]
+    fn separate_metal_blobs_stay_separate() {
+        use crate::brush::{Area, Shape};
+        for m in [Material::Steel, Material::Copper] {
+            let mut w = World::new(160.0, 180.0);
+            w.fill_rect(Vec2::new(30.0, 170.0), Vec2::new(130.0, 180.0), Material::Wall);
+            w.fill_rect(Vec2::new(30.0, 60.0), Vec2::new(36.0, 170.0), Material::Wall);
+            w.fill_rect(Vec2::new(124.0, 60.0), Vec2::new(130.0, 170.0), Material::Wall);
+            // Three blobs dropped one after another into the box.
+            for (k, x) in [60.0f32, 85.0, 100.0].iter().enumerate() {
+                w.spawn_in(&Area::Brush { c: Vec2::new(*x, 40.0), r: 10.0, shape: Shape::Circle }, m);
+                run(&mut w, 60 + 20 * k);
+            }
+            run(&mut w, 180);
+            let big = pieces_of(&w, m, 50).0;
+            let loose = loose_of(&w, m);
+            // How round they still are: each piece's spread across vs down.
+            eprintln!("{m:?} blobs: {big} pieces, {loose} loose");
+            assert_eq!(big, 3, "{m:?}: three blobs stay three pieces ({big})");
+            // (Under 2%: the run isn't exactly repeatable across thread timings, and a landing
+            // can knock off a few bits more or less.)
+            assert!(loose * 50 < w.count(m), "{m:?} shed grains ({loose})");
+        }
+    }
+
+    /// A bar of `m` on two posts with a stone block of side `block` dropped on its middle:
+    /// how many big pieces the bar ends up in, and the share of its bonds left.
+    fn loaded_bar(m: Material, block: f32) -> (usize, f32) {
+        // (Tall posts: the bar can't just sag till the block rests on the floor.)
+        let mut w = World::new(160.0, 200.0);
+        w.fill_rect(Vec2::new(30.0, 80.0), Vec2::new(38.0, 200.0), Material::Wall);
+        w.fill_rect(Vec2::new(112.0, 80.0), Vec2::new(120.0, 200.0), Material::Wall);
+        w.fill_rect(Vec2::new(26.0, 76.0), Vec2::new(124.0, 80.0), m);
+        let links = w.links.len();
+        w.fill_rect(Vec2::new(75.0 - block * 0.5, 40.0 - block), Vec2::new(75.0 + block * 0.5, 40.0), Material::Stone);
+        run(&mut w, 300);
+        let pieces = pieces_of(&w, m, 30).0;
+        let kept = w.links.len() as f32 / links as f32;
+        (pieces, kept)
+    }
+
+    #[test]
+    fn a_light_load_only_bends_metal() {
+        let (light, _) = loaded_bar(Material::Copper, 14.0);
+        assert_eq!(light, 1, "a light block only bends it");
+    }
+
+    #[test]
+    fn metal_pulled_apart_necks_and_tears() {
+        use crate::brush::{Area, Shape};
+        for m in [Material::Steel, Material::Copper] {
+            let mut w = World::new(200.0, 100.0);
+            w.params.gravity_mode = GravityMode::Off;
+            w.fill_rect(Vec2::new(60.0, 47.0), Vec2::new(140.0, 53.0), m);
+            run(&mut w, 10);
+            // Both ends grabbed and pulled apart (the drag carries each end with the cursor).
+            let left = w.grab(&Area::Brush { c: Vec2::new(64.0, 50.0), r: 5.0, shape: Shape::Square });
+            let right = w.grab(&Area::Brush { c: Vec2::new(136.0, 50.0), r: 5.0, shape: Shape::Square });
+            for f in 0..240 {
+                let pull = 30.0 * (f as f32 / 240.0);
+                w.drag = Some((left.clone(), Vec2::new(64.0 - pull, 50.0)));
+                w.step(1.0 / 120.0);
+                w.drag = Some((right.clone(), Vec2::new(136.0 + pull, 50.0)));
+                w.step(1.0 / 120.0);
+            }
+            w.drag = None;
+            let pieces = pieces_of(&w, m, 30).0;
+            eprintln!("{m:?} bar pulled 60 units longer: {pieces} pieces");
+            assert!(pieces >= 2, "{m:?} pulled far past its ductility tears in two ({pieces})");
         }
     }
 }

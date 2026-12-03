@@ -593,3 +593,109 @@ pub fn write_png(w: &World, path: &Path, scale: usize) {
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header().unwrap().write_image_data(&img).unwrap();
 }
+
+/// `--wav <file> [seconds] [--scene workshop|foundry|demo] [--mic x,y]`: runs a scene headless
+/// with the mic listening and writes what it hears to a 16-bit stereo WAV, and prints the
+/// loudness in 50 ms steps (to see each sound's onset without listening).
+pub fn record_wav(args: &[String]) {
+    let k = args.iter().position(|a| a == "--wav").unwrap();
+    let path = args.get(k + 1).cloned().unwrap_or_else(|| "sound.wav".to_owned());
+    let seconds: f32 = args.get(k + 2).and_then(|s| s.parse().ok()).unwrap_or(6.0);
+    let mut w = World::new(WORLD_W, WORLD_H);
+    match args.iter().position(|a| a == "--scene").and_then(|k| args.get(k + 1)).map(String::as_str) {
+        Some("foundry") => scene::foundry(&mut w),
+        Some("demo") => scene::demo(&mut w),
+        Some("pressure") => scene::pressure(&mut w),
+        _ => scene::workshop(&mut w),
+    }
+    let mic = args
+        .iter()
+        .position(|a| a == "--mic")
+        .and_then(|k| args.get(k + 1))
+        .and_then(|s| {
+            let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (v.len() == 2).then(|| glam::Vec2::new(v[0], v[1]))
+        })
+        .unwrap_or(glam::Vec2::new(160.0, 120.0));
+    w.sound.mic = Some(mic);
+    let mut synth = crate::audio::Synth::new();
+    let rate = crate::audio::RATE;
+    let mut samples: Vec<f32> = Vec::new();
+    let (dt, frames) = (1.0 / 60.0, (seconds * 60.0) as usize);
+    let mut strikes = 0;
+    let mut kinds = std::collections::BTreeMap::new();
+    let mut press_peak = 0.0f32;
+    // `--ignite x,y`: light that spot after a second.
+    let ignite = args
+        .iter()
+        .position(|a| a == "--ignite")
+        .and_then(|k| args.get(k + 1))
+        .and_then(|s| {
+            let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (v.len() == 2).then(|| glam::Vec2::new(v[0], v[1]))
+        });
+    for f in 0..frames {
+        if let (Some(p), 60) = (ignite, f) {
+            for i in 0..w.len() {
+                if w.pos[i].distance(p) < 4.0 {
+                    w.temp[i] = 1200.0;
+                }
+            }
+        }
+        w.step(dt);
+        let mut all = crate::sound::Heard::default();
+        for h in w.sound.take_frames() {
+            strikes += h.strikes.len();
+            for a in &h.strikes {
+                *kinds.entry(format!("{:?}", a.timbre)).or_insert(0usize) += 1;
+            }
+            all.strikes.extend(h.strikes);
+            for p in &h.pressure {
+                press_peak = press_peak.max(p[0].abs()).max(p[1].abs());
+            }
+            all.pressure.extend(h.pressure);
+            for ear in 0..2 {
+                for t in 0..crate::sound::TEXTURES {
+                    all.texture[ear][t] = all.texture[ear][t].max(h.texture[ear][t]);
+                }
+            }
+            all.enclosure = h.enclosure;
+        }
+        // `--air-only`: just the real air's pressure (no synthesized strikes or textures).
+        if args.iter().any(|a| a == "--air-only") {
+            all.strikes.clear();
+            all.texture = Default::default();
+        }
+        synth.push(crate::audio::Control { heard: all, speed: 1.0, volume: 1.0, seconds: dt });
+        let mut buf = vec![0.0f32; (rate / 60) * 2];
+        synth.render(&mut buf);
+        samples.extend(buf);
+    }
+    // Loudness per 50 ms (left + right peak).
+    let step = rate / 20 * 2;
+    let line: Vec<String> = samples.chunks(step).map(|c| format!("{:.2}", c.iter().fold(0.0f32, |a, b| a.max(b.abs())))).collect();
+    println!("by kind: {kinds:?}; air pressure at the mic peaked at {press_peak:.0}");
+    let clipped = samples.iter().filter(|s| s.abs() > 0.95).count();
+    println!("{:.1}% of samples above 0.95", 100.0 * clipped as f32 / samples.len() as f32);
+    println!("{strikes} strikes heard; peak per 50 ms:\n{}", line.join(" "));
+    // WAV.
+    let mut out = Vec::new();
+    let data_len = (samples.len() * 2) as u32;
+    out.extend(b"RIFF");
+    out.extend((36 + data_len).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());
+    out.extend(1u16.to_le_bytes());
+    out.extend(2u16.to_le_bytes());
+    out.extend((rate as u32).to_le_bytes());
+    out.extend((rate as u32 * 4).to_le_bytes());
+    out.extend(4u16.to_le_bytes());
+    out.extend(16u16.to_le_bytes());
+    out.extend(b"data");
+    out.extend(data_len.to_le_bytes());
+    for s in samples {
+        out.extend(((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    std::fs::write(&path, out).expect("write wav");
+    println!("wrote {path}");
+}

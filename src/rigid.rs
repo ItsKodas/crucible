@@ -27,43 +27,6 @@
 //! paths. Pieces that break off are bodies of their own: each particle keeps its rest-shape
 //! position, so any subset of a body is still a valid rigid shape.
 
-/// A metal bond stretched this far past its (bent) length in one go tears whatever its
-/// ductility: pulled apart, not bent.
-const METAL_WRENCH: f32 = 1.0;
-/// Cold metal pushed further out of its place in its piece's rigid fit than its `plastic`
-/// (less when hot) moves its place in the rest shape by this share of the excess per round,
-/// so a knock dents it and a drag bends it, and it keeps the shape.
-const PLASTIC_FLOW: f32 = 0.5;
-/// Metal is held in shape by a blend of two fits: its whole piece's rigid fit, and the fit of
-/// each particle's own small cluster (itself and what it is bonded to), which only keeps the
-/// shape locally, so the piece can flex. How much the rigid fit counts: `W_COLD` for cold
-/// metal, down to `W_HOT` near its melting point (hot metal is floppy).
-const W_COLD: f32 = 0.4;
-const W_HOT: f32 = 0.0;
-/// A metal bond strained (stretched or squeezed) past this share of its length yields: it
-/// takes on `FLOW` of the excess as its new length each frame, and the piece's rest shape is
-/// relaxed to the new lengths, so the piece keeps the bend. Hot metal yields sooner (the
-/// strain scales with `metal_strength_at`).
-const YIELD_STRAIN: f32 = 0.02;
-const FLOW: f32 = 1.0;
-/// Passes relaxing a yielded piece's rest shape to its bonds' new lengths.
-const RESHAPE_PASSES: usize = 12;
-
-/// How much a metal particle at `temp` holds to its piece's rigid shape (see `W_COLD`).
-fn metal_rigidity(props: &crate::sim::MaterialProps, temp: f32) -> f32 {
-    W_HOT + (W_COLD - W_HOT) * metal_strength_at(props, temp)
-}
-
-
-/// How much of its cold strength a metal keeps at `temp`: all of it when cold, falling away
-/// towards its melting point, so hot metal bends easily (red-hot steel sags under its own
-/// weight; just below melting it barely holds its shape).
-fn metal_strength_at(props: &crate::sim::MaterialProps, temp: f32) -> f32 {
-    let melt = props.melt.map_or(1500.0, |m| m.at);
-    let x = ((temp - 20.0) / (melt - 20.0)).clamp(0.0, 1.0);
-    ((1.0 - x) * (1.0 - x)).max(0.02)
-}
-
 use crate::sim::{DIAMETER, MAX_NEIGHBORS, Material, RADIUS, SharedSlice, World};
 use glam::Vec2;
 use rayon::prelude::*;
@@ -139,8 +102,6 @@ pub struct Bond {
     pub a: u32,
     pub b: u32,
     pub rest: f32,
-    /// Metal: the length it has been bent to (it starts at `rest`; see `solve_stress`).
-    pub len: f32,
     /// This bond's strength relative to the material's (0.7..1.3).
     pub strength: f32,
     /// Load as a fraction of what breaks it: positive = tension, negative = compression.
@@ -158,7 +119,7 @@ impl Bond {
         h ^= h >> 12;
         let r = (h & 0xFFFF) as f32 / 65535.0;
         let rest = rest.max(0.5 * DIAMETER);
-        Bond { a: a as u32, b: b as u32, rest, len: rest, strength: 0.7 + 0.6 * r, stress: 0.0, along: false }
+        Bond { a: a as u32, b: b as u32, rest, strength: 0.7 + 0.6 * r, stress: 0.0, along: false }
     }
 }
 
@@ -466,6 +427,9 @@ impl World {
         if n == 0 || self.neighbor_count.len() != n {
             return;
         }
+        // (Not metal: setting from molten it bonds to the metal it touches anyway, and welding
+        // resets a piece's shape to where it is, which let heavy hot metal settle through a wall
+        // a sliver at a time.)
         let soft = |i: usize| self.mat[i].is_bondable() && self.temp[i] > self.mat[i].props().soft_above;
         if !(0..n).any(soft) {
             return;
@@ -748,21 +712,13 @@ impl World {
     pub(crate) fn break_bonds(&mut self) -> bool {
         let sp = self.space();
         let limit = self.params.ice_strength;
-        let (pos, rest, mat) = (&self.pos, &self.rest, &self.mat);
+        let pos = &self.pos;
         let broken: Vec<bool> = self
             .bonds
             .par_iter()
             .with_min_len(4096)
             .map(|b| {
                 let d = sp.d(pos[b.a as usize] - pos[b.b as usize]).length();
-                let props = mat[b.a as usize].props();
-                if props.ductility > 0.0 {
-                    // Metal gives rather than snapping when knocked out of shape: it tears only
-                    // once bent further than it can take, or wrenched apart outright.
-                    let r0 = (rest[b.a as usize] - rest[b.b as usize]).length().max(0.5);
-                    let bent = (b.len / b.rest - 1.0).abs();
-                    return bent > props.ductility || (d - r0) / r0 > METAL_WRENCH;
-                }
                 ((d - b.rest) / b.rest).abs() > limit
             })
             .collect();
@@ -853,58 +809,17 @@ impl World {
         let stiffness = self.params.ice_stiffness;
         let rounds = self.params.box_fit_rounds.max(1);
         let members = &self.bodies.members;
-        let (mat, temp, bonds, local) = (&self.mat, &self.temp, &self.bonds, &self.bodies.local);
-        let bond_order = &self.bodies.bond_order;
         let (lo, hi) = sp.inner(RADIUS);
         let rest = SharedSlice::new(&mut self.rest);
         let pos = SharedSlice::new(&mut self.pos);
         let outside = SharedSlice::new(&mut self.sub_push);
         // The box holding a body up also gives it friction (see `apply_friction`).
         let wall_push = SharedSlice::new(&mut self.wall_push);
-        self.bodies.ranges.par_iter().zip(self.bodies.bond_ranges.par_iter()).for_each(|(&(s, e), &(bs, be))| {
+        self.bodies.ranges.par_iter().for_each(|&(s, e)| {
             let m = &members[s as usize..e as usize];
             if m.len() < 2 {
                 return;
             }
-            // Metal: each particle's cluster (itself and what it is bonded to, by place in the
-            // body), and how much the whole piece's rigid fit counts for it.
-            let props = mat[m[0] as usize].props();
-            let ductile = props.ductility > 0.0;
-            // Clusters as flat lists: cluster k is `cl[start[k]..start[k + 1]]`.
-            let (start, cl, rigid): (Vec<u32>, Vec<u32>, Vec<f32>) = if ductile {
-                let order = &bond_order[bs as usize..be as usize];
-                let ends = |k: u32| {
-                    let b = &bonds[k as usize];
-                    (local[b.a as usize], local[b.b as usize])
-                };
-                let mut count = vec![1u32; m.len() + 1];
-                for &k in order {
-                    let (la, lb) = ends(k);
-                    count[la as usize] += 1;
-                    count[lb as usize] += 1;
-                }
-                let mut start = vec![0u32; m.len() + 1];
-                for k in 0..m.len() {
-                    start[k + 1] = start[k] + count[k];
-                }
-                let mut fill: Vec<u32> = start[..m.len()].to_vec();
-                let mut cl = vec![0u32; start[m.len()] as usize];
-                for k in 0..m.len() {
-                    cl[fill[k] as usize] = k as u32;
-                    fill[k] += 1;
-                }
-                for &k in order {
-                    let (la, lb) = ends(k);
-                    cl[fill[la as usize] as usize] = lb;
-                    fill[la as usize] += 1;
-                    cl[fill[lb as usize] as usize] = la;
-                    fill[lb as usize] += 1;
-                }
-                (start, cl, m.iter().map(|&i| metal_rigidity(props, temp[i as usize])).collect())
-            } else {
-                (Vec::new(), Vec::new(), Vec::new())
-            };
-            let mut local_goal = vec![Vec2::ZERO; if ductile { m.len() } else { 0 }];
             for _ in 0..rounds {
                 // Centres are averaged relative to the body's first particle, in f64: summing
                 // raw world positions of a large body in f32 loses about as much precision as
@@ -932,54 +847,10 @@ impl World {
                     cross += (p.y * q.x - p.x * q.y) as f64;
                 }
                 let (sin, cos) = (cross.atan2(dot) as f32).sin_cos();
-                // Metal: every cluster's own best fit, all from the same positions.
-                if ductile {
-                    for k in 0..m.len() {
-                        let cl = &cl[start[k] as usize..start[k + 1] as usize];
-                        // Relative to the cluster's own particle (for wrapping and precision).
-                        let o = unsafe { pos.get(m[k] as usize) };
-                        let o0 = unsafe { rest.get(m[k] as usize) };
-                        let (mut cp, mut cq) = (Vec2::ZERO, Vec2::ZERO);
-                        for &l in cl {
-                            let j = m[l as usize] as usize;
-                            cp += sp.d(unsafe { pos.get(j) } - o);
-                            cq += unsafe { rest.get(j) } - o0;
-                        }
-                        let inv = 1.0 / cl.len() as f32;
-                        let (cp, cq) = (cp * inv, cq * inv);
-                        let (mut d, mut x) = (0.0f32, 0.0f32);
-                        for &l in cl {
-                            let j = m[l as usize] as usize;
-                            let p = sp.d(unsafe { pos.get(j) } - o) - cp;
-                            let q = unsafe { rest.get(j) } - o0 - cq;
-                            d += p.x * q.x + p.y * q.y;
-                            x += p.y * q.x - p.x * q.y;
-                        }
-                        let (ls, lc) = x.atan2(d).sin_cos();
-                        let q = -cq;
-                        local_goal[k] = o + cp + Vec2::new(lc * q.x - ls * q.y, ls * q.x + lc * q.y);
-                    }
-                }
                 let mut pushed = false;
-                for (k, &i) in m.iter().enumerate() {
+                for &i in m {
                     let q = unsafe { rest.get(i as usize) } - c0;
-                    let mut goal = c + Vec2::new(cos * q.x - sin * q.y, sin * q.x + cos * q.y);
-                    if ductile {
-                        // Pushed well out of its place: the dent or bend is kept.
-                        let give_at = props.plastic * metal_strength_at(props, temp[i as usize]);
-                        let dev = sp.d(unsafe { pos.get(i as usize) } - goal);
-                        let l = dev.length();
-                        if l > give_at {
-                            let give = dev * ((1.0 - give_at / l) * PLASTIC_FLOW);
-                            // Into the rest shape's frame (the inverse of the fit's rotation).
-                            let back = Vec2::new(cos * give.x + sin * give.y, -sin * give.x + cos * give.y);
-                            // SAFETY: bodies are disjoint sets of particles.
-                            unsafe { rest.set(i as usize, rest.get(i as usize) + back) };
-                            goal += give;
-                        }
-                        let w = rigid[k];
-                        goal = local_goal[k] + sp.d(goal - local_goal[k]) * w;
-                    }
+                    let goal = c + Vec2::new(cos * q.x - sin * q.y, sin * q.x + cos * q.y);
                     let inside = goal.clamp(lo, hi);
                     // SAFETY: as above.
                     unsafe {
@@ -989,7 +860,8 @@ impl World {
                             wall_push.set(i as usize, wall_push.get(i as usize) + (inside - goal).abs());
                         }
                         let x = pos.get(i as usize);
-                        pos.set(i as usize, x + sp.d(inside - x) * stiffness);
+                        let step = sp.d(inside - x) * stiffness;
+                        pos.set(i as usize, x + step);
                     }
                 }
                 if !pushed {
@@ -1011,7 +883,6 @@ impl World {
         let sp = self.space();
         let (members, pos, prev, free) = (&self.bodies.members, &self.pos, &self.prev, &self.free);
         let (mat, body_of, ranges) = (&self.mat, &self.bodies.body_of, &self.bodies.ranges);
-        let temp = &self.temp;
         let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
         let (lo, hi) = sp.inner(RADIUS + 0.05);
         let inv_h = 1.0 / h;
@@ -1113,92 +984,10 @@ impl World {
                     }
                 }
             }
-            // Metal flexes: only part of its motion is made rigid (see `metal_rigidity`).
-            let props = mat[m[0] as usize].props();
-            let ductile = props.ductility > 0.0;
             for &i in m {
                 let r = sp.d(pos[i as usize] - c);
-                let rigid_v = v + Vec2::new(-w * r.y, w * r.x);
                 // SAFETY: as above.
-                unsafe {
-                    if ductile {
-                        let k = metal_rigidity(props, temp[i as usize]);
-                        let own = vel.get(i as usize);
-                        vel.set(i as usize, own + (rigid_v - own) * k);
-                    } else {
-                        vel.set(i as usize, rigid_v);
-                    }
-                }
-            }
-        });
-    }
-
-    /// Metal yields: every bond strained past the metal's yield (less when hot) takes on part
-    /// of its new length (`reshape` false: every substep, cheap). Once a frame (`reshape`
-    /// true) a piece whose bonds changed has its rest shape relaxed to their lengths, so it
-    /// keeps the dent or the bend, and every bond's length is then taken from the rest shape
-    /// again (which also picks up dents from `match_shapes`).
-    pub(crate) fn yield_metal(&mut self, reshape: bool) {
-        let sp = self.space();
-        let (members, bond_order, mat, temp, pos) = (&self.bodies.members, &self.bodies.bond_order, &self.mat, &self.temp, &self.pos);
-        if !members.iter().any(|&i| mat[i as usize].props().ductility > 0.0) {
-            return;
-        }
-        let bonds = SharedSlice::new(&mut self.bonds);
-        let rest = SharedSlice::new(&mut self.rest);
-        self.bodies.ranges.par_iter().zip(self.bodies.bond_ranges.par_iter()).for_each(|(&(s, e), &(bs, be))| {
-            let m = &members[s as usize..e as usize];
-            if m.len() < 2 {
-                return;
-            }
-            let props = mat[m[0] as usize].props();
-            if props.ductility <= 0.0 {
-                return;
-            }
-            let order = &bond_order[bs as usize..be as usize];
-            // SAFETY (all below): bonds and particles are grouped by body, one task each.
-            let rest_len = |b: &Bond| unsafe { (rest.get(b.b as usize) - rest.get(b.a as usize)).length() }.max(1e-3);
-            if !reshape {
-                for &k in order {
-                    let mut b = unsafe { bonds.get(k as usize) };
-                    let (a, c) = (b.a as usize, b.b as usize);
-                    let now = sp.d(pos[c] - pos[a]).length();
-                    let strain = (now - b.len) / b.len;
-                    let limit = YIELD_STRAIN * metal_strength_at(props, 0.5 * (temp[a] + temp[c]));
-                    if strain.abs() > limit {
-                        b.len += (now - b.len) * (1.0 - limit / strain.abs()) * FLOW;
-                        unsafe { bonds.set(k as usize, b) };
-                    }
-                }
-                return;
-            }
-            let yielded = order.iter().any(|&k| {
-                let b = unsafe { bonds.get(k as usize) };
-                (b.len - rest_len(&b)).abs() > 1e-4
-            });
-            if yielded {
-                for pass in 0..RESHAPE_PASSES {
-                    let fwd = pass % 2 == 0;
-                    for k in 0..order.len() {
-                        let bi = order[if fwd { k } else { order.len() - 1 - k }] as usize;
-                        unsafe {
-                            let b = bonds.get(bi);
-                            let (ra, rb) = (rest.get(b.a as usize), rest.get(b.b as usize));
-                            let d = rb - ra;
-                            let l = d.length();
-                            if l > 1e-5 {
-                                let fix = d * ((l - b.len) / l * 0.5);
-                                rest.set(b.a as usize, ra + fix);
-                                rest.set(b.b as usize, rb - fix);
-                            }
-                        }
-                    }
-                }
-            }
-            for &k in order {
-                let mut b = unsafe { bonds.get(k as usize) };
-                b.len = rest_len(&b);
-                unsafe { bonds.set(k as usize, b) };
+                unsafe { vel.set(i as usize, v + Vec2::new(-w * r.y, w * r.x)) };
             }
         });
     }
@@ -1261,11 +1050,8 @@ impl World {
                 // the solve is skipped. Soft bonds can't snap, and a thin cooled crust on a mostly
                 // molten slab isn't worth it: a big setting slab would otherwise run the full
                 // solve every frame (it changes shape as it sets, so it never settles).
-                // (Not metal: hot metal doesn't crack anyway, but it does bend, more easily the
-                // hotter it is.)
-                let ductile = props.ductility > 0.0;
                 let soft_count = m.iter().filter(|&&i| temp[i as usize] > props.soft_above).count();
-                let all_soft = !ductile && soft_count * 2 > count;
+                let all_soft = soft_count * 2 > count;
                 if count < 3 || order.is_empty() || all_soft {
                     for &k in order {
                         // SAFETY: bonds are grouped by body, so each task writes its own.
@@ -1463,24 +1249,14 @@ impl World {
                             ratio = slip;
                         }
                     }
-                    // Hot metal is weaker (and so bends sooner).
-                    if ductile {
-                        ratio /= metal_strength_at(props, 0.5 * (temp[bond.a as usize] + temp[bond.b as usize]));
-                    }
                     bond.stress = ratio;
                     unsafe { bonds.set(bi as usize, bond) };
                     // Stress concentrates at the tip of a crack.
                     let tips = (contacts[bond.a as usize].1 > 0) as u32 + (contacts[bond.b as usize].1 > 0) as u32;
                     let felt = ratio.abs() * (1.0 + CRACK_TIP * tips as f32);
                     // Too hot to be brittle: it has only just set (see `soft_above`).
-                    let soft = !ductile && temp[bond.a as usize].max(temp[bond.b as usize]) > soft_above;
-                    // Metal bends instead of cracking (see `yield_metal`): it tears only once bent
-                    // past its ductility.
-                    let mut tough = false;
-                    if ductile {
-                        tough = (bond.len / bond.rest - 1.0).abs() < props.ductility;
-                    }
-                    if felt > 1.0 && converged && !soft && !tough {
+                    let soft = temp[bond.a as usize].max(temp[bond.b as usize]) > soft_above;
+                    if felt > 1.0 && converged && !soft {
                         over.push((felt, bi));
                     }
                 }
@@ -1685,28 +1461,6 @@ impl World {
         acc.into_iter()
             .map(|o| if o.length_squared() < 1e-8 { Vec2::ZERO } else { Vec2::from_angle(o.y.atan2(o.x) * 0.5) })
             .collect()
-    }
-
-    /// How far each bonded particle has turned from its rest shape (radians; 0 if unbonded),
-    /// from the bonds around it, so a texture drawn at that angle turns with its piece and
-    /// follows a bend.
-    pub fn turns(&self) -> Vec<f32> {
-        let sp = self.space();
-        let n = self.len();
-        let mut acc = vec![Vec2::ZERO; n];
-        for b in &self.bonds {
-            let (a, c) = (b.a as usize, b.b as usize);
-            if a >= n || c >= n {
-                continue;
-            }
-            let now = sp.d(self.pos[c] - self.pos[a]);
-            let was = self.rest[c] - self.rest[a];
-            // The turn from `was` to `now`, as a unit complex number.
-            let t = Vec2::new(was.dot(now), was.perp_dot(now)).normalize_or_zero();
-            acc[a] += t;
-            acc[c] += t;
-        }
-        acc.into_iter().map(|t| if t.length_squared() < 1e-8 { 0.0 } else { t.y.atan2(t.x) }).collect()
     }
 
     /// Every bond as (particle a, particle b, load fraction: + tension, - compression).
