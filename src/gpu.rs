@@ -1,35 +1,39 @@
-//! The GPU engine: the simulation runs on the graphics card as MLS-MPM (see gpu.wgsl), every
-//! particle and grid cell at once, for the materials ported so far (`on_gpu`: water, sand,
-//! steel and stone). The world's particles stay in `World`: each frame they go up to the GPU
-//! with each one's MPM state (how it is deformed, whether it has broken), the GPU runs the
-//! substeps, and it all comes back (for drawing, the tools and undo). The CPU then makes what
-//! the GPU decided visible: cracked stone loses its bonds, torn steel its links. What the GPU
-//! doesn't do yet (heat, sound, air, the other materials and tools) is off while it runs;
-//! `--cpu` runs the old engine.
+//! The GPU engine (stage 1): the simulation's motion runs on the graphics card, every particle
+//! at once, for the materials ported so far (`on_gpu`: water, sand, steel and stone, for now
+//! all moving as liquid or grains). The world's particles stay in `World` as before: each
+//! frame they go up to the GPU, it runs the substeps, and their new positions and velocities
+//! come back (for drawing, the tools and undo). What the GPU doesn't do yet (heat, sound,
+//! air, the other materials and tools) is off while it runs; `--cpu` runs the old engine.
 
 use crate::sim::{Material, World};
 use glam::Vec2;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The grid's cell size (world units: about 4 particles a cell).
-const CELL: f32 = 2.0;
-/// Each particle's share of space (a hexagonal lattice of spacing 1).
-const P_VOL: f32 = 0.866;
+/// Substeps a frame, and solver passes each substep.
+const SUBSTEPS: u32 = 6;
+const ITERATIONS: u32 = 3;
+/// Passes over metal's links each substep: metal is stiff, and a long beam needs its
+/// corrections carried right along it.
+const LINK_ITERATIONS: u32 = 30;
+/// Grid cell (the neighbour reach) and how many particles a cell holds.
+const CELL: f32 = crate::sim::WATER_H;
+const CAP: u32 = 24;
 const WG: u32 = 256;
-/// Substeps a frame at least and at most (the step is set by how fast stress travels through
-/// the stiffest material there: under about a third of a cell a substep).
-const MIN_SUBSTEPS: u32 = 6;
-const MAX_SUBSTEPS: u32 = 64;
-const COURANT: f32 = 0.35;
-/// How strongly particles are nudged from crowded spots to sparse ones each substep (see
-/// `g2p` in gpu.wgsl).
-const SHIFT: f32 = 0.0;
-/// Water in sand: how fast (units/s, per unit a cell is overfilled) water is pushed up out of
-/// sand and sand settles through it, and the drag between them where they share a cell.
-const SEEP: f32 = 60.0;
-const DRAG: f32 = 20.0;
-/// How hard solids grip the world's walls.
-const WALL_FRICTION: f32 = 0.6;
+/// The CPU engine's substeps, that the viscosity per substep is tuned for.
+const CPU_SUBSTEPS: f32 = 12.0;
+/// How much of the CPU's push-apart speed a solid may get (several passes a substep push it,
+/// where the CPU's one does: the whole would bounce things about).
+const SEPARATION_SHARE: f32 = 0.15;
+/// How fast pushing water apart may launch it (units/s, past what it already had that way).
+/// The CPU allows 3, but here several passes a substep push it, and water landing on sand
+/// stayed restless; much lower (0.5) and water couldn't get out of the way of sand sinking
+/// through it.
+const LIQUID_SEPARATION: f32 = 3.0;
+/// Loose grains: how fast pushing them apart may launch them (units/s), and the share of the
+/// speed they hit with that they may bounce back with.
+const GRAIN_SEPARATION: f32 = 1.0;
+const GRAIN_BOUNCE: f32 = 0.1;
+
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -58,102 +62,80 @@ pub fn usable(m: Material) -> bool {
     !active() || on_gpu(m)
 }
 
-/// A particle's MPM state, kept in `World::mpm` between frames: its affine velocity C and
-/// deformation F (both column-major 2x2), and (J for liquids, broken, how much it has given,
-/// strain as a share of breaking).
-pub type State = [f32; 12];
-
-/// A fresh particle's state: undeformed, unbroken.
-pub const FRESH: State = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0];
-
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
     n: u32,
     gw: u32,
     gh: u32,
-    radial: u32,
+    cap: u32,
     world: [f32; 2],
     dt: f32,
-    dx: f32,
+    h: f32,
     gravity: [f32; 2],
-    p_vol: f32,
+    radial: f32,
+    rho0: f32,
+    eps: f32,
     vmax: f32,
-    wall_friction: f32,
-    shift: f32,
-    fill: f32,
-    seep: f32,
-    drag: f32,
-    cohesion: f32,
-    _p: [f32; 2],
+    poly6_k: f32,
+    spiky_k: f32,
+    tension_k: f32,
+    tension_r6: f32,
+    tension_scale: f32,
+    friction_scale: f32,
+    nlinks: u32,
+    sep_solid: f32,
+    sep_liquid: f32,
+    settle_after: f32,
+    support: f32,
+    colors: u32,
+    link_passes: u32,
+    nbodies: u32,
+    crack_speed: f32,
+    sep_grain: f32,
+    grain_bounce: f32,
+    _pad: f32,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Mat {
-    mass: f32,
-    model: u32,
-    mu: f32,
-    lambda: f32,
-    a: f32,
-    b: f32,
+    inv_mass: f32,
     gravity_scale: f32,
-    friction: f32,
+    mu_s: f32,
+    mu_k: f32,
+    kind: u32,
+    visc: f32,
+    tension: f32,
+    link_k: f32,
+    give: f32,
+    sleep: f32,
+    _pad: [f32; 2],
 }
 
-/// How each material behaves on the GPU (see `Mat` in gpu.wgsl), and how fast stress travels
-/// through it (units/s), which sets the substep.
-fn material(m: Material) -> (Mat, f32) {
-    let p = m.props();
-    let mass = if p.inv_mass > 0.0 { 1.0 / p.inv_mass } else { 0.0 };
-    let rho = mass / P_VOL;
-    // Lame parameters from stiffness (Young's modulus) and Poisson's ratio.
-    let lame = |e: f32, nu: f32| (e / (2.0 * (1.0 + nu)), e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu)));
-    let wave = |mu: f32, lambda: f32| ((lambda + 2.0 * mu) / rho.max(1e-6)).sqrt();
-    let base = Mat { mass, gravity_scale: p.gravity_scale, friction: p.mu_static, ..Default::default() };
-    if !on_gpu(m) {
-        return (Mat { model: 0, ..base }, 0.0);
-    }
-    match m {
-        Material::Water => {
-            // (Stiff enough that the deepest pool, under gravity of 250, squeezes a few percent.)
-            let k = 600_000.0;
-            (Mat { model: 1, lambda: k, ..base }, (k / rho).sqrt())
-        }
-        Material::Sand => {
-            let (mu, lambda) = lame(3_000_000.0, 0.3);
-            // Piles at about 35 degrees.
-            let phi = 35f32.to_radians();
-            let alpha = (2.0f32 / 3.0).sqrt() * 2.0 * phi.sin() / (3.0 - phi.sin());
-            (Mat { model: 2, mu, lambda, a: alpha, ..base }, wave(mu, lambda))
-        }
-        Material::Stone => {
-            let (mu, lambda) = lame(15_000_000.0, 0.2);
-            let crack = std::env::var("STONE_CRACK").ok().and_then(|v| v.parse().ok()).unwrap_or(STONE_CRACK);
-            (Mat { model: 3, mu, lambda, a: crack, ..base }, wave(mu, lambda))
-        }
-        _ => {
-            // Metal: stiff, gives past its yield, tears past its ductility.
-            let plastic = p.link.and_then(|l| l.plastic);
-            let (mu, lambda) = lame(40_000_000.0, 0.3);
-            let (give, ductility) = plastic.map_or((0.02, 0.5), |pl| (pl.yield_strain, pl.ductility));
-            (Mat { model: 4, mu, lambda, a: give, b: ductility, ..base }, wave(mu, lambda))
-        }
-    }
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GLink {
+    a: u32,
+    b: u32,
+    rest: f32,
+    made: f32,
 }
 
-/// How far stone stretches along any axis before it cracks.
-const STONE_CRACK: f32 = 0.04;
-
-/// The particle buffers, for up to `cap` particles.
+/// The particle buffers, for up to `cap` particles and `link_cap` links.
 struct Buffers {
     cap: usize,
+    link_cap: usize,
     pos: wgpu::Buffer,
     vel: wgpu::Buffer,
-    aff: wgpu::Buffer,
-    def: wgpu::Buffer,
-    st: wgpu::Buffer,
     mat: wgpu::Buffer,
+    links: wgpu::Buffer,
+    push: wgpu::Buffer,
+    adj: wgpu::Buffer,
+    still: wgpu::Buffer,
+    members: wgpu::Buffer,
+    ranges: wgpu::Buffer,
+    rest: wgpu::Buffer,
     read: wgpu::Buffer,
     group: wgpu::BindGroup,
 }
@@ -165,16 +147,17 @@ pub struct Gpu {
     passes: Vec<(&'static str, wgpu::ComputePipeline)>,
     params: wgpu::Buffer,
     mats: wgpu::Buffer,
-    grid: wgpu::Buffer,
-    gvel: wgpu::Buffer,
-    cells: (u32, u32),
+    cells: wgpu::Buffer,
+    items: wgpu::Buffer,
+    grid: (u32, u32),
     bufs: Option<Buffers>,
 }
 
 impl Gpu {
+    /// The engine on the best graphics card there is, or None if there is none it can use.
     /// The engine for a world `width` x `height`, on the best graphics card there is (Vulkan
     /// first: it compiles the GPU's programs far faster than DirectX 12, and keeps them
-    /// between runs), or None if there is none it can use.
+    /// between runs), or None if there is none it can use. Takes a few seconds the first time.
     pub fn new(width: f32, height: f32) -> Option<Self> {
         let started = std::time::Instant::now();
         let forced = if std::env::var("GPU_DX12").is_ok() {
@@ -189,7 +172,7 @@ impl Gpu {
     }
 
     fn on(backends: wgpu::Backends, width: f32, height: f32, started: std::time::Instant) -> Option<Self> {
-        // (Never OpenGL: macroquad draws with it, and wgpu's own OpenGL would take its context.)
+        // (Not OpenGL: macroquad draws with it, and wgpu's own OpenGL would take its context.)
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = backends;
         let instance = wgpu::Instance::new(desc);
@@ -201,17 +184,19 @@ impl Gpu {
         }))
         .ok()?;
         let info = adapter.get_info();
+        if std::env::var("GPU_TIME").is_ok() { eprintln!("  adapter: {:.2} s", started.elapsed().as_secs_f32()); }
         if info.device_type == wgpu::DeviceType::Cpu {
             return None;
         }
         let mut limits = wgpu::Limits::default();
         limits.max_storage_buffers_per_shader_stage = adapter.limits().max_storage_buffers_per_shader_stage.min(16);
+        limits.max_compute_workgroup_size_x = 1024;
+        limits.max_compute_invocations_per_workgroup = 1024;
         limits.max_storage_buffer_binding_size = adapter.limits().max_storage_buffer_binding_size;
         limits.max_buffer_size = adapter.limits().max_buffer_size;
         let cacheable = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
         let required_features = if cacheable { wgpu::Features::PIPELINE_CACHE } else { wgpu::Features::empty() };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("crucible"), required_limits: limits, required_features, ..Default::default() })).ok()?;
-        eprintln!("GPU engine on {}", info.name);
         // The compiled programs from last time, if any (used only if they match this card and
         // driver).
         let cache_file = cache_path();
@@ -221,6 +206,8 @@ impl Gpu {
             // starts empty if it doesn't match.
             unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("crucible"), data: data.as_deref(), fallback: true }) }
         });
+        if std::env::var("GPU_TIME").is_ok() { eprintln!("  device: {:.2} s", started.elapsed().as_secs_f32()); }
+        eprintln!("GPU engine on {}", info.name);
 
         let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
             binding,
@@ -228,14 +215,19 @@ impl Gpu {
             ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
             count: None,
         };
-        let rw = wgpu::BufferBindingType::Storage { read_only: false };
-        let ro = wgpu::BufferBindingType::Storage { read_only: true };
-        let entries = [entry(0, wgpu::BufferBindingType::Uniform), entry(1, rw), entry(2, rw), entry(3, rw), entry(4, rw), entry(5, rw), entry(6, ro), entry(7, ro), entry(8, rw), entry(9, rw)];
+        let mut entries = vec![entry(0, wgpu::BufferBindingType::Uniform)];
+        entries.extend((1..=7).map(|b| entry(b, wgpu::BufferBindingType::Storage { read_only: false })));
+        entries.extend((8..=9).map(|b| entry(b, wgpu::BufferBindingType::Storage { read_only: true })));
+        entries.extend((10..=11).map(|b| entry(b, wgpu::BufferBindingType::Storage { read_only: false })));
+        entries.push(entry(12, wgpu::BufferBindingType::Storage { read_only: true }));
+        entries.push(entry(13, wgpu::BufferBindingType::Storage { read_only: false }));
+        entries.extend((14..=16).map(|b| entry(b, wgpu::BufferBindingType::Storage { read_only: true })));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gpu"), source: wgpu::ShaderSource::Wgsl(include_str!("gpu.wgsl").into()) });
+        if std::env::var("GPU_TIME").is_ok() { eprintln!("  module: {:.2} s", started.elapsed().as_secs_f32()); }
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], ..Default::default() });
-        // (Compiled side by side.)
-        let names = ["clear", "p2g", "update", "g2p"];
+        // (Compiled side by side: one after another, the GPU's compiler took many seconds.)
+        let names = ["clear", "predict", "bin", "lambda", "solve", "apply", "finish", "viscosity", "commit", "touch", "links_all", "shapes", "shapes_record", "rigid_vel"];
         let passes: Vec<(&'static str, wgpu::ComputePipeline)> = std::thread::scope(|scope| {
             let jobs: Vec<_> = names
                 .into_iter()
@@ -256,6 +248,10 @@ impl Gpu {
                 .collect();
             jobs.into_iter().map(|j| j.join().expect("pipeline")).collect()
         });
+
+        let buffer = |size: u64, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size.max(16), usage, mapped_at_creation: false });
+        let params = buffer(std::mem::size_of::<Params>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let mats = buffer((Material::ALL.len() * std::mem::size_of::<Mat>()) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
         if let (Some(c), Some(p)) = (&cache, &cache_file) {
             if let Some(data) = c.get_data() {
                 let _ = std::fs::create_dir_all(p.parent().unwrap_or(p));
@@ -263,51 +259,78 @@ impl Gpu {
             }
         }
         eprintln!("GPU engine ({:?}) ready in {:.2} s", info.backend, started.elapsed().as_secs_f32());
-        let buffer = |size: u64, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size.max(16), usage, mapped_at_creation: false });
-        let params = buffer(std::mem::size_of::<Params>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
-        let mats = buffer((Material::ALL.len() * std::mem::size_of::<Mat>()) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
-        let (grid, gvel) = (buffer(16, wgpu::BufferUsages::STORAGE), buffer(16, wgpu::BufferUsages::STORAGE));
-        let mut gpu = Self { device, queue, layout, passes, params, mats, grid, gvel, cells: (0, 0), bufs: None };
+        let (cells, items) = (buffer(16, wgpu::BufferUsages::STORAGE), buffer(16, wgpu::BufferUsages::STORAGE));
+        let mut gpu = Self { device, queue, layout, passes, params, mats, cells, items, grid: (0, 0), bufs: None };
         gpu.set_size(width, height);
         Some(gpu)
     }
 
-    /// Make the grids for a world `width` x `height` (a new density changes its size).
+    /// Make the grid for a world `width` x `height` (a new density changes its size).
     pub fn set_size(&mut self, width: f32, height: f32) {
         let (gw, gh) = ((width / CELL).ceil() as u32 + 1, (height / CELL).ceil() as u32 + 1);
-        if (gw, gh) == self.cells {
+        if (gw, gh) == self.grid {
             return;
         }
         let mk = |size: u64| self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
-        self.grid = mk((gw * gh) as u64 * 9 * 4);
-        self.gvel = mk((gw * gh) as u64 * 16);
-        self.cells = (gw, gh);
-        // (The particle buffers' binding names the grids: made again on the next step.)
+        self.cells = mk((gw * gh) as u64 * 4);
+        self.items = mk((gw * gh * CAP) as u64 * 4);
+        self.grid = (gw, gh);
+        // (The particle buffers' binding names the grid's: made again on the next step.)
         self.bufs = None;
     }
 
-    /// Room on the GPU for `n` particles (grown by half again when it runs out).
-    fn room(&mut self, n: usize) {
-        if self.bufs.as_ref().is_some_and(|b| b.cap >= n) {
+    /// Room on the GPU for `n` particles and `nl` links (grown by half again when it runs out).
+    fn room(&mut self, n: usize, nl: usize) {
+        if self.bufs.as_ref().is_some_and(|b| b.cap >= n && b.link_cap >= nl) {
             return;
         }
-        let cap = (n + n / 2).max(4096);
+        let cap = (n + n / 2).max(4096).max(self.bufs.as_ref().map_or(0, |b| b.cap));
+        let link_cap = (nl + nl / 2).max(1024).max(self.bufs.as_ref().map_or(0, |b| b.link_cap));
         let d = &self.device;
         let mk = |size: usize, usage: wgpu::BufferUsages| d.create_buffer(&wgpu::BufferDescriptor { label: None, size: size as u64, usage, mapped_at_creation: false });
         let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-        let (pos, vel) = (mk(cap * 8, rw), mk(cap * 8, rw));
-        let (aff, def, st) = (mk(cap * 16, rw), mk(cap * 16, rw), mk(cap * 16, rw));
+        let pos = mk(cap * 8, rw);
+        let vel = mk(cap * 8, rw);
+        let pred = mk(cap * 8, rw);
+        let lam = mk(cap * 4, rw);
+        let delta = mk(cap * 8, rw);
         let mat = mk(cap * 4, rw);
-        let read = mk(cap * (8 + 8 + 16 * 3), wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let links = mk(link_cap * 16, rw);
+        let push = mk(cap * 8, rw);
+        let adj = mk(link_cap * 2 * 4, rw);
+        let still = mk(cap * 4, rw);
+        let members = mk(cap * 4, rw);
+        let ranges = mk(cap * 8, rw);
+        let rest = mk(cap * 8, rw);
+        // (Read back: positions and velocities, the links, settling counts and outside pushes.)
+        let read = mk(cap * (8 + 8 + 4 + 8) + link_cap * 16, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
         }
         let group = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.layout,
-            entries: &[e(0, &self.params), e(1, &pos), e(2, &vel), e(3, &aff), e(4, &def), e(5, &st), e(6, &mat), e(7, &self.mats), e(8, &self.grid), e(9, &self.gvel)],
+            entries: &[
+                e(0, &self.params),
+                e(1, &pos),
+                e(2, &vel),
+                e(3, &pred),
+                e(4, &lam),
+                e(5, &delta),
+                e(6, &self.cells),
+                e(7, &self.items),
+                e(8, &mat),
+                e(9, &self.mats),
+                e(10, &links),
+                e(11, &push),
+                e(12, &adj),
+                e(13, &still),
+                e(14, &members),
+                e(15, &ranges),
+                e(16, &rest),
+            ],
         });
-        self.bufs = Some(Buffers { cap, pos, vel, aff, def, st, mat, read, group });
+        self.bufs = Some(Buffers { cap, link_cap, pos, vel, mat, links, push, adj, still, members, ranges, rest, read, group });
     }
 
     /// One frame of `dt` seconds: up to the GPU, the substeps, and back.
@@ -318,102 +341,267 @@ impl Gpu {
         if n == 0 {
             return;
         }
-        // Each particle's MPM state (fresh for one new or moved here since last frame).
-        world.mpm_align();
-        let table: Vec<(Mat, f32)> = Material::ALL.iter().map(|&m| material(m)).collect();
-        // The substep: stress must cross under a third of a cell each, in the stiffest
-        // material there.
-        let mut present = vec![false; Material::ALL.len()];
-        for &m in &world.mat {
-            present[m as usize] = true;
-        }
-        let wave = table.iter().zip(&present).filter(|(_, p)| **p).map(|((_, c), _)| *c).fold(1.0f32, f32::max);
-        let substeps = ((dt * wave / (COURANT * CELL)).ceil() as u32).clamp(MIN_SUBSTEPS, MAX_SUBSTEPS);
+        // (`GPU_SUB` / `GPU_ITER`: other substeps and passes, for tuning.)
+        let substeps = std::env::var("GPU_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(SUBSTEPS);
+        let iterations = std::env::var("GPU_ITER").ok().and_then(|v| v.parse().ok()).unwrap_or(ITERATIONS);
         let h = dt / substeps as f32;
         let p = &world.params;
+        let (rho0, grad_sum) = world.gpu_rest();
+        let r = CELL;
         let gravity = match p.gravity_mode {
             crate::sim::GravityMode::Off => Vec2::ZERO,
             _ => p.gravity,
         };
         let params = Params {
             n: n as u32,
-            gw: self.cells.0,
-            gh: self.cells.1,
-            radial: (p.gravity_mode == crate::sim::GravityMode::Radial) as u32,
+            gw: self.grid.0,
+            gh: self.grid.1,
+            cap: CAP,
             world: [world.width, world.height],
             dt: h,
-            dx: CELL,
+            h: r,
             gravity: gravity.into(),
-            p_vol: P_VOL,
-            vmax: 0.45 * CELL / h,
-            wall_friction: WALL_FRICTION * p.friction_scale,
-            shift: std::env::var("GPU_SHIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(SHIFT),
-            fill: CELL * CELL / P_VOL,
-            seep: std::env::var("GPU_SEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(SEEP),
-            drag: std::env::var("GPU_DRAG").ok().and_then(|v| v.parse().ok()).unwrap_or(DRAG),
-            cohesion: std::env::var("GPU_COH").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
-            _p: [0.0; 2],
+            radial: if p.gravity_mode == crate::sim::GravityMode::Radial { 1.0 } else { 0.0 },
+            rho0,
+            eps: p.water_softness * grad_sum,
+            vmax: p.max_step * crate::sim::DIAMETER / h,
+            poly6_k: 4.0 / (std::f32::consts::PI * r.powi(8)),
+            spiky_k: 30.0 / (std::f32::consts::PI * r.powi(5)),
+            tension_k: 32.0 / (std::f32::consts::PI * r.powi(9)),
+            tension_r6: r.powi(6) / 64.0,
+            tension_scale: p.surface_tension * h,
+            friction_scale: p.friction_scale,
+            nlinks: 0,
+            sep_solid: p.max_separation_speed * SEPARATION_SHARE,
+            sep_liquid: p.liquid_separation_speed.min(LIQUID_SEPARATION),
+            settle_after: (p.sleep_delay / h).ceil(),
+            support: p.support_fraction,
+            colors: 0,
+            link_passes: LINK_ITERATIONS,
+            nbodies: 0,
+            crack_speed: 0.0,
+            sep_grain: GRAIN_SEPARATION,
+            grain_bounce: GRAIN_BOUNCE,
+            _pad: 0.0,
         };
-        let mats: Vec<Mat> = table.iter().map(|(m, _)| *m).collect();
+        // Viscosity is eased in per substep: the same blend over a frame as the CPU's.
+        let mats: Vec<Mat> = Material::ALL
+            .iter()
+            .map(|&m| {
+                let pr = m.props();
+                let kind = if !on_gpu(m) {
+                    0
+                } else if m.is_fluid() {
+                    1
+                } else if pr.inv_mass == 0.0 {
+                    3
+                } else {
+                    2
+                };
+                let (mu_s, mu_k) = if m.is_bondable() { pr.loose_mu } else { (pr.mu_static, pr.mu_kinetic) };
+                let c = (crate::sim::water_viscosity(m) * world.params.viscosity_scale).clamp(0.0, 1.0);
+                let visc = 1.0 - (1.0 - c).powf(CPU_SUBSTEPS / substeps as f32);
+                let (link_k, give) = match pr.link {
+                    Some(l) => (l.stiffness, l.plastic.map_or(f32::INFINITY, |p| p.yield_strain)),
+                    None => (0.0, f32::INFINITY),
+                };
+                Mat { inv_mass: pr.inv_mass, gravity_scale: pr.gravity_scale, mu_s, mu_k, kind, visc, tension: pr.tension, link_k, give, sleep: pr.sleep_speed * world.params.sleep_scale, _pad: [0.0; 2] }
+            })
+            .collect();
         let ids: Vec<u32> = world.mat.iter().map(|&m| m as u32).collect();
-        let (mut aff, mut def, mut st) = (Vec::with_capacity(n * 4), Vec::with_capacity(n * 4), Vec::with_capacity(n * 4));
-        for s in &world.mpm {
-            aff.extend_from_slice(&s[0..4]);
-            def.extend_from_slice(&s[4..8]);
-            st.extend_from_slice(&s[8..12]);
+        // Metal's links, and each particle's links (packed: where its run starts, then the
+        // runs).
+        let metal = |m: Material| m.props().link.is_some_and(|l| l.plastic.is_some());
+        let mut which = Vec::new();
+        let mut glinks = Vec::new();
+        for (k, l) in world.links.iter().enumerate() {
+            if l.rest >= 0.0 && (l.a as usize) < n && (l.b as usize) < n && metal(world.mat[l.a as usize]) && on_gpu(world.mat[l.a as usize]) {
+                which.push(k);
+                glinks.push(GLink { a: l.a, b: l.b, rest: l.rest, made: l.made });
+            }
         }
-        self.room(n);
+        // Group the links so no two in a group share a particle (greedily: each takes the
+        // first group neither end is in yet), then sort them group by group.
+        let mut used = vec![0u64; n];
+        let mut color = Vec::with_capacity(glinks.len());
+        for l in &glinks {
+            let taken = used[l.a as usize] | used[l.b as usize];
+            let c = (!taken).trailing_zeros().min(63);
+            used[l.a as usize] |= 1 << c;
+            used[l.b as usize] |= 1 << c;
+            color.push(c);
+        }
+        let colors = color.iter().copied().max().map_or(0, |c| c + 1) as usize;
+        let mut order: Vec<usize> = (0..glinks.len()).collect();
+        order.sort_by_key(|&k| color[k]);
+        let glinks: Vec<GLink> = order.iter().map(|&k| glinks[k]).collect();
+        let which: Vec<usize> = order.iter().map(|&k| which[k]).collect();
+        let mut color_start = vec![0u32; colors + 1];
+        for &c in &color {
+            color_start[c as usize + 1] += 1;
+        }
+        for c in 0..colors {
+            color_start[c + 1] += color_start[c];
+        }
+        let nl = glinks.len();
+        // How many links each particle has (for settling: linked solids don't).
+        let mut adj_start = vec![0u32; n + 1];
+        for l in &glinks {
+            adj_start[l.a as usize + 1] += 1;
+            adj_start[l.b as usize + 1] += 1;
+        }
+        for i in 0..n {
+            adj_start[i + 1] += adj_start[i];
+        }
+        // Rigid pieces (big enough to be solid; smaller bits are loose rubble, moving as
+        // grains): their members, and each particle's piece packed above its material.
+        let mut ids = ids;
+        let mut members: Vec<u32> = Vec::new();
+        let mut ranges: Vec<[u32; 2]> = Vec::new();
+        let bodies = &world.bodies;
+        for &(s, e) in &bodies.ranges {
+            if e - s < crate::rigid::MIN_SOLID {
+                continue;
+            }
+            let first = bodies.members[s as usize] as usize;
+            if !on_gpu(world.mat[first]) {
+                continue;
+            }
+            let start = members.len() as u32;
+            for &i in &bodies.members[s as usize..e as usize] {
+                ids[i as usize] |= (ranges.len() as u32 + 1) << 8;
+                members.push(i);
+            }
+            ranges.push([start, members.len() as u32]);
+        }
+        let nbodies = ranges.len();
+        world.rest.resize(n, Vec2::ZERO);
+        let params = Params { nlinks: nl as u32, colors: colors as u32, nbodies: nbodies as u32, ..params };
+        self.room(n, nl);
         let b = self.bufs.as_ref().unwrap();
+        if nl > 0 {
+            self.queue.write_buffer(&b.links, 0, bytemuck::cast_slice(&glinks));
+            self.queue.write_buffer(&b.adj, 0, bytemuck::cast_slice(&color_start));
+        }
+        self.queue.write_buffer(&b.mat, 0, bytemuck::cast_slice(&ids));
+        if nbodies > 0 {
+            self.queue.write_buffer(&b.members, 0, bytemuck::cast_slice(&members));
+            self.queue.write_buffer(&b.ranges, 0, bytemuck::cast_slice(&ranges));
+            self.queue.write_buffer(&b.rest, 0, bytemuck::cast_slice(&world.rest));
+        }
+        self.queue.write_buffer(&b.push, 0, bytemuck::cast_slice(&vec![Vec2::ZERO; n]));
+        // (How everything was moving as the frame began, for the stress solve.)
+        let v0 = world.vel.clone();
         self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         self.queue.write_buffer(&self.mats, 0, bytemuck::cast_slice(&mats));
         self.queue.write_buffer(&b.pos, 0, bytemuck::cast_slice(&world.pos));
         self.queue.write_buffer(&b.vel, 0, bytemuck::cast_slice(&world.vel));
-        self.queue.write_buffer(&b.aff, 0, bytemuck::cast_slice(&aff));
-        self.queue.write_buffer(&b.def, 0, bytemuck::cast_slice(&def));
-        self.queue.write_buffer(&b.st, 0, bytemuck::cast_slice(&st));
-        self.queue.write_buffer(&b.mat, 0, bytemuck::cast_slice(&ids));
+        let still: Vec<u32> = (0..n).map(|i| world.still.get(i).copied().unwrap_or(0) as u32).collect();
+        self.queue.write_buffer(&b.still, 0, bytemuck::cast_slice(&still));
 
+        let t_enc = std::time::Instant::now();
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let groups = |count: u32| count.div_ceil(WG);
-            let (np, nc) = (groups(n as u32), groups(self.cells.0 * self.cells.1));
+            let (np, nc) = (groups(n as u32), groups(self.grid.0 * self.grid.1));
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             cp.set_bind_group(0, &b.group, &[]);
             let pass = |name: &str| &self.passes.iter().find(|p| p.0 == name).unwrap().1;
+            let mut run = |name: &str, g: u32| {
+                cp.set_pipeline(pass(name));
+                cp.dispatch_workgroups(g, 1, 1);
+            };
             for _ in 0..substeps {
-                for (name, g) in [("clear", nc), ("p2g", np), ("update", nc), ("g2p", np)] {
-                    cp.set_pipeline(pass(name));
-                    cp.dispatch_workgroups(g, 1, 1);
+                run("predict", np);
+                run("clear", nc);
+                run("bin", np);
+                for it in 0..iterations {
+                    run("lambda", np);
+                    run("solve", np);
+                    run("apply", np);
+                    run("touch", np);
+                    run("apply", np);
+                    if nbodies > 0 {
+                        run(if it == 0 { "shapes_record" } else { "shapes" }, nbodies as u32);
+                    }
                 }
+                if nl > 0 {
+                    run("links_all", 1);
+                }
+                run("finish", np);
+                if nbodies > 0 {
+                    run("rigid_vel", nbodies as u32);
+                }
+                run("viscosity", np);
+                run("commit", np);
             }
         }
-        let (b8, b16) = ((n * 8) as u64, (n * 16) as u64);
-        enc.copy_buffer_to_buffer(&b.pos, 0, &b.read, 0, b8);
-        enc.copy_buffer_to_buffer(&b.vel, 0, &b.read, b8, b8);
-        enc.copy_buffer_to_buffer(&b.aff, 0, &b.read, b8 * 2, b16);
-        enc.copy_buffer_to_buffer(&b.def, 0, &b.read, b8 * 2 + b16, b16);
-        enc.copy_buffer_to_buffer(&b.st, 0, &b.read, b8 * 2 + b16 * 2, b16);
+        let bytes = (n * 8) as u64;
+        let link_bytes = (nl * 16) as u64;
+        enc.copy_buffer_to_buffer(&b.pos, 0, &b.read, 0, bytes);
+        enc.copy_buffer_to_buffer(&b.vel, 0, &b.read, bytes, bytes);
+        if nl > 0 {
+            enc.copy_buffer_to_buffer(&b.links, 0, &b.read, bytes * 2, link_bytes);
+        }
+        let still_bytes = (n * 4) as u64;
+        enc.copy_buffer_to_buffer(&b.still, 0, &b.read, bytes * 2 + link_bytes, still_bytes);
+        enc.copy_buffer_to_buffer(&b.push, 0, &b.read, bytes * 2 + link_bytes + still_bytes, bytes);
+        let enc_ms = t_enc.elapsed().as_secs_f32() * 1000.0;
+        let t_gpu = std::time::Instant::now();
         self.queue.submit([enc.finish()]);
 
-        // Back: positions, velocities and every particle's state.
-        let total = b8 * 2 + b16 * 3;
-        let slice = b.read.slice(..total);
+        // Back: positions, velocities, and how long each link now is at rest.
+        let slice = b.read.slice(..bytes * 3 + link_bytes + still_bytes);
+        let push: Vec<Vec2>;
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        if std::env::var("GPU_TIME").is_ok() { eprintln!("encode {enc_ms:.2} ms, submit+wait {:.2} ms", t_gpu.elapsed().as_secs_f32() * 1000.0); }
         {
             let data = slice.get_mapped_range().expect("read back");
-            let f: &[f32] = bytemuck::cast_slice(&data);
-            for i in 0..n {
-                world.pos[i] = Vec2::new(f[i * 2], f[i * 2 + 1]);
-                world.vel[i] = Vec2::new(f[n * 2 + i * 2], f[n * 2 + i * 2 + 1]);
-                let s = &mut world.mpm[i];
-                s[0..4].copy_from_slice(&f[n * 4 + i * 4..n * 4 + i * 4 + 4]);
-                s[4..8].copy_from_slice(&f[n * 8 + i * 4..n * 8 + i * 4 + 4]);
-                s[8..12].copy_from_slice(&f[n * 12 + i * 4..n * 12 + i * 4 + 4]);
+            let all: &[Vec2] = bytemuck::cast_slice(&data[..(bytes * 2) as usize]);
+            world.pos.copy_from_slice(&all[..n]);
+            world.vel.copy_from_slice(&all[n..2 * n]);
+            let back: &[GLink] = bytemuck::cast_slice(&data[(bytes * 2) as usize..(bytes * 2 + link_bytes) as usize]);
+            for (l, &k) in back.iter().zip(&which) {
+                world.links[k].rest = l.rest;
             }
+            let held: &[u32] = bytemuck::cast_slice(&data[(bytes * 2 + link_bytes) as usize..(bytes * 2 + link_bytes + still_bytes) as usize]);
+            world.still.resize(n, 0);
+            for (s, &h) in world.still.iter_mut().zip(held) {
+                *s = h.min(u16::MAX as u32) as u16;
+            }
+            let at = (bytes * 2 + link_bytes + still_bytes) as usize;
+            push = data[at..at + bytes as usize].chunks_exact(8).map(|c| Vec2::new(f32::from_le_bytes(c[0..4].try_into().unwrap()), f32::from_le_bytes(c[4..8].try_into().unwrap()))).collect();
         }
         b.read.unmap();
-        world.gpu_broken();
+        tear(world, &which, &adj_start);
         world.gpu_end(t.elapsed().as_secs_f32() * 1000.0);
+        if nbodies > 0 {
+            world.gpu_crack(dt, h, &push, &v0);
+        }
     }
 }
+
+/// What the CPU decides once a frame: metal links drawn out past their metal's ductility, or
+/// pulled plainly apart, tear (a link drawn out only tears if neither end is left with no
+/// links: a neck parts, no grain is stripped bare).
+fn tear(world: &mut World, which: &[usize], adj_start: &[u32]) {
+    let links_at = |i: usize| adj_start[i + 1] - adj_start[i];
+    let mut torn = false;
+    for &k in which {
+        let l = world.links[k];
+        let (a, b) = (l.a as usize, l.b as usize);
+        let Some(plastic) = world.mat[a].props().link.and_then(|k| k.plastic) else { continue };
+        let len = world.pos[a].distance(world.pos[b]);
+        let drawn = l.rest / l.made - 1.0 > plastic.ductility;
+        let wide = len > l.rest + 2.0 * crate::sim::DIAMETER;
+        if wide || (drawn && links_at(a) > 1 && links_at(b) > 1) {
+            world.links[k].rest = -1.0;
+            torn = true;
+        }
+    }
+    if torn {
+        world.links.retain(|l| l.rest >= 0.0);
+    }
+}
+

@@ -1,294 +1,145 @@
-// Crucible's GPU engine: MLS-MPM (Hu et al. 2018). Each substep every particle spreads its
-// mass and momentum (with the push of its own stress) over the grid cells around it, the grid
-// works out one velocity per cell, and every particle reads back how to move. Particles never
-// push each other directly, so nothing squashes into anything or bounces off it.
-//
-// Two grids: one for liquids, one for solids (grains, stone, steel), so sand and water each
-// move as themselves; where both are in a cell, they can't move into each other (sand sinking
-// pushes the water aside) but slide past freely.
-//
-// World units are particle widths; y is down. The grids' sums use fixed-point integer atomics
-// (WGSL has no float atomics).
+// Crucible's GPU engine: every particle in parallel. Liquids hold their density (position-based
+// fluids), and everything else is pushed apart where it overlaps, with friction (Jacobi: each
+// particle sums every push on it and takes the average, so all can run at once). World units
+// are particle widths; y is down.
 
 struct Params {
     n: u32,
     gw: u32,
     gh: u32,
-    radial: u32,
+    cap: u32,
     world: vec2f,
     dt: f32,
-    dx: f32,
+    h: f32,
     gravity: vec2f,
-    p_vol: f32,
+    radial: f32,
+    rho0: f32,
+    eps: f32,
     vmax: f32,
-    wall_friction: f32,
-    // Particle shifting (see `g2p`): how strongly, and a cell's mass at rest per unit of a
-    // particle's mass (how many particles fill a cell).
-    shift: f32,
-    fill: f32,
-    // Water in sand: how fast it is pushed out where they overfill a cell, and the drag
-    // between them where they share one (per second).
-    seep: f32,
-    drag: f32,
-    cohesion: f32,
-    _p4: f32,
-    _p5: f32,
+    poly6_k: f32,
+    spiky_k: f32,
+    tension_k: f32,
+    tension_r6: f32,
+    tension_scale: f32,
+    friction_scale: f32,
+    nlinks: u32,
+    // How fast pushing an overlap apart may launch a solid, and a liquid (past how fast they
+    // were already going that way).
+    sep_solid: f32,
+    sep_liquid: f32,
+    // Settling: substeps a grain must stay slow and held up before it settles, and how hard
+    // (a share of gravity's pull) it must be held up to count.
+    settle_after: f32,
+    support: f32,
+    // Metal's links come grouped so no two in a group share a particle (`colors` groups,
+    // starting at `color_start`), and are solved this many rounds a substep.
+    colors: u32,
+    link_passes: u32,
+    // Rigid pieces (stone), each a run of `members` (`ranges`), moved as one.
+    nbodies: u32,
+    // A rigid piece only strains (and can crack) while hitting something faster than this.
+    crack_speed: f32,
+    // Loose grains (sand, rubble): how fast pushing them apart may launch them, and how much
+    // of the speed they hit with they may bounce back with (they soak up a fall, not spring).
+    sep_grain: f32,
+    grain_bounce: f32,
+    _pad3: f32,
 };
 
-// How each material moves. model: 0 off, 1 liquid, 2 grains (sand: piles and slides), 3 brittle
-// (stone: stiff, cracks into rubble under tension), 4 ductile (steel: stiff, bends and stays
-// bent, tears when drawn out), 5 fixed.
+// One material: how it moves. kind: 0 off, 1 liquid, 2 solid grains, 3 fixed.
 struct Mat {
-    mass: f32,
-    model: u32,
-    mu: f32,
-    lambda: f32,
-    // Grains: how steeply they pile (Drucker-Prager's alpha). Ductile: strain it gives at.
-    // Brittle: stretch it cracks at.
-    a: f32,
-    // Ductile: how much it can give before it tears.
-    b: f32,
+    inv_mass: f32,
     gravity_scale: f32,
-    friction: f32,
+    mu_s: f32,
+    mu_k: f32,
+    kind: u32,
+    visc: f32,
+    tension: f32,
+    // Linked solids (metal): how hard a link pulls back, and how far it stretches before it
+    // gives (takes on its new length).
+    link_k: f32,
+    give: f32,
+    // Grains slower than this (units/s), resting on others, settle: they stay put.
+    sleep: f32,
+    _pad1: f32,
+    _pad2: f32,
+};
+
+// A link between two particles, at rest `rest` apart (made `made` apart).
+struct Link {
+    a: u32,
+    b: u32,
+    rest: f32,
+    made: f32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read_write> pos: array<vec2f>;
 @group(0) @binding(2) var<storage, read_write> vel: array<vec2f>;
-// Per particle: affine velocity C, deformation F (both column-major), and state: J (liquids),
-// broken (1) or not, how much it has given, strain as a share of breaking.
-@group(0) @binding(3) var<storage, read_write> aff: array<vec4f>;
-@group(0) @binding(4) var<storage, read_write> def: array<vec4f>;
-@group(0) @binding(5) var<storage, read_write> st: array<vec4f>;
-@group(0) @binding(6) var<storage, read> mat: array<u32>;
-@group(0) @binding(7) var<storage, read> mats: array<Mat>;
-// Per cell (`CELL_INTS` of them): liquid mass, momentum x, y; solid mass, momentum x, y; the
-// space liquid and solids take up; and how much of the solid mass is grains (fixed point).
-@group(0) @binding(8) var<storage, read_write> grid: array<atomic<i32>>;
-// Per cell, after the update: liquid velocity, solid velocity.
-@group(0) @binding(9) var<storage, read_write> gvel: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> pred: array<vec2f>;
+@group(0) @binding(4) var<storage, read_write> lam: array<f32>;
+@group(0) @binding(5) var<storage, read_write> delta: array<vec2f>;
+@group(0) @binding(6) var<storage, read_write> cnt: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> items: array<u32>;
+@group(0) @binding(8) var<storage, read> mat: array<u32>;
+@group(0) @binding(9) var<storage, read> mats: array<Mat>;
+@group(0) @binding(10) var<storage, read_write> links: array<Link>;
+// How far everything outside its piece (contacts, the floor, water) pushed each particle of a
+// rigid piece this frame, summed: the CPU's stress solve works out the cracks from it.
+@group(0) @binding(11) var<storage, read_write> push: array<vec2f>;
+// Where each group of links starts in `links` (see `colors`).
+@group(0) @binding(12) var<storage, read> color_start: array<u32>;
+// How many substeps each grain has stayed slow and held up (see `finish`).
+@group(0) @binding(13) var<storage, read_write> still: array<u32>;
+@group(0) @binding(14) var<storage, read> members: array<u32>;
+@group(0) @binding(15) var<storage, read> ranges: array<vec2u>;
+// Where each particle of a rigid piece sits in its piece's rest shape.
+@group(0) @binding(16) var<storage, read> rest: array<vec2f>;
 
-const FIX: f32 = 10000.0;
-const CELL_INTS: u32 = 9u;
+const DIAMETER: f32 = 1.0;
+const RADIUS: f32 = 0.5;
 
-fn m2(v: vec4f) -> mat2x2f {
-    return mat2x2f(v.xy, v.zw);
+// The rigid piece particle `i` is in (its index + 1), or 0 if none: packed above the material.
+fn body(i: u32) -> u32 {
+    return mat[i] >> 8u;
 }
 
-fn v4(m: mat2x2f) -> vec4f {
-    return vec4f(m[0], m[1]);
+fn cell_of(p: vec2f) -> vec2i {
+    let c = vec2i(floor(p / P.h));
+    return clamp(c, vec2i(0, 0), vec2i(i32(P.gw) - 1, i32(P.gh) - 1));
 }
 
-fn rot(a: f32) -> mat2x2f {
-    let c = cos(a);
-    let s = sin(a);
-    return mat2x2f(vec2f(c, s), vec2f(-s, c));
+fn keep_in(p: vec2f) -> vec2f {
+    return clamp(p, vec2f(RADIUS, RADIUS), P.world - vec2f(RADIUS, RADIUS));
 }
 
-// The rotation part of F (2D polar decomposition).
-fn polar(f: mat2x2f) -> mat2x2f {
-    return rot(atan2(f[0].y - f[1].x, f[0].x + f[1].y));
-}
-
-// F = U diag(s) V^T: the rotation, then the symmetric rest split into its axes.
-struct Svd {
-    u: mat2x2f,
-    s: vec2f,
-    v: mat2x2f,
-};
-
-fn svd(f: mat2x2f) -> Svd {
-    let r = polar(f);
-    let sym = transpose(r) * f;
-    let a = sym[0].x;
-    let b = 0.5 * (sym[1].x + sym[0].y);
-    let d = sym[1].y;
-    let ang = 0.5 * atan2(2.0 * b, a - d);
-    let v = rot(ang);
-    let mid = 0.5 * (a + d);
-    let half = sqrt(0.25 * (a - d) * (a - d) + b * b);
-    var out: Svd;
-    out.u = r * v;
-    out.s = vec2f(mid + half, mid - half);
-    out.v = v;
-    return out;
-}
-
-fn diag(s: vec2f) -> mat2x2f {
-    return mat2x2f(vec2f(s.x, 0.0), vec2f(0.0, s.y));
-}
-
-fn cell_index(c: vec2i) -> u32 {
-    return u32(c.y) * P.gw + u32(c.x);
-}
-
-fn inside(c: vec2i) -> bool {
-    return c.x >= 0 && c.y >= 0 && c.x < i32(P.gw) && c.y < i32(P.gh);
-}
-
-fn weights(fx: vec2f) -> array<vec2f, 3> {
-    return array<vec2f, 3>(0.5 * (1.5 - fx) * (1.5 - fx), 0.75 - (fx - 1.0) * (fx - 1.0), 0.5 * (fx - 0.5) * (fx - 0.5));
-}
-
-@compute @workgroup_size(256)
-fn clear(@builtin(global_invocation_id) id: vec3u) {
-    let c = id.x;
-    if (c >= P.gw * P.gh) {
-        return;
-    }
-    for (var k = 0u; k < CELL_INTS; k++) {
-        atomicStore(&grid[c * CELL_INTS + k], 0);
-    }
-}
-
-// The stress a particle pushes with (Kirchhoff stress, P F^T).
-fn stress(i: u32, m: Mat) -> mat2x2f {
-    if (m.model == 1u) {
-        // A liquid: pressure from how squeezed it is (none from being stretched: it parts).
-        let j = st[i].x;
-        let p = m.lambda * min(j - 1.0, 0.0) * j;
-        return diag(vec2f(p, p));
-    }
-    let f = m2(def[i]);
-    let j = determinant(f);
-    let r = polar(f);
-    // Fixed-corotated elasticity.
-    return 2.0 * m.mu * (f - r) * transpose(f) + diag(vec2f(1.0, 1.0)) * (m.lambda * (j - 1.0) * j);
-}
-
-@compute @workgroup_size(256)
-fn p2g(@builtin(global_invocation_id) id: vec3u) {
-    let i = id.x;
-    if (i >= P.n) {
-        return;
-    }
-    let m = mats[mat[i]];
-    if (m.model == 0u || m.model == 5u) {
-        return;
-    }
-    let inv_dx = 1.0 / P.dx;
-    let x = pos[i] * inv_dx;
-    let base = vec2i(floor(x - 0.5));
-    let fx = x - vec2f(base);
-    let w = weights(fx);
-    // Its stress and its affine velocity field together (MLS-MPM).
-    let a = stress(i, m) * (-P.dt * P.p_vol * 4.0 * inv_dx * inv_dx) + m2(aff[i]) * m.mass;
-    let mv = vel[i] * m.mass;
-    let phase = select(3u, 0u, m.model == 1u);
-    let grains = m.model == 2u || st[i].y > 0.5;
-    for (var gx = 0; gx < 3; gx++) {
-        for (var gy = 0; gy < 3; gy++) {
-            let c = base + vec2i(gx, gy);
-            if (!inside(c)) {
-                continue;
-            }
-            let dpos = (vec2f(f32(gx), f32(gy)) - fx) * P.dx;
-            let weight = w[gx].x * w[gy].y;
-            let mom = weight * (mv + a * dpos);
-            let cell = cell_index(c) * CELL_INTS;
-            let k = cell + phase;
-            atomicAdd(&grid[k], i32(round(weight * m.mass * FIX)));
-            atomicAdd(&grid[k + 1u], i32(round(mom.x * FIX)));
-            atomicAdd(&grid[k + 2u], i32(round(mom.y * FIX)));
-            atomicAdd(&grid[cell + 6u + select(1u, 0u, phase == 0u)], i32(round(weight * P.p_vol * FIX)));
-            if (grains) {
-                atomicAdd(&grid[cell + 8u], i32(round(weight * m.mass * FIX)));
-            }
-        }
-    }
-}
-
-fn mass_at(c: vec2i, phase: u32) -> f32 {
-    if (!inside(c)) {
+fn poly6(r2: f32) -> f32 {
+    let h2 = P.h * P.h;
+    if (r2 >= h2) {
         return 0.0;
     }
-    return f32(atomicLoad(&grid[cell_index(c) * CELL_INTS + phase])) / FIX;
+    let x = h2 - r2;
+    return P.poly6_k * x * x * x;
 }
 
-// Against the world's walls: nothing moves out through them; solids also grip them.
-fn walls(c: vec2i, v_in: vec2f, friction: f32) -> vec2f {
-    var v = v_in;
-    let edge = 2;
-    if (c.x < edge && v.x < 0.0) {
-        let vn = -v.x;
-        v.x = 0.0;
-        v.y *= max(0.0, 1.0 - friction * vn / max(abs(v.y), 1e-6));
+fn spiky(r: f32) -> f32 {
+    if (r >= P.h) {
+        return 0.0;
     }
-    if (c.x >= i32(P.gw) - edge - 1 && v.x > 0.0) {
-        let vn = v.x;
-        v.x = 0.0;
-        v.y *= max(0.0, 1.0 - friction * vn / max(abs(v.y), 1e-6));
-    }
-    if (c.y < edge && v.y < 0.0) {
-        let vn = -v.y;
-        v.y = 0.0;
-        v.x *= max(0.0, 1.0 - friction * vn / max(abs(v.x), 1e-6));
-    }
-    if (c.y >= i32(P.gh) - edge - 1 && v.y > 0.0) {
-        let vn = v.y;
-        v.y = 0.0;
-        v.x *= max(0.0, 1.0 - friction * vn / max(abs(v.x), 1e-6));
-    }
-    return v;
+    let x = P.h - r;
+    return -P.spiky_k * x * x;
 }
 
-@compute @workgroup_size(256)
-fn update(@builtin(global_invocation_id) id: vec3u) {
-    let ci = id.x;
-    if (ci >= P.gw * P.gh) {
-        return;
+// A liquid's weight in the density solve and against solids (a gas counts as water).
+fn liquid_w(m: Mat) -> f32 {
+    if (m.kind == 3u) {
+        return 0.0;
     }
-    let c = vec2i(i32(ci % P.gw), i32(ci / P.gw));
-    let k0 = ci * CELL_INTS;
-    let ml = f32(atomicLoad(&grid[k0])) / FIX;
-    let ms = f32(atomicLoad(&grid[k0 + 3u])) / FIX;
-    var vl = vec2f(0.0, 0.0);
-    var vs = vec2f(0.0, 0.0);
-    if (ml > 1e-6) {
-        vl = vec2f(f32(atomicLoad(&grid[k0 + 1u])), f32(atomicLoad(&grid[k0 + 2u]))) / FIX / ml;
-    }
-    if (ms > 1e-6) {
-        vs = vec2f(f32(atomicLoad(&grid[k0 + 4u])), f32(atomicLoad(&grid[k0 + 5u]))) / FIX / ms;
-    }
-    let grain_share = f32(atomicLoad(&grid[k0 + 8u])) / FIX / max(ms, 1e-6);
-    if (ml > 1e-6 && ms > 1e-6 && grain_share > 0.5) {
-        // Liquid in grains (water in sand): sand isn't watertight. Where the two together
-        // fill more than the cell, the lighter liquid is pushed up out of it and the grains
-        // settle down through it (buoyancy); and where they share a cell their speeds are
-        // drawn together (drag: the water seeps through slowly). Momentum is kept.
-        let total = ml + ms;
-        let over = (f32(atomicLoad(&grid[k0 + 6u])) + f32(atomicLoad(&grid[k0 + 7u]))) / FIX / (P.dx * P.dx) - 1.0;
-        let gl = length(P.gravity);
-        if (over > 0.0 && gl > 1e-6) {
-            let down = P.gravity / gl;
-            let push = P.seep * over;
-            vl -= down * (push * ms / total);
-            vs += down * (push * ml / total);
-        }
-        let rel = vs - vl;
-        let k = 1.0 - exp(-P.drag * P.dt);
-        vs -= rel * (k * ml / total);
-        vl += rel * (k * ms / total);
-    } else if (ml > 1e-6 && ms > 1e-6) {
-        // Liquid against a solid (stone, steel): they can't move into each other (along the
-        // solid's surface, facing out of it), and slide past freely. Momentum is kept.
-        let grad = vec2f(mass_at(c + vec2i(1, 0), 3u) - mass_at(c - vec2i(1, 0), 3u), mass_at(c + vec2i(0, 1), 3u) - mass_at(c - vec2i(0, 1), 3u));
-        let gl = length(grad);
-        if (gl > 1e-6) {
-            let n = -grad / gl;
-            let closing = dot(vs - vl, n);
-            if (closing > 0.0) {
-                let total = ml + ms;
-                vs -= n * (closing * ml / total);
-                vl += n * (closing * ms / total);
-            }
-        }
-    }
-    gvel[ci] = vec4f(walls(c, vl, 0.0), walls(c, vs, P.wall_friction));
+    return m.inv_mass;
 }
 
 fn gravity_at(p: vec2f) -> vec2f {
-    if (P.radial != 0u) {
+    if (P.radial > 0.5) {
         let to = P.world * 0.5 - p;
         let d = length(to);
         if (d < 1e-4) {
@@ -300,134 +151,605 @@ fn gravity_at(p: vec2f) -> vec2f {
 }
 
 @compute @workgroup_size(256)
-fn g2p(@builtin(global_invocation_id) id: vec3u) {
+fn clear(@builtin(global_invocation_id) id: vec3u) {
+    let c = id.x;
+    if (c >= P.gw * P.gh) {
+        return;
+    }
+    atomicStore(&cnt[c], 0u);
+}
+
+@compute @workgroup_size(256)
+fn predict(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
     if (i >= P.n) {
         return;
     }
-    let m = mats[mat[i]];
-    if (m.model == 0u || m.model == 5u) {
+    let m = mats[mat[i] & 255u];
+    if (m.kind == 3u || m.kind == 0u) {
         vel[i] = vec2f(0.0, 0.0);
+        pred[i] = pos[i];
         return;
     }
-    let inv_dx = 1.0 / P.dx;
-    let x = pos[i] * inv_dx;
-    let base = vec2i(floor(x - 0.5));
-    let fx = x - vec2f(base);
-    let w = weights(fx);
-    let solid = m.model != 1u;
-    var v = vec2f(0.0, 0.0);
-    var b = mat2x2f(vec2f(0.0, 0.0), vec2f(0.0, 0.0));
-    // (And how the mass of its own kind lies around it: for shifting, below.)
-    let dw = array<vec2f, 3>(fx - 1.5, -2.0 * (fx - 1.0), fx - 0.5);
-    let phase = select(0u, 3u, solid);
-    var here = 0.0;
-    var slope = vec2f(0.0, 0.0);
-    for (var gx = 0; gx < 3; gx++) {
-        for (var gy = 0; gy < 3; gy++) {
-            let c = base + vec2i(gx, gy);
-            if (!inside(c)) {
-                continue;
-            }
-            let dpos = (vec2f(f32(gx), f32(gy)) - fx) * P.dx;
-            let weight = w[gx].x * w[gy].y;
-            let g = gvel[cell_index(c)];
-            let gv = select(g.xy, g.zw, solid);
-            v += weight * gv;
-            b += (4.0 * inv_dx * inv_dx * weight) * mat2x2f(gv * dpos.x, gv * dpos.y);
-            let cm = f32(atomicLoad(&grid[cell_index(c) * CELL_INTS + phase])) / FIX;
-            here += weight * cm;
-            slope += cm * vec2f(dw[gx].x * w[gy].y, w[gx].x * dw[gy].y) * inv_dx;
-        }
-    }
-    // Gravity on the particle (each by its own share).
-    v += gravity_at(pos[i]) * (m.gravity_scale * P.dt);
+    var v = vel[i] + gravity_at(pos[i]) * (m.gravity_scale * P.dt);
     let s = length(v);
     if (s > P.vmax) {
         v *= P.vmax / s;
     }
     vel[i] = v;
-    aff[i] = v4(b);
-    // Particle shifting: a liquid or loose grain inside its material (not at a free surface,
-    // which would spread) is nudged from where its kind is crowded towards where it is
-    // sparse. Only its position: no speed comes of it. Without it, particles bunch up and
-    // leave holes (MPM keeps the volume, not their spacing).
-    var shift = vec2f(0.0, 0.0);
-    let loose = m.model == 2u || st[i].y > 0.5;
-    let rest = P.fill * m.mass;
-    if (loose && here > 0.85 * rest) {
-        shift = -P.shift * P.dx * P.dx * slope / rest;
-        let l = length(shift);
-        let most = 0.04 * P.dx;
-        if (l > most) {
-            shift *= most / l;
-        }
-    }
-    pos[i] = clamp(pos[i] + v * P.dt + shift, vec2f(P.dx, P.dx), P.world - vec2f(P.dx, P.dx));
+    pred[i] = keep_in(pos[i] + v * P.dt);
+}
 
-    var state = st[i];
-    if (m.model == 1u) {
-        // How squeezed it is: followed along with the flow, and eased towards how much liquid
-        // is actually around it (the grid's). Followed alone it drifts, and particles bunched
-        // up in some places while leaving holes in others; measured alone, it shook apart.
-        let followed = state.x * (1.0 + P.dt * (b[0].x + b[1].y));
-        let measured = rest / max(here, 1e-3);
-        state.x = clamp(mix(followed, measured, P.shift), 0.6, 1.4);
-        st[i] = state;
+@compute @workgroup_size(256)
+fn bin(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if (i >= P.n) {
         return;
     }
-    // Solids: deformation follows the flow, then each material's own limits.
-    var f = (diag(vec2f(1.0, 1.0)) + P.dt * b) * m2(def[i]);
-    let broken = state.y > 0.5;
-    if (m.model == 2u || broken) {
-        // Grains (and anything broken into rubble): no pull at all, and sliding once pressed
-        // past the angle they pile at (Drucker-Prager, after Klar et al. 2016).
-        let d = svd(f);
-        let e = log(max(abs(d.s), vec2f(1e-4, 1e-4)));
-        let tr = e.x + e.y;
-        let dev = e - vec2f(0.5 * tr, 0.5 * tr);
-        let dn = length(dev);
-        var e2 = e;
-        if (tr >= P.cohesion) {
-            // Pulled apart past what its little stickiness holds: it lets go.
-            e2 = e * (P.cohesion / max(tr, 1e-6));
-        } else if (tr >= 0.0) {
-            // (A little stretch it holds, like damp sand: a small spread doesn't open a gap.)
-            e2 = e;
-        } else {
-            let give = dn + (m.lambda + m.mu) / m.mu * tr * m.a;
-            if (give > 0.0 && dn > 1e-8) {
-                e2 = e - give * dev / dn;
+    let c = cell_of(pred[i]);
+    let ci = u32(c.y) * P.gw + u32(c.x);
+    let slot = atomicAdd(&cnt[ci], 1u);
+    if (slot < P.cap) {
+        items[ci * P.cap + slot] = i;
+    }
+}
+
+@compute @workgroup_size(256)
+fn lambda(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if (i >= P.n) {
+        return;
+    }
+    let mi = mats[mat[i] & 255u];
+    if (mi.kind != 1u) {
+        lam[i] = 0.0;
+        return;
+    }
+    let p = pred[i];
+    let c = cell_of(p);
+    let h2 = P.h * P.h;
+    var rho = poly6(0.0);
+    var grad_i = vec2f(0.0, 0.0);
+    var sum_g2 = 0.0;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let nc = c + vec2i(dx, dy);
+            if (nc.x < 0 || nc.y < 0 || nc.x >= i32(P.gw) || nc.y >= i32(P.gh)) {
+                continue;
             }
-        }
-        f = d.u * diag(exp(e2)) * transpose(d.v);
-    } else if (m.model == 4u) {
-        // Ductile: strained past its give, it takes on the new shape (it bends and stays
-        // bent); past its ductility, it tears and is a loose bit from then on.
-        let d = svd(f);
-        let e = log(max(abs(d.s), vec2f(1e-4, 1e-4)));
-        let tr = e.x + e.y;
-        let dev = e - vec2f(0.5 * tr, 0.5 * tr);
-        let dn = length(dev);
-        if (dn > m.a) {
-            state.z += dn - m.a;
-            let e2 = vec2f(0.5 * tr, 0.5 * tr) + dev * (m.a / dn);
-            f = d.u * diag(exp(e2)) * transpose(d.v);
-            if (state.z > m.b) {
-                state.y = 1.0;
+            let ci = u32(nc.y) * P.gw + u32(nc.x);
+            let count = min(atomicLoad(&cnt[ci]), P.cap);
+            for (var k = 0u; k < count; k++) {
+                let j = items[ci * P.cap + k];
+                if (j == i) {
+                    continue;
+                }
+                let mj = mats[mat[j] & 255u];
+                if (mj.kind == 0u) {
+                    continue;
+                }
+                let d = p - pred[j];
+                let r2 = dot(d, d);
+                if (r2 < h2) {
+                    rho += poly6(r2);
+                    let r = sqrt(r2);
+                    if (r > 1e-5) {
+                        let g = d / r * (spiky(r) / P.rho0);
+                        grad_i += g;
+                        sum_g2 += liquid_w(mj) * dot(g, g);
+                    }
+                }
             }
-        }
-        state.w = dn / m.a;
-    } else if (m.model == 3u) {
-        // Brittle: stretched past what it holds along any axis, it cracks, and is rubble
-        // from then on.
-        let d = svd(f);
-        let stretch = max(abs(d.s.x), abs(d.s.y)) - 1.0;
-        state.w = max(stretch, 0.0) / m.a;
-        if (stretch > m.a) {
-            state.y = 1.0;
         }
     }
-    def[i] = v4(f);
-    st[i] = state;
+    // Only pushes: a free surface doesn't clump.
+    let C = max(rho / P.rho0 - 1.0, 0.0);
+    sum_g2 += liquid_w(mi) * dot(grad_i, grad_i);
+    lam[i] = -C / (sum_g2 + P.eps);
+}
+
+// The liquid's pressure, on liquid and on what is in it (into `delta`).
+@compute @workgroup_size(256)
+fn solve(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if (i >= P.n) {
+        return;
+    }
+    delta[i] = vec2f(0.0, 0.0);
+    let mi = mats[mat[i] & 255u];
+    if (mi.kind == 3u || mi.kind == 0u) {
+        return;
+    }
+    let p = pred[i];
+    let c = cell_of(p);
+    let h2 = P.h * P.h;
+    let li = lam[i];
+    let i_liquid = mi.kind == 1u;
+    var dp = vec2f(0.0, 0.0);
+    var any_liquid = i_liquid;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let nc = c + vec2i(dx, dy);
+            if (nc.x < 0 || nc.y < 0 || nc.x >= i32(P.gw) || nc.y >= i32(P.gh)) {
+                continue;
+            }
+            let ci = u32(nc.y) * P.gw + u32(nc.x);
+            let count = min(atomicLoad(&cnt[ci]), P.cap);
+            for (var k = 0u; k < count; k++) {
+                let j = items[ci * P.cap + k];
+                if (j == i) {
+                    continue;
+                }
+                let mj = mats[mat[j] & 255u];
+                // (A solid feels only the liquid around it.)
+                if (mj.kind == 0u || (!i_liquid && mj.kind != 1u)) {
+                    continue;
+                }
+                let d = p - pred[j];
+                let r2 = dot(d, d);
+                if (r2 >= h2 || r2 < 1e-12) {
+                    continue;
+                }
+                let r = sqrt(r2);
+                dp += d / r * ((li + lam[j]) * spiky(r));
+                any_liquid = true;
+            }
+        }
+    }
+    if (any_liquid) {
+        var dl = dp * (liquid_w(mi) / P.rho0);
+        let l = length(dl);
+        if (l > 0.5) {
+            dl *= 0.5 / l;
+        }
+        delta[i] = dl;
+    }
+}
+
+const TOUCH_OMEGA: f32 = 2.0;
+/// How close water and loose grains may come (a share of a width; see `touch`).
+const POROUS_CONTACT: f32 = 0.8;
+/// Water pressed by sand is lifted this share of its push straight up, so sand settling into
+/// water pushes the water up out of its way (rather than trapping it under, or in, the sand).
+const SAND_LIFT: f32 = 0.6;
+/// How much of their friction grains keep under water.
+const WET_FRICTION: f32 = 0.4;
+
+// Overlaps pushed apart (except liquid against liquid: its density does that), with friction
+// between solids; each particle's pushes averaged (into `delta`).
+@compute @workgroup_size(256)
+fn touch(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if (i >= P.n) {
+        return;
+    }
+    delta[i] = vec2f(0.0, 0.0);
+    let mi = mats[mat[i] & 255u];
+    if (mi.kind == 3u || mi.kind == 0u) {
+        return;
+    }
+    let p = pred[i];
+    let moved_i = p - pos[i];
+    let c = cell_of(p);
+    let i_liquid = mi.kind == 1u;
+    var dp = vec2f(0.0, 0.0);
+    var touches = 0.0;
+    var wet = false;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let nc = c + vec2i(dx, dy);
+            if (nc.x < 0 || nc.y < 0 || nc.x >= i32(P.gw) || nc.y >= i32(P.gh)) {
+                continue;
+            }
+            let ci = u32(nc.y) * P.gw + u32(nc.x);
+            let count = min(atomicLoad(&cnt[ci]), P.cap);
+            for (var k = 0u; k < count; k++) {
+                let j = items[ci * P.cap + k];
+                if (j == i) {
+                    continue;
+                }
+                let mj = mats[mat[j] & 255u];
+                let j_liquid = mj.kind == 1u;
+                // (Bits of one rigid piece don't push each other: the piece holds its shape.)
+                if (mj.kind == 0u || (i_liquid && j_liquid) || (body(i) != 0u && body(i) == body(j))) {
+                    continue;
+                }
+                let d = p - pred[j];
+                let r2 = dot(d, d);
+                if (j_liquid && r2 < 2.25 * DIAMETER * DIAMETER) {
+                    wet = true;
+                }
+                // (Water and loose grains touch closer than a width: sand isn't watertight, and
+                // water seeps up through the gaps between its grains rather than being trapped
+                // under a layer of it. Stone and steel stay watertight.)
+                let loose_j = mj.kind == 2u && body(j) == 0u && mj.link_k == 0.0;
+                let loose_i = mi.kind == 2u && body(i) == 0u && mi.link_k == 0.0;
+                let porous = (i_liquid && loose_j) || (j_liquid && loose_i);
+                let reach = select(DIAMETER, POROUS_CONTACT, porous);
+                if (r2 >= reach * reach || r2 < 1e-12) {
+                    continue;
+                }
+                let r = sqrt(r2);
+                let n = d / r;
+                var wi = mi.inv_mass;
+                var wj = mj.inv_mass;
+                if (i_liquid || j_liquid) {
+                    wi = liquid_w(mi);
+                    wj = liquid_w(mj);
+                }
+                if (mj.kind == 3u) {
+                    wj = 0.0;
+                }
+                let share = wi / max(wi + wj, 1e-9);
+                let pen = reach - r;
+                var push = n * (pen * share);
+                // (Water pressed by sand is also lifted, so it rises out of the sand's way.)
+                if (porous && i_liquid) {
+                    let g = gravity_at(p);
+                    let gl = length(g);
+                    if (gl > 1e-6) {
+                        push += -g / gl * (pen * share * SAND_LIFT);
+                    }
+                }
+                // Friction: the pair's sideways slip this substep, held while it is small
+                // against how hard they press, else slowed.
+                if (!i_liquid && !j_liquid) {
+                    let slip = moved_i - (pred[j] - pos[j]);
+                    let side = slip - n * dot(slip, n);
+                    let s = length(side);
+                    // (Underwater grains slide far more easily: the water's pressure in the gaps
+                    // between them holds them a little apart, rather than squeezing them into
+                    // lumps that hold their shape. `lam` marks a solid wet.)
+                    let wet = select(1.0, WET_FRICTION, lam[i] > 0.5 || (mj.kind != 1u && lam[j] > 0.5));
+                    let mu_s = min(mi.mu_s, mj.mu_s) * P.friction_scale * wet;
+                    let mu_k = min(mi.mu_k, mj.mu_k) * P.friction_scale * wet;
+                    if (s > 1e-9) {
+                        if (s <= mu_s * pen) {
+                            push -= side * share;
+                        } else {
+                            push -= side * (min(mu_k * pen / s, 1.0) * share);
+                        }
+                    }
+                }
+                dp += push;
+                touches += 1.0;
+            }
+        }
+    }
+    // Averaged over everything it touches, then overrelaxed (a plain average is too timid: a
+    // heap's weight squashed the grains at its bottom into each other).
+    if (touches > 0.0) {
+        delta[i] = dp * min(TOUCH_OMEGA / touches, 1.0);
+    }
+    // (Whether it touches liquid, for settling: `lam` is the liquid's own, unused for a solid
+    // until the next pass sets it back to zero.)
+    if (!i_liquid) {
+        lam[i] = select(0.0, 1.0, wet);
+    }
+}
+
+@compute @workgroup_size(256)
+fn apply(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if (i >= P.n) {
+        return;
+    }
+    let m = mats[mat[i] & 255u];
+    if (m.kind == 3u || m.kind == 0u) {
+        return;
+    }
+    let p = pred[i] + delta[i];
+    var q = keep_in(p);
+    // The world's walls grip grains: pressed against one, they don't slide along it.
+    if (m.kind == 2u && any(q != p)) {
+        let grip = min(m.mu_s * P.friction_scale * 2.0, 1.0);
+        if (q.y != p.y) {
+            q.x = mix(q.x, pos[i].x, grip);
+        }
+        if (q.x != p.x) {
+            q.y = mix(q.y, pos[i].y, grip);
+        }
+    }
+    pred[i] = q;
+}
+
+@compute @workgroup_size(256)
+fn finish(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if (i >= P.n) {
+        return;
+    }
+    let m = mats[mat[i] & 255u];
+    if (m.kind == 3u || m.kind == 0u) {
+        return;
+    }
+    // The velocity is how far it moved, except that the solver's pushes may add at most a
+    // little speed in the direction they pushed (past what it already had that way): pushing a
+    // deep overlap apart moves things, but doesn't launch them.
+    let before = vel[i];
+    var v = (pred[i] - pos[i]) / P.dt;
+    let push = v - before;
+    let pl = length(push);
+    if (pl > 1e-6) {
+        let d = push / pl;
+        var extra = P.sep_solid;
+        var bounce = 0.0;
+        if (m.kind == 1u) {
+            extra = P.sep_liquid;
+        } else if (m.link_k == 0.0 && body(i) == 0u) {
+            extra = P.sep_grain;
+            bounce = P.grain_bounce * max(-dot(before, d), 0.0);
+        }
+        let allowed = max(dot(before, d), 0.0) + extra + bounce;
+        let along = dot(v, d);
+        if (along > allowed) {
+            v -= d * (along - allowed);
+        }
+    }
+    let s = length(v);
+    if (s > P.vmax) {
+        v *= P.vmax / s;
+    }
+    // Settling (as on the CPU): a grain held up against gravity (the solver pushed it back
+    // up by a good share of gravity's pull this substep) and barely moving, for long enough
+    // that anything starting to topple has got going, stays put; so the solver's tiny
+    // corrections can't add up into a pile creeping flat. Linked solids (metal) don't.
+    // (Grains touching water never settle: underwater sand has to keep sinking and slumping,
+    // pushing the water out, and the water holding it up isn't a floor.)
+    if (m.kind == 2u && m.sleep > 0.0 && m.link_k == 0.0 && body(i) == 0u && lam[i] == 0.0) {
+        let g = gravity_at(pos[i]) * m.gravity_scale;
+        let gl = length(g);
+        let free = pos[i] + before * P.dt;
+        let held = gl > 1e-6 && dot(pred[i] - free, -g / gl) >= P.support * gl * P.dt * P.dt;
+        if ((held || gl <= 1e-6) && length(v) < m.sleep) {
+            still[i] = still[i] + 1u;
+        } else {
+            still[i] = 0u;
+        }
+        if (f32(still[i]) >= P.settle_after) {
+            vel[i] = vec2f(0.0, 0.0);
+            pred[i] = pos[i];
+            return;
+        }
+    }
+    vel[i] = v;
+    pos[i] = pred[i];
+}
+
+// Liquids: XSPH viscosity (velocity eased towards the neighbours') and surface tension as
+// cohesion (Akinci et al. 2013), into `delta` as the new velocity.
+@compute @workgroup_size(256)
+fn viscosity(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if (i >= P.n) {
+        return;
+    }
+    let vi = vel[i];
+    delta[i] = vi;
+    let mi_id = mat[i] & 255u;
+    let mi = mats[mi_id];
+    if (mi.kind != 1u) {
+        return;
+    }
+    let p = pos[i];
+    let c = cell_of(p);
+    let h2 = P.h * P.h;
+    var sum = vec2f(0.0, 0.0);
+    var wsum = 0.0;
+    var pull = vec2f(0.0, 0.0);
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let nc = c + vec2i(dx, dy);
+            if (nc.x < 0 || nc.y < 0 || nc.x >= i32(P.gw) || nc.y >= i32(P.gh)) {
+                continue;
+            }
+            let ci = u32(nc.y) * P.gw + u32(nc.x);
+            let count = min(atomicLoad(&cnt[ci]), P.cap);
+            for (var k = 0u; k < count; k++) {
+                let j = items[ci * P.cap + k];
+                if (j == i || (mat[j] & 255u) != mi_id) {
+                    continue;
+                }
+                let d = pos[j] - p;
+                let r2 = dot(d, d);
+                if (r2 >= h2) {
+                    continue;
+                }
+                let l = sqrt(r2);
+                let w = 1.0 - l / P.h;
+                sum += (vel[j] - vi) * w;
+                wsum += w;
+                if (l > 1e-6) {
+                    let a = (P.h - l) * (P.h - l) * (P.h - l);
+                    let b = l * l * l;
+                    var kk = a * b;
+                    if (2.0 * l <= P.h) {
+                        kk = 2.0 * a * b - P.tension_r6;
+                    }
+                    pull += d / l * (kk * P.tension_k);
+                }
+            }
+        }
+    }
+    var v = vi;
+    if (wsum > 0.0) {
+        v += sum * (mi.visc / wsum);
+    }
+    v += pull * (mi.tension * P.tension_scale);
+    delta[i] = v;
+}
+
+@compute @workgroup_size(256)
+fn commit(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if (i >= P.n) {
+        return;
+    }
+    vel[i] = delta[i];
+}
+
+// --- Rigid pieces (stone) ---
+
+var<workgroup> sums: array<vec4f, 256>;
+
+// Adds up `sums` across the group (into sums[0]).
+fn total(t: u32) {
+    workgroupBarrier();
+    for (var half = 128u; half > 0u; half >>= 1u) {
+        if (t < half) {
+            sums[t] += sums[t + half];
+        }
+        workgroupBarrier();
+    }
+}
+
+// One rigid piece per group of threads: its centre and turn now (fitting its rest shape to
+// where its bits have been pushed), and every bit put back into that shape. `record`: also
+// add up how far the outside pushed each bit this substep (once a substep, after the first
+// contact pass, as the CPU's one pass does).
+fn fit_shape(b: u32, t: u32, record: bool) {
+    let r = ranges[b];
+    let count = f32(r.y - r.x);
+    var s = vec4f(0.0, 0.0, 0.0, 0.0);
+    for (var k = r.x + t; k < r.y; k += 256u) {
+        let i = members[k];
+        s += vec4f(pred[i], rest[i]);
+    }
+    sums[t] = s;
+    total(t);
+    let c = sums[0].xy / count;
+    let rc = sums[0].zw / count;
+    workgroupBarrier();
+    s = vec4f(0.0, 0.0, 0.0, 0.0);
+    for (var k = r.x + t; k < r.y; k += 256u) {
+        let i = members[k];
+        let p = pred[i] - c;
+        let q = rest[i] - rc;
+        s += vec4f(p.x * q.x, p.x * q.y, p.y * q.x, p.y * q.y);
+    }
+    sums[t] = s;
+    total(t);
+    let a = sums[0];
+    let angle = atan2(a.z - a.y, a.x + a.w);
+    let cs = cos(angle);
+    let sn = sin(angle);
+    for (var k = r.x + t; k < r.y; k += 256u) {
+        let i = members[k];
+        if (record) {
+            // (Where it would be with nothing in the way: where it was, at its speed.)
+            push[i] += pred[i] - (pos[i] + vel[i] * P.dt);
+        }
+        let q = rest[i] - rc;
+        pred[i] = c + vec2f(cs * q.x - sn * q.y, sn * q.x + cs * q.y);
+    }
+}
+
+@compute @workgroup_size(256)
+fn shapes(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+    fit_shape(wg.x, t, false);
+}
+
+@compute @workgroup_size(256)
+fn shapes_record(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+    fit_shape(wg.x, t, true);
+}
+
+// After a substep, each rigid piece's bits share one motion: the piece's average velocity
+// and its spin (which takes out the jitter fitting its shape leaves, and the bounce pushing it
+// out of what it hit would give each bit on its own).
+@compute @workgroup_size(256)
+fn rigid_vel(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+    let r = ranges[wg.x];
+    let count = f32(r.y - r.x);
+    var s = vec4f(0.0, 0.0, 0.0, 0.0);
+    for (var k = r.x + t; k < r.y; k += 256u) {
+        let i = members[k];
+        s += vec4f(pos[i], vel[i]);
+    }
+    sums[t] = s;
+    total(t);
+    let c = sums[0].xy / count;
+    let v = sums[0].zw / count;
+    workgroupBarrier();
+    s = vec4f(0.0, 0.0, 0.0, 0.0);
+    for (var k = r.x + t; k < r.y; k += 256u) {
+        let i = members[k];
+        let q = pos[i] - c;
+        let u = vel[i] - v;
+        s += vec4f(q.x * u.y - q.y * u.x, dot(q, q), 0.0, 0.0);
+    }
+    sums[t] = s;
+    total(t);
+    let spin = sums[0].x / max(sums[0].y, 1e-6);
+    for (var k = r.x + t; k < r.y; k += 256u) {
+        let i = members[k];
+        let q = pos[i] - c;
+        vel[i] = v + vec2f(-q.y, q.x) * spin;
+    }
+}
+
+// --- Links (metal) ---
+
+const LINK_THREADS: u32 = 1024u;
+
+// All of a substep's link work in one go, by one group of threads that wait for each other
+// between steps (no handing back to the CPU between them). First each link strained past its
+// give takes on (most of) its new length: the metal bends and stays bent. Then, round after
+// round, the links are pulled back to length group by group: links in a group share no
+// particle, so each is solved whole at once, and each group sees the last's corrections (as
+// the CPU solves them, one after another: stiff, as metal is).
+@compute @workgroup_size(1024)
+fn links_all(@builtin(local_invocation_index) t: u32) {
+    for (var k = t; k < P.nlinks; k += LINK_THREADS) {
+        let l = links[k];
+        if (l.rest <= 0.0) {
+            continue;
+        }
+        let m = mats[mat[l.a] & 255u];
+        let len = length(pred[l.b] - pred[l.a]);
+        if (len < 1e-6) {
+            continue;
+        }
+        let strain = (len - l.rest) / l.rest;
+        if (abs(strain) > m.give) {
+            links[k].rest = max(l.rest + (len - l.rest) * (1.0 - m.give / abs(strain)), 0.95 * DIAMETER);
+        }
+    }
+    storageBarrier();
+    workgroupBarrier();
+    for (var round = 0u; round < P.link_passes; round++) {
+        for (var c = 0u; c < P.colors; c++) {
+            for (var k = color_start[c] + t; k < color_start[c + 1u]; k += LINK_THREADS) {
+                let l = links[k];
+                if (l.rest <= 0.0) {
+                    continue;
+                }
+                let ma = mats[mat[l.a] & 255u];
+                let mb = mats[mat[l.b] & 255u];
+                var wa = ma.inv_mass;
+                var wb = mb.inv_mass;
+                if (ma.kind == 3u) {
+                    wa = 0.0;
+                }
+                if (mb.kind == 3u) {
+                    wb = 0.0;
+                }
+                if (wa + wb <= 0.0) {
+                    continue;
+                }
+                let pa = pred[l.a];
+                let pb = pred[l.b];
+                let d = pb - pa;
+                let len = length(d);
+                if (len < 1e-6) {
+                    continue;
+                }
+                let fix = d * ((len - l.rest) / len * ma.link_k / (wa + wb));
+                pred[l.a] = pa + fix * wa;
+                pred[l.b] = pb - fix * wb;
+            }
+            storageBarrier();
+            workgroupBarrier();
+        }
+    }
 }

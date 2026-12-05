@@ -1198,6 +1198,11 @@ const PROPS: [MaterialProps; 68] = [
 /// everyday pressure.
 const CARBON_SUBLIMES: f32 = 3642.0;
 
+/// A liquid's viscosity coefficient at room temperature (see `liquid_viscosity`).
+pub(crate) fn water_viscosity(m: Material) -> f32 {
+    liquid_viscosity(m, AMBIENT_TEMP)
+}
+
 /// A liquid's XSPH viscosity coefficient at temperature `t` (deg C); 0 for non-liquids.
 pub(crate) fn liquid_viscosity(m: Material, t: f32) -> f32 {
     let Some(v) = m.props().liquid else { return 0.0 };
@@ -1658,10 +1663,6 @@ pub struct World {
     /// none): to everything else they are as fixed as walls.
     pub(crate) sleep: crate::sleep::Sleep,
     pub(crate) fixed: Vec<bool>,
-    /// On the GPU engine: each particle's MPM state (see gpu.rs), and whose it is (a particle
-    /// id), so a particle that wasn't there last frame starts fresh.
-    pub(crate) mpm: Vec<crate::gpu::State>,
-    mpm_ids: Vec<u32>,
     cand_at: Vec<Vec2>,
     cand_valid: bool,
     /// How far each contact was pushed apart this substep (its normal "impulse" in position
@@ -1843,8 +1844,6 @@ impl World {
             cand_count: Vec::new(),
             sleep: Default::default(),
             fixed: Vec::new(),
-            mpm: Vec::new(),
-            mpm_ids: Vec::new(),
             cand_at: Vec::new(),
             cand_valid: false,
             pair_push: Vec::new(),
@@ -2141,43 +2140,62 @@ impl World {
         self.stats.total_ms = ms;
     }
 
-    /// Before a GPU step: an MPM state for every particle, fresh for any that weren't there
-    /// (by id) last frame.
-    pub(crate) fn mpm_align(&mut self) {
+    /// After a step on the GPU, the cracking (on the CPU, as in `step`): the outside pushes
+    /// on each rigid piece's particles summed over the frame (`raw`, from the GPU), scaled per
+    /// piece to the force that changed its motion (see `commit_outside_push`; here over the
+    /// whole frame, against how everything was moving as it began, `v0`), then the stress
+    /// solve, cracking the most overloaded bonds and splitting pieces along them. `h` is the
+    /// GPU's substep.
+    pub(crate) fn gpu_crack(&mut self, dt: f32, h: f32, raw: &[Vec2], v0: &[Vec2]) {
         let n = self.len();
-        self.mpm.resize(n, crate::gpu::FRESH);
-        self.mpm_ids.resize(n, u32::MAX);
-        for i in 0..n {
-            if self.mpm_ids[i] != self.ids[i] {
-                self.mpm_ids[i] = self.ids[i];
-                self.mpm[i] = crate::gpu::FRESH;
+        if self.bonds.is_empty() || raw.len() != n || v0.len() != n {
+            return;
+        }
+        if self.bodies_dirty || self.bodies.body_of.len() != n {
+            self.rebuild_bodies();
+        }
+        self.outside.clear();
+        self.outside.resize(n, Vec2::ZERO);
+        self.load.resize(n, Vec2::ZERO);
+        self.stress_u.resize(n, Vec2::ZERO);
+        self.progress.resize(n, 0.0);
+        let sp = self.space();
+        for &(s, e) in &self.bodies.ranges {
+            let m = &self.bodies.members[s as usize..e as usize];
+            let Some(&first) = m.first() else { continue };
+            let scale = self.mat[first as usize].props().gravity_scale;
+            let (mut dv, mut sum, mut g) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO);
+            for &i in m {
+                let i = i as usize;
+                g += sp.gravity_at(self.pos[i]) * scale;
+                dv += self.vel[i] - v0[i];
+                sum += raw[i];
             }
+            // Summed over the frame's substeps: each substep's change in velocity times its
+            // length, less gravity's pull over it.
+            let wanted = dv * h - g * (h * dt);
+            let r2 = sum.length_squared();
+            // (Up as well as down: the GPU's averaged contact passes push less than the CPU's one
+            // full pass, so its pushes give where the force acts, and the momentum how much.)
+            let k = if r2 > 1e-12 { (wanted.dot(sum) / r2).clamp(0.0, 50.0) } else { 0.0 };
+            for &i in m {
+                self.outside[i as usize] = raw[i as usize] * k;
+            }
+        }
+        self.smooth_loads(dt, h);
+        let fastest = Material::ALL.iter().filter_map(|m| m.props().strength).fold(1.0f32, |a, s| a.max(s.crack_speed));
+        let rounds = (self.params.crack_rounds as f32 * fastest).ceil() as u32;
+        for round in 0..rounds {
+            if !self.solve_stress(dt, h, round) {
+                break;
+            }
+            self.rebuild_bodies();
         }
     }
 
-    /// After a GPU step: what broke there, made so here. Cracked stone is rubble (its bonds
-    /// go, so it is drawn and counted as loose bits), and torn steel loose bits (its links
-    /// go). The Stress view shows how near each stone bond is to cracking.
-    pub(crate) fn gpu_broken(&mut self) {
-        let n = self.len();
-        if self.mpm.len() != n {
-            return;
-        }
-        let broken = |i: u32| self.mpm.get(i as usize).is_some_and(|s| s[9] > 0.5);
-        let before = self.bonds.len();
-        let keep: Vec<bool> = self.bonds.iter().map(|b| !broken(b.a) && !broken(b.b)).collect();
-        let mut k = keep.iter();
-        self.bonds.retain(|_| *k.next().unwrap());
-        if self.bonds.len() != before {
-            self.bodies_dirty = true;
-        }
-        let keep: Vec<bool> = self.links.iter().map(|l| !broken(l.a) && !broken(l.b)).collect();
-        let mut k = keep.iter();
-        self.links.retain(|_| *k.next().unwrap());
-        let mpm = &self.mpm;
-        for b in self.bonds.iter_mut() {
-            b.stress = mpm[b.a as usize][11].max(mpm[b.b as usize][11]).min(1.5);
-        }
+    /// The liquid's rest density and its constraint-gradient sum (see `lattice_density`).
+    pub(crate) fn gpu_rest(&self) -> (f32, f32) {
+        (self.rest_density, self.rest_grad_sum)
     }
 
     /// Take away every particle that isn't `wanted` (the materials an engine can't do yet).
@@ -2276,10 +2294,6 @@ impl World {
         retain(&mut self.stress_u, keep);
         retain(&mut self.load, keep);
         retain(&mut self.ids, keep);
-        if self.mpm.len() == keep.len() && self.mpm_ids.len() == keep.len() {
-            retain(&mut self.mpm, keep);
-            retain(&mut self.mpm_ids, keep);
-        }
         // Bonds follow their particles to the new indices; bonds to erased particles go.
         let mut new_index = vec![u32::MAX; keep.len()];
         let mut next = 0u32;
