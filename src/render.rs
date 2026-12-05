@@ -18,6 +18,10 @@ use macroquad::material::Material as Shader;
 const WATER_SPLAT: f32 = 2.6;
 const WALL_SPLAT: f32 = 3.0;
 const SAND_SPLAT: f32 = 3.0;
+/// How much bigger liquids' and grains' blobs are drawn on the GPU engine (sand most: as it
+/// flows there its grains part into streaks, and its blobs merging hides the gaps).
+const GPU_WATER_GROWTH: f32 = 1.35;
+const GPU_SAND_GROWTH: f32 = 1.7;
 /// Field strength of one splat at its centre. The shaders cut the field at `T` (0.35), so a
 /// lone droplet still shows as a small drop, while a body of water saturates.
 const SPLAT_INTENSITY: f32 = 0.5;
@@ -1235,6 +1239,9 @@ impl Renderer {
             }
         };
         let k = SPLAT_INTENSITY;
+        // (On the GPU engine liquids and grains lie less evenly than the CPU's lattice: their
+        // blobs are drawn bigger, so the gaps between them don't show as holes.)
+        let (grow, grow_sand) = if crate::gpu::active() { (GPU_WATER_GROWTH, GPU_SAND_GROWTH) } else { (1.0, 1.0) };
         // Loose ice (single particles and tiny chunks) is drawn as snow, solid bodies as ice.
         let snow = world.snow_mask();
         // Solids (walls, stone, glass, ice, wood, metal) are drawn sharp, as a mesh over what is
@@ -1246,9 +1253,9 @@ impl Renderer {
                 Material::Wall if !solid.meshed[i] => stamp(WALL_SPLAT, Color::new(0.0, k, 0.0, 0.0), p),
                 Material::Water => {
                     let foam = (world.vel[i].length() / 160.0).clamp(0.0, 1.0);
-                    stamp(WATER_SPLAT, Color::new(k, 0.0, 0.0, k * foam * foam), p);
+                    stamp(WATER_SPLAT * grow, Color::new(k, 0.0, 0.0, k * foam * foam), p);
                 }
-                Material::Sand => stamp(SAND_SPLAT, Color::new(0.0, 0.0, k, 0.0), p),
+                Material::Sand => stamp(SAND_SPLAT * grow_sand, Color::new(0.0, 0.0, k, 0.0), p),
                 // Glass grit turns sandy as it wears (see `wear_loose`).
                 Material::Glass => {
                     let w = world.wear(i);

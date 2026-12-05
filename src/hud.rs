@@ -63,6 +63,21 @@ pub(super) const VIEWS: [(Style, &str); 6] =
 /// The right rail's icons: the material categories.
 const RAIL_ICONS: [Icon; 8] = [Icon::Powder, Icon::Liquids, Icon::Solid, Icon::Fire, Icon::Gas, Icon::Electricity, Icon::Radiation, Icon::Special];
 
+/// Whether a tool (or material) can be used now: on the GPU engine, only what it does so far
+/// (see gpu.rs); the rest show greyed out.
+pub(super) fn tool_ok(t: Tool) -> bool {
+    match t {
+        Tool::Paint(m) => crate::gpu::usable(m),
+        Tool::Erase | Tool::Fling | Tool::Drag => true,
+        _ => !crate::gpu::active(),
+    }
+}
+
+/// Dims a button that can't be used yet.
+fn dim(r: Rect) {
+    draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.05, 0.06, 0.08, 0.72));
+}
+
 /// The mouse button whose material Alt + scroll steps through the states of (and the key
 /// shows): the left one, or the first holding a material.
 pub(super) fn state_slot(tools: &[Tool; 3]) -> Option<usize> {
@@ -307,9 +322,9 @@ impl Hud {
         if q.is_empty() {
             return Vec::new();
         }
-        let mut out: Vec<Found> = catalog::search(&q, MAX_RESULTS).into_iter().map(Found::Material).collect();
+        let mut out: Vec<Found> = catalog::search(&q, 64).into_iter().filter(|&m| crate::gpu::usable(m)).take(MAX_RESULTS).map(Found::Material).collect();
         for (t, name, _, _) in TOOLS {
-            if name.to_lowercase().contains(&q) {
+            if name.to_lowercase().contains(&q) && tool_ok(t) {
                 out.push(Found::Tool(t, name));
             }
         }
@@ -646,13 +661,20 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     for (k, (tool, name, key, icon)) in TOOLS.into_iter().enumerate() {
         let r = Rect::new(7.0, h - BOTTOM - 2.0 - (TOOLS.len() - k) as f32 * pitch, RAIL - 14.0, pitch - 6.0);
         let held = c.tools.map(|t| t == tool);
+        let ok = tool_ok(tool);
         if let Some(slot) = ui.tool_button(r, "", held) {
-            c.tools[slot] = tool;
+            if ok {
+                c.tools[slot] = tool;
+            }
         }
         let lit = held.iter().any(|&b| b);
         icons::draw(icon, vec2(r.x + r.w * 0.5, r.y + r.h * 0.5), (r.h * 0.6).min(20.0), if lit { Color::new(1.0, 1.0, 1.0, 1.0) } else { ui::TEXT });
+        if !ok {
+            dim(r);
+        }
         if ui.over(r) {
-            hud.tip(format!("{name}   {key}"), vec2(r.x + r.w + 8.0, r.y + 6.0));
+            let tip = if ok { format!("{name}   {key}") } else { format!("{name}: coming to the GPU engine soon") };
+            hud.tip(tip, vec2(r.x + r.w + 8.0, r.y + 6.0));
         }
     }
 
@@ -723,9 +745,15 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
             continue;
         }
         let hit = Rect::new(l, r.y, rr - l, r.h);
+        let ok = crate::gpu::usable(m);
         if let Some(slot) = ui.element(r, hit, material_color(m), m.code(), c.tools.map(|t| t == Tool::Paint(m))) {
-            c.tools[slot] = Tool::Paint(m);
-            hud.shown = Some((m, get_time()));
+            if ok {
+                c.tools[slot] = Tool::Paint(m);
+                hud.shown = Some((m, get_time()));
+            }
+        }
+        if !ok {
+            dim(r);
         }
         if ui.over(hit) {
             hovered = Some(m);
@@ -736,7 +764,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     // one just picked.
     let named = hovered.or(hud.shown.filter(|&(_, at)| get_time() - at < 3.0).map(|(m, _)| m));
     if let Some(m) = named {
-        let text = format!("{}: {}", m.name(), m.about());
+        let text = if crate::gpu::usable(m) { format!("{}: {}", m.name(), m.about()) } else { format!("{}: coming to the GPU engine soon", m.name()) };
         let tw = measure_text(&text, None, 16, 1.0).width;
         let (tx, ty) = (strip.x + strip.w - 10.0 - tw, strip.y - 9.0);
         draw_rectangle(tx - 8.0, ty - 17.0, tw + 16.0, 24.0, Color::new(0.0, 0.0, 0.0, 0.6));

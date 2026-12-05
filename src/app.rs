@@ -176,15 +176,27 @@ const DENSITIES: [(&str, f32); 4] = [("Coarse", 0.75), ("Normal", 1.0), ("Fine",
 /// Build scene `k` into `world`. The scenes are laid out for the normal world size; in a
 /// coarser or finer world, it is built at that size and remade to fit, from bigger or smaller
 /// particles (see `World::resample`).
+/// One step of the world, on the GPU engine if it runs.
+fn step_world(world: &mut World, gpu: &mut Option<crate::gpu::Gpu>, dt: f32) {
+    match gpu {
+        Some(g) => g.step(world, dt),
+        None => world.step(dt),
+    }
+}
+
 fn build_scene(world: &mut World, k: usize) {
     if (world.width - WORLD_W).abs() < 0.5 && (world.height - WORLD_H).abs() < 0.5 {
         (SCENES[k].1)(world);
-        return;
+    } else {
+        let mut normal = World::new(WORLD_W, WORLD_H);
+        normal.params = world.params.clone();
+        (SCENES[k].1)(&mut normal);
+        world.resample(&normal);
     }
-    let mut normal = World::new(WORLD_W, WORLD_H);
-    normal.params = world.params.clone();
-    (SCENES[k].1)(&mut normal);
-    world.resample(&normal);
+    // (On the GPU engine, only what it does so far.)
+    if crate::gpu::active() {
+        world.keep_only(crate::gpu::on_gpu);
+    }
 }
 
 /// A new, empty world of density `k` (see `DENSITIES`), with the same settings as `old`.
@@ -399,6 +411,18 @@ pub async fn run() {
         world = world_of_density(k, &world);
         build_scene(&mut world, c.scene);
     }
+    // The GPU engine (see gpu.rs), unless `--cpu` (or there is no graphics card it can use).
+    // It starts in the background (compiling its programs takes a few seconds the first
+    // time), while the window is already up; until then nothing moves.
+    let mut gpu: Option<crate::gpu::Gpu> = None;
+    let mut gpu_loading = if args.iter().any(|a| a == "--cpu") {
+        None
+    } else {
+        crate::gpu::set_active(true);
+        world.keep_only(crate::gpu::on_gpu);
+        let (w, h) = (world.width, world.height);
+        Some(std::thread::spawn(move || crate::gpu::Gpu::new(w, h)))
+    };
     // `--mic x,y`: start with the microphone there (world units).
     if let Some(k) = args.iter().position(|a| a == "--mic") {
         let xy: Vec<f32> = args.get(k + 1).map(|s| s.split(',').filter_map(|v| v.trim().parse().ok()).collect()).unwrap_or_default();
@@ -453,6 +477,9 @@ pub async fn run() {
             let xy: Vec<f32> = args.get(k + 2).map(|s| s.split(',').filter_map(|v| v.trim().parse().ok()).collect()).unwrap_or_default();
             let at = if xy.len() == 2 { SimVec::new(xy[0], xy[1]) } else { SimVec::new((world.width - c.clip.size.x) * 0.5, world.height - c.clip.size.y) };
             world.paste(&c.clip, at);
+            if crate::gpu::active() {
+                world.keep_only(crate::gpu::on_gpu);
+            }
         }
     }
     // `--no-ui` hides the sidebar (for screenshots of the world alone).
@@ -495,6 +522,15 @@ pub async fn run() {
     }
 
     loop {
+        // The GPU engine ready: run on it (or, if no graphics card would do, on the CPU, with
+        // everything back on offer). Screenshots wait for it.
+        if gpu_loading.as_ref().is_some_and(|t| t.is_finished() || shot.is_some()) {
+            gpu = gpu_loading.take().and_then(|t| t.join().ok()).flatten();
+            match gpu.as_mut() {
+                Some(g) => g.set_size(world.width, world.height),
+                None => crate::gpu::set_active(false),
+            }
+        }
         let frame_dt = get_frame_time();
         // (The top is measured each frame: Crucible's own frame, which adds the title strip,
         // only goes on once the window is up.)
@@ -599,7 +635,17 @@ pub async fn run() {
             // (see the states key).
             if let Some(k) = hud::state_slot(&c.tools) {
                 if let Tool::Paint(m) = c.tools[k] {
-                    c.tools[k] = Tool::Paint(crate::catalog::step_state(m, if wheel > 0.0 { -1 } else { 1 }));
+                    let step = if wheel > 0.0 { -1 } else { 1 };
+                    // (Past states the engine can't do yet, to the next one it can, if any.)
+                    let mut next = m;
+                    for k in 1..=crate::catalog::family(m).states.len() as i32 {
+                        let s = crate::catalog::step_state(m, step * k);
+                        if crate::gpu::usable(s) {
+                            next = s;
+                            break;
+                        }
+                    }
+                    c.tools[k] = Tool::Paint(next);
                 }
             }
         } else if wheel != 0.0 && !over_ui {
@@ -611,7 +657,7 @@ pub async fn run() {
         // Alt + left click pins the solid bit under the cursor to the world, or takes a pin out
         // (see pins.rs).
         let alt = is_key_down(KeyCode::LeftAlt) || is_key_down(KeyCode::RightAlt);
-        if alt && pressed[0] && !over_ui && clip_mode == ClipMode::Off {
+        if alt && pressed[0] && !over_ui && clip_mode == ClipMode::Off && !crate::gpu::active() {
             history.record(&world);
             world.toggle_pin(mouse);
             pin_click = true;
@@ -642,6 +688,9 @@ pub async fn run() {
                     if let Some(k) = &clipboard {
                         history.record(&world);
                         world.paste(k, mouse - k.size * 0.5);
+                        if crate::gpu::active() {
+                            world.keep_only(crate::gpu::on_gpu);
+                        }
                     }
                     clip_mode = ClipMode::Off;
                 }
@@ -676,12 +725,15 @@ pub async fn run() {
         let mut dragging = false;
         if let (Some((_, _, k)), Some(area)) = (shaped, &shaped_area) {
             if !down[k] {
-                apply_once(&mut world, c.tools[k], area, c.temperature, c.instant);
+                if hud::tool_ok(c.tools[k]) {
+                    apply_once(&mut world, c.tools[k], area, c.temperature, c.instant);
+                }
                 shaped = None;
             }
         } else {
             for k in 0..3 {
-                if !(down[k] && in_world[k]) {
+                // (On the GPU engine, only the tools and materials it does so far.)
+                if !(down[k] && in_world[k]) || !hud::tool_ok(c.tools[k]) {
                     continue;
                 }
                 match c.tools[k] {
@@ -912,6 +964,11 @@ pub async fn run() {
         if let Some(k) = density_change.take() {
             c.density = k;
             world = world_of_density(k, &world);
+            if gpu.is_some() {
+                if let Some(g) = gpu.as_mut() {
+                    g.set_size(world.width, world.height);
+                }
+            }
             build_scene(&mut world, c.scene);
             history = History::new();
             world.sound.silence();
@@ -988,6 +1045,10 @@ pub async fn run() {
         // and the drawing slides between them; sped up, more steps run.
         let sim_dt = DT;
         // The microphone listens (the sound card opens the first time one is placed).
+        // (No sound on the GPU engine yet.)
+        if crate::gpu::active() {
+            c.mic = None;
+        }
         world.sound.mic = c.mic;
         (world.makes, world.eats, world.flow) = (c.makes, c.eats, c.flow);
         world.sound.on = c.sound_on;
@@ -997,8 +1058,10 @@ pub async fn run() {
             audio_failed = output.is_none();
         }
         let mut steps = 0u32;
-        if step_once || shot.is_some() {
-            world.step(sim_dt);
+        if gpu_loading.is_some() {
+            // (Nothing moves until the GPU engine is ready.)
+        } else if step_once || shot.is_some() {
+            step_world(&mut world, &mut gpu, sim_dt);
             steps += 1;
             last_stats = world.stats;
         } else if !c.paused {
@@ -1006,7 +1069,7 @@ pub async fn run() {
             let budget = Instant::now();
             while accumulator >= DT {
                 let t = Instant::now();
-                world.step(sim_dt);
+                step_world(&mut world, &mut gpu, sim_dt);
                 steps += 1;
                 sim_ms.add(t.elapsed().as_secs_f32() * 1000.0);
                 last_stats = world.stats;
@@ -1082,6 +1145,10 @@ pub async fn run() {
             }
         }
 
+        // The loading screen, over everything, while the GPU engine starts.
+        if gpu_loading.is_some() {
+            crate::loading::draw(get_time());
+        }
         let tp = Instant::now();
         next_frame().await;
         if timings {

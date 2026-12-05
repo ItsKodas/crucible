@@ -1658,6 +1658,10 @@ pub struct World {
     /// none): to everything else they are as fixed as walls.
     pub(crate) sleep: crate::sleep::Sleep,
     pub(crate) fixed: Vec<bool>,
+    /// On the GPU engine: each particle's MPM state (see gpu.rs), and whose it is (a particle
+    /// id), so a particle that wasn't there last frame starts fresh.
+    pub(crate) mpm: Vec<crate::gpu::State>,
+    mpm_ids: Vec<u32>,
     cand_at: Vec<Vec2>,
     cand_valid: bool,
     /// How far each contact was pushed apart this substep (its normal "impulse" in position
@@ -1839,6 +1843,8 @@ impl World {
             cand_count: Vec::new(),
             sleep: Default::default(),
             fixed: Vec::new(),
+            mpm: Vec::new(),
+            mpm_ids: Vec::new(),
             cand_at: Vec::new(),
             cand_valid: false,
             pair_push: Vec::new(),
@@ -2103,6 +2109,86 @@ impl World {
         }
     }
 
+    /// Before a step on the GPU (see gpu.rs): what the CPU still does first (the Drag tool
+    /// pulls on what it holds), and where everything starts (for drawing in between in slow
+    /// motion).
+    pub(crate) fn gpu_begin(&mut self, dt: f32) {
+        self.stats = Stats::default();
+        let n = self.len();
+        self.vel.resize(n, Vec2::ZERO);
+        // (Rigid pieces as their bonds make them now: painted, erased or cracked since.)
+        if self.bodies_dirty || self.bodies.body_of.len() != n {
+            self.rebuild_bodies();
+        }
+        if let Some((grab, c)) = self.drag.take() {
+            self.hold(&grab, c, dt);
+            self.drag = Some((grab, c));
+        }
+        self.step_start.clone_from(&self.pos);
+    }
+
+    /// After a step on the GPU: the grid and neighbour lists for where everything is now (the
+    /// GPU keeps its own; the stress solve finds crack faces with these, and the drawing finds
+    /// heaps of rubble).
+    pub(crate) fn gpu_end(&mut self, ms: f32) {
+        let n = self.len();
+        self.grid.build(&self.pos);
+        self.grid_valid = true;
+        self.neighbors.resize(n * MAX_NEIGHBORS, 0);
+        self.neighbor_count.resize(n, 0);
+        self.cand_valid = false;
+        self.build_neighbors();
+        self.stats.total_ms = ms;
+    }
+
+    /// Before a GPU step: an MPM state for every particle, fresh for any that weren't there
+    /// (by id) last frame.
+    pub(crate) fn mpm_align(&mut self) {
+        let n = self.len();
+        self.mpm.resize(n, crate::gpu::FRESH);
+        self.mpm_ids.resize(n, u32::MAX);
+        for i in 0..n {
+            if self.mpm_ids[i] != self.ids[i] {
+                self.mpm_ids[i] = self.ids[i];
+                self.mpm[i] = crate::gpu::FRESH;
+            }
+        }
+    }
+
+    /// After a GPU step: what broke there, made so here. Cracked stone is rubble (its bonds
+    /// go, so it is drawn and counted as loose bits), and torn steel loose bits (its links
+    /// go). The Stress view shows how near each stone bond is to cracking.
+    pub(crate) fn gpu_broken(&mut self) {
+        let n = self.len();
+        if self.mpm.len() != n {
+            return;
+        }
+        let broken = |i: u32| self.mpm.get(i as usize).is_some_and(|s| s[9] > 0.5);
+        let before = self.bonds.len();
+        let keep: Vec<bool> = self.bonds.iter().map(|b| !broken(b.a) && !broken(b.b)).collect();
+        let mut k = keep.iter();
+        self.bonds.retain(|_| *k.next().unwrap());
+        if self.bonds.len() != before {
+            self.bodies_dirty = true;
+        }
+        let keep: Vec<bool> = self.links.iter().map(|l| !broken(l.a) && !broken(l.b)).collect();
+        let mut k = keep.iter();
+        self.links.retain(|_| *k.next().unwrap());
+        let mpm = &self.mpm;
+        for b in self.bonds.iter_mut() {
+            b.stress = mpm[b.a as usize][11].max(mpm[b.b as usize][11]).min(1.5);
+        }
+    }
+
+    /// Take away every particle that isn't `wanted` (the materials an engine can't do yet).
+    pub fn keep_only(&mut self, wanted: impl Fn(Material) -> bool) {
+        if self.mat.iter().all(|&m| wanted(m)) {
+            return;
+        }
+        let keep: Vec<bool> = self.mat.iter().map(|&m| wanted(m)).collect();
+        self.retain_particles(&keep);
+    }
+
     pub(crate) fn ensure_grid(&mut self) {
         if !self.grid_valid {
             self.grid.build(&self.pos);
@@ -2190,6 +2276,10 @@ impl World {
         retain(&mut self.stress_u, keep);
         retain(&mut self.load, keep);
         retain(&mut self.ids, keep);
+        if self.mpm.len() == keep.len() && self.mpm_ids.len() == keep.len() {
+            retain(&mut self.mpm, keep);
+            retain(&mut self.mpm_ids, keep);
+        }
         // Bonds follow their particles to the new indices; bonds to erased particles go.
         let mut new_index = vec![u32::MAX; keep.len()];
         let mut next = 0u32;

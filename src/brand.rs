@@ -7,6 +7,8 @@ const PNG_16: &[u8] = include_bytes!("../assets/crucible-16.png");
 const PNG_32: &[u8] = include_bytes!("../assets/crucible-32.png");
 const PNG_64: &[u8] = include_bytes!("../assets/crucible-64.png");
 const PNG_128: &[u8] = include_bytes!("../assets/crucible-128.png");
+/// The art at 5x (512 square), for showing big and crisp (the loading screen).
+const PNG_ART: &[u8] = include_bytes!("../assets/crucible.png");
 
 /// A PNG as (width, height, RGBA pixels, row-major).
 fn decode(bytes: &[u8]) -> (usize, usize, Vec<u8>) {
@@ -27,6 +29,12 @@ fn decode(bytes: &[u8]) -> (usize, usize, Vec<u8>) {
 
 /// The mark as `size` x `size` RGBA pixels (row-major), for `size` 16, 32, 64 or 128 (any
 /// other: the 128 one), with its size.
+/// The mark at 5x (each art pixel 5 pixels: 512 square), as RGBA pixels, with its size.
+pub fn art() -> (usize, Vec<u8>) {
+    let (w, _, px) = decode(PNG_ART);
+    (w, px)
+}
+
 pub fn mark(size: usize) -> (usize, Vec<u8>) {
     let bytes = match size {
         16 => PNG_16,

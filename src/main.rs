@@ -21,6 +21,8 @@ mod icons;
 mod light;
 mod machines;
 mod mesh;
+mod gpu;
+mod loading;
 mod pins;
 mod sleep;
 mod render;
@@ -34,7 +36,7 @@ mod ui;
 mod update;
 
 /// The command-line modes (they print rather than open the game).
-const TERMINAL_MODES: [&str; 8] = ["--bench", "--bench-scenes", "--thermal", "--rest", "--wav", "--snapshot", "--version", "--update"];
+const TERMINAL_MODES: [&str; 9] = ["--bench", "--bench-scenes", "--gpu-check", "--thermal", "--rest", "--wav", "--snapshot", "--version", "--update"];
 
 /// A windowed program has no terminal to write to: started from one in a command-line mode,
 /// write to the terminal it was started from. (Output sent to a file or a pipe already goes
@@ -57,6 +59,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| TERMINAL_MODES.contains(&a.as_str())) {
         talk_to_terminal();
+    }
+    if args.iter().any(|a| a == "--gpu-check") {
+        bench::gpu_check(&args);
+        return;
     }
     if args.iter().any(|a| a == "--bench-scenes") {
         bench::bench_scenes();

@@ -52,6 +52,209 @@ fn ocean(w: &mut World) {
     w.fill_rect(glam::Vec2::new(0.0, wh * 0.4), glam::Vec2::new(ww, wh), crate::sim::Material::Water);
 }
 
+/// `--gpu-check <what> [frames] [out.png]`: run the GPU engine without a window on a small test
+/// (sand: a block of sand left to slump; steel: a steel block; mix: water, sand and a falling
+/// steel block), then print how it went and save a picture of the world.
+pub fn gpu_check(args: &[String]) {
+    let at = args.iter().position(|a| a == "--gpu-check").unwrap();
+    let what = args.get(at + 1).map(|s| s.as_str()).unwrap_or("mix");
+    let frames: usize = args.get(at + 2).and_then(|s| s.parse().ok()).unwrap_or(180);
+    let out = args.get(at + 3).cloned().unwrap_or_else(|| format!("target/gpu_{what}.png"));
+    let mut w = World::new(WORLD_W, WORLD_H);
+    crate::gpu::set_active(true);
+    let Some(mut gpu) = crate::gpu::Gpu::new(w.width, w.height) else {
+        println!("no GPU");
+        return;
+    };
+    use crate::sim::Material::*;
+    use glam::Vec2;
+    let (ww, wh) = (w.width, w.height);
+    match what {
+        "sand" => w.fill_rect(Vec2::new(ww * 0.5 - 25.0, wh - 50.0), Vec2::new(ww * 0.5 + 25.0, wh), Sand),
+        "steel" => w.fill_rect(Vec2::new(ww * 0.5 - 15.0, wh - 60.0), Vec2::new(ww * 0.5 + 15.0, wh - 30.0), Steel),
+        "discs" => {
+            // A stone disc resting on the floor, another dropped onto it.
+            use crate::brush::{Area, Shape};
+            w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.5, wh - 21.0), r: 20.0, shape: Shape::Circle }, Stone);
+            w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.5 + 8.0, wh - 90.0), r: 20.0, shape: Shape::Circle }, Stone);
+        }
+        "splash" => {
+            // A load of water dropped onto a sand pile.
+            use crate::brush::{Area, Shape};
+            w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.5, wh), r: 40.0, shape: Shape::Circle }, Sand);
+            w.fill_rect(Vec2::new(ww * 0.5 - 30.0, 20.0), Vec2::new(ww * 0.5 + 30.0, 60.0), Water);
+        }
+        "drop" => {
+            // A ball of sand dropped from high up: it should land in a heap, not bounce.
+            use crate::brush::{Area, Shape};
+            w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.5, 40.0), r: 18.0, shape: Shape::Circle }, Sand);
+        }
+        "sink" => {
+            // Sand and stone poured into deep water: they should sink to the bottom.
+            w.fill_rect(Vec2::new(0.0, wh - 70.0), Vec2::new(ww, wh), Water);
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 110.0), Vec2::new(ww * 0.45, wh - 80.0), Sand);
+            w.fill_rect(Vec2::new(ww * 0.55, wh - 110.0), Vec2::new(ww * 0.7, wh - 80.0), Stone);
+        }
+        "pool" => {
+            // A still pool: how evenly the water's particles lie.
+            w.fill_rect(Vec2::new(0.0, wh - 80.0), Vec2::new(ww, wh), Water);
+        }
+        "rest" => {
+            // A stone block just resting on the floor: it must not crack.
+            w.fill_rect(Vec2::new(ww * 0.5 - 20.0, wh - 30.0), Vec2::new(ww * 0.5 + 20.0, wh), Stone);
+        }
+        "slab" => {
+            // A long slab dropped across one block in its middle: it should snap in two.
+            w.fill_rect(Vec2::new(ww * 0.5 - 6.0, wh - 30.0), Vec2::new(ww * 0.5 + 6.0, wh), Stone);
+            w.fill_rect(Vec2::new(ww * 0.5 - 50.0, wh - 90.0), Vec2::new(ww * 0.5 + 50.0, wh - 82.0), Stone);
+        }
+        "stone" => {
+            // One block resting on the floor (it should stay whole), one dropped from high up.
+            w.fill_rect(Vec2::new(ww * 0.25 - 15.0, wh - 20.0), Vec2::new(ww * 0.25 + 15.0, wh), Stone);
+            w.fill_rect(Vec2::new(ww * 0.7 - 15.0, 10.0), Vec2::new(ww * 0.7 + 15.0, 30.0), Stone);
+        }
+        _ => {
+            w.fill_rect(Vec2::new(0.0, wh - 40.0), Vec2::new(ww * 0.4, wh), Water);
+            w.fill_rect(Vec2::new(ww * 0.55, wh - 45.0), Vec2::new(ww * 0.8, wh), Sand);
+            w.fill_rect(Vec2::new(ww * 0.6, 20.0), Vec2::new(ww * 0.7, 35.0), Steel);
+        }
+    }
+    let bonds0 = w.bonds.len();
+    // `GPU_CHECK_CPU=1`: the same on the CPU engine, to compare.
+    let cpu = std::env::var("GPU_CHECK_CPU").is_ok();
+    let mut run = |w: &mut World| if cpu { w.step(DT) } else { gpu.step(w, DT) };
+    // (The first frames include the GPU compiling its programs.)
+    for _ in 0..10 {
+        run(&mut w);
+    }
+    let t = std::time::Instant::now();
+    let (mut sand_fast, mut sand_high) = (0.0f32, 0usize);
+    let (mut landed, mut rebound) = (false, f32::MAX);
+    for _ in 10..frames {
+        run(&mut w);
+        if what == "splash" {
+            for i in 0..w.len() {
+                if w.mat[i] == Sand {
+                    sand_fast = sand_fast.max(w.vel[i].length());
+                }
+            }
+            sand_high = sand_high.max((0..w.len()).filter(|&i| w.mat[i] == Sand && w.pos[i].y < wh - 50.0).count());
+        }
+        if what == "drop" {
+            let top = w.pos.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+            let low = w.pos.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+            if low > wh - 2.5 {
+                landed = true;
+            }
+            if landed {
+                rebound = rebound.min(top);
+            }
+        }
+    }
+    if what == "splash" {
+        println!("    sand: fastest {sand_fast:.0} units/s, at most {sand_high} grains thrown above the pile");
+    }
+    if what == "drop" {
+        println!("    after landing, the sand's top reached {:.1} above the floor", wh - rebound);
+    }
+    let ms = t.elapsed().as_secs_f32() * 1000.0 / (frames - 10).max(1) as f32;
+    let fast = w.vel.iter().filter(|v| v.length() > 20.0).count();
+    let high = w.pos.iter().filter(|p| p.y < wh - 60.0).count();
+    let (lo, hi) = w.pos.iter().filter(|_| true).fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.x), a.1.max(p.x)));
+    println!("{what}: {} particles, {ms:.2} ms a frame; {fast} moving fast, {high} up high, spread x {lo:.0}..{hi:.0}", w.len());
+    // Water trapped under or in sand: water particles with sand above them, close across.
+    if what == "sink" || what == "splash" {
+        let sand: Vec<Vec2> = (0..w.len()).filter(|&i| w.mat[i] == Sand).map(|i| w.pos[i]).collect();
+        let trapped = (0..w.len()).filter(|&i| w.mat[i] == Water).filter(|&i| sand.iter().any(|s| (s.x - w.pos[i].x).abs() < 1.5 && s.y < w.pos[i].y - 2.0)).count();
+        let mut grid = crate::grid::Grid::new(w.width, w.height, 2.0);
+        grid.build(&w.pos);
+        let mut inside = 0;
+        for i in 0..w.len() {
+            if w.mat[i] == Water {
+                let mut hit = false;
+                grid.for_each_near(w.pos[i], |j| {
+                    if w.mat[j] == Sand && w.pos[j].distance(w.pos[i]) < 0.6 {
+                        hit = true;
+                    }
+                });
+                inside += hit as usize;
+            }
+        }
+        println!("    water with sand above it: {trapped}; water inside the sand: {inside}");
+    }
+    // Holes in the water: of the 1 x 1 spots well inside it (below its surface, away from the
+    // walls), the share with no particle in them.
+    if what == "pool" || what == "sink" {
+        let top = (0..w.len()).filter(|&i| w.mat[i] == Water).map(|i| w.pos[i].y).fold(f32::MAX, f32::min);
+        let (x0, x1, y0, y1) = (6usize, (ww - 6.0) as usize, (top + 8.0) as usize, (wh - 6.0) as usize);
+        let mut filled = vec![false; (x1 - x0) * (y1 - y0)];
+        for i in 0..w.len() {
+            if w.mat[i] == Water {
+                let (x, y) = (w.pos[i].x as usize, w.pos[i].y as usize);
+                if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                    filled[(y - y0) * (x1 - x0) + (x - x0)] = true;
+                }
+            }
+        }
+        let empty = filled.iter().filter(|&&f| !f).count();
+        println!("    water holes: {:.1}% of spots inside it empty", 100.0 * empty as f32 / filled.len().max(1) as f32);
+    }
+    // How squashed the solids are: pairs of touching solid particles closer than 0.8 of a
+    // width (in a heap at rest they sit about one width apart).
+    {
+        w.rebuild_bodies();
+        let mut grid = crate::grid::Grid::new(w.width, w.height, 2.0);
+        grid.build(&w.pos);
+        let (mut close, mut pairs) = (0usize, 0usize);
+        for i in 0..w.len() {
+            if w.mat[i].is_fluid() {
+                continue;
+            }
+            grid.for_each_near(w.pos[i], |j| {
+                if j > i && !w.mat[j].is_fluid() {
+                    let d = w.pos[i].distance(w.pos[j]);
+                    if d < 1.0 {
+                        pairs += 1;
+                        if d < 0.8 {
+                            close += 1;
+                        }
+                    }
+                }
+            });
+        }
+        if pairs > 0 {
+            println!("    squashed: {close} of {pairs} touching solid pairs closer than 0.8");
+        }
+    }
+    // `--gpu-check drop`: the highest the sand got after landing (a bounce shows up here).
+    // How deep the sand and stone lie (mean height above the floor).
+    for m in [Sand, Stone] {
+        let ys: Vec<f32> = (0..w.len()).filter(|&i| w.mat[i] == m).map(|i| wh - w.pos[i].y).collect();
+        if !ys.is_empty() {
+            println!("    {m:?}: mean height {:.1} above the floor", ys.iter().sum::<f32>() / ys.len() as f32);
+        }
+    }
+    // Bits of different pieces sunk into each other (closer than 0.7 of a width).
+    if w.bonds.len() > 0 {
+        w.rebuild_bodies();
+        let b = &w.bodies.body_of;
+        let mut sunk = 0;
+        for i in 0..w.len() {
+            for j in i + 1..w.len() {
+                if b[i] != u32::MAX && b[j] != u32::MAX && b[i] != b[j] && w.pos[i].distance(w.pos[j]) < 0.7 {
+                    sunk += 1;
+                }
+            }
+        }
+        println!("    pieces sunk into each other: {sunk} pairs");
+    }
+    if bonds0 > 0 {
+        println!("    bonds {bonds0} -> {}", w.bonds.len());
+    }
+    write_png(&w, Path::new(&out), 3);
+    println!("picture: {out}");
+}
+
 pub fn bench() {
     println!("threads: {}", rayon::current_num_threads());
     let mut probe = World::new(WORLD_W, WORLD_H);

@@ -2,3 +2,4 @@
 .superpowers/
 # Screenshots taken while working
 /shots/
+/spikes/*/target/

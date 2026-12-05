@@ -1,0 +1,17 @@
+[package]
+name = "gpu-water"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A throwaway spike: how much water can the GPU simulate? Not part of Crucible.
+[workspace]
+
+[dependencies]
+wgpu = "=30.0.2"
+winit = "=0.30.13"
+pollster = "1.0"
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.release]
+debug = false
