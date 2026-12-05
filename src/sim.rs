@@ -23,6 +23,12 @@ pub const RADIUS: f32 = 0.5;
 pub const DIAMETER: f32 = 2.0 * RADIUS;
 /// Interaction radius for water pressure, in world units.
 pub const WATER_H: f32 = 2.0 * DIAMETER;
+/// The margin on neighbour candidates (see `World::cand`), and how many a particle keeps.
+const SKIN: f32 = 0.3 * DIAMETER;
+const MAX_CANDIDATES: usize = 48;
+/// The grid's cell size: neighbours' candidates, out to `WATER_H + SKIN`, are all in the 3x3
+/// cells around a particle.
+pub(crate) const GRID_CELL: f32 = WATER_H + SKIN;
 /// How far apart new gas particles are placed (see `World::spacing`).
 pub const GAS_SPACING: f32 = 1.8 * DIAMETER;
 /// The coldest anything gets: absolute zero (deg C), and the hottest: the heat at the core of
@@ -140,10 +146,12 @@ pub enum Material {
     Lamp = 63,
     Laser = 64,
     Photon = 65,
+    CoalDust = 66,
+    CarbonVapour = 67,
 }
 
 impl Material {
-    pub const ALL: [Material; 66] = [
+    pub const ALL: [Material; 68] = [
         Material::Sand,
         Material::Water,
         Material::Wall,
@@ -210,6 +218,8 @@ impl Material {
         Material::Lamp,
         Material::Laser,
         Material::Photon,
+        Material::CoalDust,
+        Material::CarbonVapour,
     ];
 
     pub fn name(self) -> &'static str {
@@ -280,6 +290,8 @@ impl Material {
             Material::Lamp => "Lamp",
             Material::Laser => "Laser",
             Material::Photon => "Photon",
+            Material::CoalDust => "Coal dust",
+            Material::CarbonVapour => "Carbon vapour",
         }
     }
 
@@ -526,7 +538,7 @@ const fn metal_link(yield_strain: f32, ductility: f32) -> Option<crate::soft::Li
     })
 }
 
-const PROPS: [MaterialProps; 66] = [
+const PROPS: [MaterialProps; 68] = [
     // Sand: melts into molten glass.
     MaterialProps {
         inv_mass: 1.0 / 2.6, mu_static: 0.75, mu_kinetic: 0.55, sleep_speed: 2.0,
@@ -1094,11 +1106,19 @@ const PROPS: [MaterialProps; 66] = [
         air_drag: 0.3,
         ..BASE
     },
-    // Coal: black lumps of carbon. Hard to light, but it burns a long time, far hotter than
-    // wood, to a little ash. (Carbon doesn't melt at everyday pressure: past 8,000 C it is
-    // plasma.) Its carbon makes steel of molten iron.
+    // Coal: a hard, brittle black solid of carbon. Hard to light, but it burns a long time,
+    // far hotter than wood, to a little ash. Smashed, it breaks into lumps and its smallest
+    // crumbs are coal dust. Carbon has no liquid at everyday pressure: it turns straight to
+    // vapour at 3,642 C (so, burning in air long before, only without air). Its carbon makes
+    // steel of molten iron.
     MaterialProps {
-        inv_mass: 1.0 / 1.4, mu_static: 0.85, mu_kinetic: 0.6, sleep_speed: 2.0, conductivity: 0.3, heat_capacity: 1.3,
+        inv_mass: 1.0 / 1.4, mu_static: 0.85, mu_kinetic: 0.6, conductivity: 0.3, heat_capacity: 1.3,
+        melt: phase(Material::CarbonVapour, CARBON_SUBLIMES),
+        latent: 200.0,
+        strength: Some(Strength { tensile: 5000.0, compressive: 50000.0, crack_speed: 2.0 }),
+        loose_to: Some(Material::CoalDust),
+        loose_mu: (0.8, 0.6),
+        loose_sleep: 2.0,
         burn: Some(Burn {
             ignite: 450.0, heat: 1300.0, seconds: 30.0, into: Some(Material::Ash), flames: 0.15,
             gas: 30.0, own_air: false, shock: f32::INFINITY,
@@ -1152,7 +1172,31 @@ const PROPS: [MaterialProps; 66] = [
         fades: Some(0.1),
         ..BASE
     },
+    // Coal dust: coal ground fine, a black powder that drifts in the wind. With so much
+    // surface to the air it catches sooner and burns in a quick flash, not a slow glow: a
+    // cloud of it goes up all at once.
+    MaterialProps {
+        inv_mass: 1.0 / 1.1, mu_static: 0.75, mu_kinetic: 0.55, sleep_speed: 2.0, conductivity: 0.2, heat_capacity: 1.0,
+        melt: phase(Material::CarbonVapour, CARBON_SUBLIMES),
+        latent: 200.0,
+        burn: Some(Burn {
+            ignite: 380.0, heat: 1500.0, seconds: 0.5, into: None, flames: 1.2,
+            gas: 400.0, own_air: false, shock: f32::INFINITY,
+        }),
+        air_drag: 4.0,
+        ..BASE
+    },
+    // Carbon vapour: carbon boiled off at 3,642 C. It condenses straight back into a fine
+    // soot of coal dust as it cools.
+    MaterialProps {
+        freeze: phase(Material::CoalDust, CARBON_SUBLIMES - 150.0),
+        ..vapour(Material::CoalDust, CARBON_SUBLIMES, 0.1)
+    },
 ];
+
+/// Carbon (coal) turns straight from solid to vapour here, deg C: it has no liquid at
+/// everyday pressure.
+const CARBON_SUBLIMES: f32 = 3642.0;
 
 /// A liquid's XSPH viscosity coefficient at temperature `t` (deg C); 0 for non-liquids.
 pub(crate) fn liquid_viscosity(m: Material, t: f32) -> f32 {
@@ -1424,7 +1468,7 @@ impl Default for Params {
             air: true,
             substeps: 12,
             iterations: 1,
-            wet_contact: 0.7,
+            wet_contact: 1.0,
             friction_scale: 1.0,
             water_softness: 1.0,
             viscosity_scale: 1.0,
@@ -1604,6 +1648,18 @@ pub struct World {
     /// Fixed-size neighbour lists, `MAX_NEIGHBORS` slots per particle.
     pub(crate) neighbors: Vec<u32>,
     pub(crate) neighbor_count: Vec<u8>,
+    /// Each particle's candidates for its neighbour list: everything within `WATER_H` plus a
+    /// margin (`SKIN`) when they were found, and where everything was then. While nothing has
+    /// moved half the margin since, the neighbours are among the candidates, so each substep
+    /// only sorts out which are in reach instead of searching the grid (see `build_neighbors`).
+    cand: Vec<u32>,
+    cand_count: Vec<u8>,
+    /// Sleeping metal (see sleep.rs), and which particles it holds fixed this step (empty:
+    /// none): to everything else they are as fixed as walls.
+    pub(crate) sleep: crate::sleep::Sleep,
+    pub(crate) fixed: Vec<bool>,
+    cand_at: Vec<Vec2>,
+    cand_valid: bool,
     /// How far each contact was pushed apart this substep (its normal "impulse" in position
     /// units), stored in the neighbour-list slot of the particle that handled the pair.
     /// Friction is limited by it.
@@ -1779,9 +1835,15 @@ impl World {
             step_start: Vec::new(),
             neighbors: Vec::new(),
             neighbor_count: Vec::new(),
+            cand: Vec::new(),
+            cand_count: Vec::new(),
+            sleep: Default::default(),
+            fixed: Vec::new(),
+            cand_at: Vec::new(),
+            cand_valid: false,
             pair_push: Vec::new(),
             wall_push: Vec::new(),
-            grid: Grid::new(width, height, WATER_H),
+            grid: Grid::new(width, height, GRID_CELL),
             grid_valid: false,
             rest_density,
             rest_grad_sum,
@@ -2338,10 +2400,13 @@ impl World {
         // The grid wraps in a looped world.
         let wrap = self.params.edges == Edges::Loop;
         if self.grid.wrap != wrap {
-            self.grid = Grid::with_wrap(self.width, self.height, WATER_H, wrap);
+            self.grid = Grid::with_wrap(self.width, self.height, GRID_CELL, wrap);
             self.grid_valid = false;
         }
         self.grid.build(&self.pos);
+        // (Particles were added, taken away or moved by hand since the last step, and are about
+        // to be renumbered: the neighbour candidates are found afresh.)
+        self.cand_valid = false;
         let tp = Instant::now();
         self.reorder();
         // Reordering moved every particle's index, so body membership is rebuilt.
@@ -2374,6 +2439,7 @@ impl World {
 
         let substeps = self.params.substeps.max(1);
         let h = dt / substeps as f32;
+        self.update_sleep(dt);
         self.place_pins();
         for _ in 0..substeps {
             let t = Instant::now();
@@ -2434,15 +2500,13 @@ impl World {
                     self.stats.prof[8] += ms(tp);
                 }
                 self.hold_pins(false);
+                self.hold_fixed();
                 self.stats.solve_ms += ms(t);
             }
             let t = Instant::now();
             let tp = Instant::now();
             self.update_velocities(h);
             self.stats.prof[9] += ms(tp);
-            let tp = Instant::now();
-            self.surface_tension(h);
-            self.stats.prof[10] += ms(tp);
             if !self.bonds.is_empty() {
                 let tp = Instant::now();
                 self.rigidify_velocities(h);
@@ -2452,6 +2516,7 @@ impl World {
                 self.stats.prof[12] += ms(tp);
             }
             self.hold_pins(true);
+            self.hold_fixed();
             let tp = Instant::now();
             self.apply_friction(h);
             self.stats.prof[13] += ms(tp);
@@ -2559,6 +2624,7 @@ impl World {
         let jitter = self.params.gas_jitter * h;
         let buoyant = self.params.air_density && self.params.atmosphere;
         let wind = &self.wind;
+        let fixed = &self.fixed;
         (&mut self.pos, &mut self.prev, &mut self.vel, &self.mat, &mut self.predicted, &mut self.free)
             .into_par_iter()
             .enumerate()
@@ -2566,7 +2632,7 @@ impl World {
             .for_each(|(i, (p, prev, v, m, predicted, free))| {
                 *prev = *p;
                 let props = m.props();
-                if props.inv_mass == 0.0 {
+                if props.inv_mass == 0.0 || (!fixed.is_empty() && fixed[i]) {
                     *v = Vec2::ZERO;
                 } else {
                     // Drag pulls towards the air's velocity (still air: towards rest), and the
@@ -2597,8 +2663,40 @@ impl World {
     /// once per substep; the density, solve and viscosity passes all reuse the list.
     fn build_neighbors(&mut self) {
         let sp = self.space();
-        let (pos, grid) = (&self.pos, &self.grid);
+        let n = self.pos.len();
         let h2 = WATER_H * WATER_H;
+        // The candidates still hold while nothing has moved half the margin since they were
+        // found (two particles closing in can then have closed at most the whole margin).
+        let still_good = self.cand_valid && self.cand_at.len() == n && {
+            let (pos, at) = (&self.pos, &self.cand_at);
+            let limit = (0.5 * SKIN) * (0.5 * SKIN);
+            pos.par_iter().zip(at.par_iter()).with_min_len(CHEAP_CHUNK).all(|(p, a)| sp.d(*p - *a).length_squared() < limit)
+        };
+        if !still_good {
+            self.cand.resize(n * MAX_CANDIDATES, 0);
+            self.cand_count.resize(n, 0);
+            let (pos, grid) = (&self.pos, &self.grid);
+            let reach2 = (WATER_H + SKIN) * (WATER_H + SKIN);
+            (self.cand.par_chunks_mut(MAX_CANDIDATES), &mut self.cand_count)
+                .into_par_iter()
+                .enumerate()
+                .with_min_len(NEIGHBOR_CHUNK)
+                .for_each(|(i, (list, count))| {
+                    let xi = pos[i];
+                    let mut c = 0;
+                    grid.for_each_near(xi, |j| {
+                        if j != i && c < MAX_CANDIDATES && sp.d(xi - pos[j]).length_squared() < reach2 {
+                            list[c] = j as u32;
+                            c += 1;
+                        }
+                    });
+                    *count = c as u8;
+                });
+            self.cand_at.clone_from(&self.pos);
+            self.cand_valid = true;
+        }
+        // The neighbours: the candidates in reach now.
+        let (pos, cand, cand_count) = (&self.pos, &self.cand, &self.cand_count);
         (self.neighbors.par_chunks_mut(MAX_NEIGHBORS), &mut self.neighbor_count)
             .into_par_iter()
             .enumerate()
@@ -2606,12 +2704,12 @@ impl World {
             .for_each(|(i, (list, count))| {
                 let xi = pos[i];
                 let mut c = 0;
-                grid.for_each_near(xi, |j| {
-                    if j != i && c < MAX_NEIGHBORS && sp.d(xi - pos[j]).length_squared() < h2 {
-                        list[c] = j as u32;
+                for &j in &cand[i * MAX_CANDIDATES..i * MAX_CANDIDATES + cand_count[i] as usize] {
+                    if c < MAX_NEIGHBORS && sp.d(xi - pos[j as usize]).length_squared() < h2 {
+                        list[c] = j;
                         c += 1;
                     }
-                });
+                }
                 *count = c as u8;
             });
     }
@@ -2632,6 +2730,7 @@ impl World {
 
     fn compute_lambda(&mut self) {
         let sp = self.space();
+        let fixed = &self.fixed;
         let (pos, mat) = (&self.pos, &self.mat);
         let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
         let inv_rho0 = 1.0 / self.rest_density;
@@ -2663,7 +2762,9 @@ impl World {
                     let n = if dist > 1e-6 { r / dist } else { fallback_normal(i, j) };
                     let g = n * (spiky_grad(dist) * inv_rho0);
                     grad_i += g;
-                    grad_sq += Self::liquid_inv_mass(mat[j]) * g.length_squared();
+                    // (Sleeping metal is as fixed as a wall: it takes none of the correction.)
+                    let wj = if !fixed.is_empty() && fixed[j] { 0.0 } else { Self::liquid_inv_mass(mat[j]) };
+                    grad_sq += wj * g.length_squared();
                 }
                 let c = rho * inv_rho0 - 1.0;
                 if c > 0.0 {
@@ -2676,6 +2777,7 @@ impl World {
     /// dx_i = w_i * sum_j (lambda_i + lambda_j) * grad W_ij / rho0. Lambda is zero for solids,
     /// so sand and walls only feel the constraints of neighbouring water.
     fn solve_fluid(&mut self) {
+        let fixed = &self.fixed;
         let sp = self.space();
         let (pos, mat, lambda) = (&self.pos, &self.mat, &self.lambda);
         let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
@@ -2688,7 +2790,7 @@ impl World {
             .for_each(|(i, out)| {
                 *out = Vec2::ZERO;
                 let mi = mat[i];
-                let wi = Self::liquid_inv_mass(mi);
+                let wi = if !fixed.is_empty() && fixed[i] { 0.0 } else { Self::liquid_inv_mass(mi) };
                 if wi == 0.0 {
                     return;
                 }
@@ -2782,6 +2884,7 @@ impl World {
     /// pushed apart here. Grid cells are coloured in a 3x2 pattern so every cell of one colour
     /// can be processed in parallel (see the pair rule below).
     fn solve_contacts(&mut self) {
+        let fixed = &self.fixed;
         let sp = self.space();
         let grid = &self.grid;
         let bodies = &self.bodies;
@@ -2807,14 +2910,17 @@ impl World {
                 for &i in grid.particles_in(cell as usize) {
                     let i = i as usize;
                     let mi = mat[i];
-                    let wi = mi.props().inv_mass;
+                    // (Sleeping metal is as fixed as a wall: see sleep.rs.)
+                    let fixed_i = !fixed.is_empty() && fixed[i];
+                    let wi = if fixed_i { 0.0 } else { mi.props().inv_mass };
                     let i_water = mi.is_fluid();
                     let list = &nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize];
                     for (k, &j) in list.iter().enumerate() {
                         let j = j as usize;
                         let mj = mat[j];
                         let j_water = mj.is_fluid();
-                        let wj = mj.props().inv_mass;
+                        let fixed_j = !fixed.is_empty() && fixed[j];
+                        let wj = if fixed_j { 0.0 } else { mj.props().inv_mass };
                         // Steam on steam is handled by the soft gas pressure in `solve_gas`.
                         if (i_water && j_water) || (mi.is_gas() && mj.is_gas()) || mi.props().ghost || mj.props().ghost || wi + wj == 0.0 || bodies.same(i, j) || tied(i, j) {
                             continue;
@@ -2824,7 +2930,7 @@ impl World {
                         }
                         // Steam against liquid uses its liquid weight (see `liquid_inv_mass`).
                         let (wi, wj) = if i_water || j_water {
-                            (Self::liquid_inv_mass(mi), Self::liquid_inv_mass(mj))
+                            (if fixed_i { 0.0 } else { Self::liquid_inv_mass(mi) }, if fixed_j { 0.0 } else { Self::liquid_inv_mass(mj) })
                         } else {
                             (wi, wj)
                         };
@@ -2832,9 +2938,12 @@ impl World {
                         // other cell of the current colour reads or writes particles there.
                         // `i`'s neighbour slots are only touched while `i`'s cell is processed.
                         let (xi, xj) = unsafe { (pos.get(i), pos.get(j)) };
-                        // Water already keeps its distance from solids through its density
-                        // constraint; the contact here only stops tunnelling, so it uses a
-                        // shorter distance rather than fighting the fluid solve.
+                        // Water also keeps its distance from solids through its density
+                        // constraint, but the contact is a full diameter too: any shorter and
+                        // water slammed against a solid could be squeezed into the gap
+                        // between two of its particles, where their pushes (along the lines
+                        // between centres) cancel instead of pushing it back out, so it was
+                        // left stuck inside metal plates dropped onto water.
                         let contact_d = if i_water || j_water { wet_d } else { DIAMETER };
                         let r = sp.d(xi - xj);
                         let r2 = r.length_squared();
@@ -2915,84 +3024,72 @@ impl World {
             }
             v.clamp_length_max(vmax)
         };
-        self.delta
+        // Every particle's velocity first (each is read by all its neighbours below, so working
+        // it out once here instead of per neighbour saves most of this pass).
+        self.delta.par_iter_mut().enumerate().with_min_len(CHEAP_CHUNK).for_each(|(i, out)| *out = vel(i));
+        let base = &self.delta;
+        // Surface tension, as cohesion (Akinci et al. 2013, "Versatile Surface Tension and
+        // Adhesion for SPH Fluids"): each liquid particle is drawn towards its neighbours of the
+        // same liquid, most at about a particle's width apart, gently pushed off when very
+        // close. In the middle of a pool the pulls cancel; at the surface they pull inwards, so
+        // a liquid holds together: spray gathers into drops, drops that touch merge, a thin
+        // stream breaks into droplets. How strongly is each liquid's `tension` (water 1).
+        // (Akinci's second part, a curvature force that rounds surfaces off, set a still pool's
+        // surface churning under gravity here, so it is left out.) It walks the same
+        // neighbours as the viscosity, so it is worked out in the same pass.
+        let tension_scale = self.params.surface_tension * h;
+        let r = WATER_H;
+        let norm = 32.0 / (std::f32::consts::PI * r.powi(9));
+        let r6 = r.powi(6) / 64.0;
+        self.vel
             .par_iter_mut()
             .enumerate()
             .with_min_len(NEIGHBOR_CHUNK)
             .for_each(|(i, out)| {
-                let vi = vel(i);
+                let vi = base[i];
                 *out = vi;
                 let mi = mat[i];
+                if !mi.is_fluid() {
+                    return;
+                }
                 let c = (liquid_viscosity(mi, temp[i]) * scale).min(1.0);
-                if c <= 0.0 || !mi.is_fluid() {
+                let g = mi.props().tension;
+                if c <= 0.0 && g <= 0.0 {
                     return;
                 }
                 let xi = pos[i];
                 let mut sum = Vec2::ZERO;
                 let mut wsum = 0.0;
+                let mut pull = Vec2::ZERO;
                 for &j in &nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize] {
                     let j = j as usize;
                     if mat[j] != mi {
                         continue;
                     }
-                    let r2 = sp.d(xi - pos[j]).length_squared();
-                    if r2 < h2 {
-                        let w = 1.0 - r2.sqrt() / WATER_H;
-                        sum += (vel(j) - vi) * w;
-                        wsum += w;
+                    let d = sp.d(pos[j] - xi);
+                    let r2 = d.length_squared();
+                    if r2 >= h2 {
+                        continue;
+                    }
+                    let l = r2.sqrt();
+                    let w = 1.0 - l / WATER_H;
+                    sum += (base[j] - vi) * w;
+                    wsum += w;
+                    if l >= 1e-6 {
+                        let (a, b) = ((r - l).powi(3), l.powi(3));
+                        let k = if 2.0 * l > r { a * b } else { 2.0 * a * b - r6 };
+                        pull += d / l * (k * norm);
                     }
                 }
-                if wsum > 0.0 {
-                    *out = vi + sum * (c / wsum);
+                let mut v = vi;
+                if c > 0.0 && wsum > 0.0 {
+                    v = vi + sum * (c / wsum);
                 }
+                if g > 0.0 {
+                    v += pull * (g * tension_scale);
+                }
+                *out = v;
             });
-        std::mem::swap(&mut self.vel, &mut self.delta);
-    }
-
-    /// Surface tension, as cohesion (Akinci et al. 2013, "Versatile Surface Tension and
-    /// Adhesion for SPH Fluids"): each liquid particle is drawn towards its neighbours of the
-    /// same liquid, most at about a particle's width apart, gently pushed off when very close.
-    /// In the middle of a pool the pulls cancel; at the surface they pull inwards, so a liquid
-    /// holds together: spray gathers into drops, drops that touch merge, a thin stream breaks
-    /// into droplets. How strongly is each liquid's `tension` (water 1). (Akinci's second
-    /// part, a curvature force that rounds surfaces off, set a still pool's surface churning
-    /// under gravity here, so it is left out.)
-    fn surface_tension(&mut self, h: f32) {
-        if !self.mat.iter().any(|m| m.props().tension > 0.0) {
-            return;
-        }
-        let sp = self.space();
-        let scale = self.params.surface_tension * h;
-        let (pos, mat) = (&self.pos, &self.mat);
-        let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
-        let r = WATER_H;
-        let norm = 32.0 / (std::f32::consts::PI * r.powi(9));
-        let r6 = r.powi(6) / 64.0;
-        self.delta.par_iter_mut().enumerate().with_min_len(NEIGHBOR_CHUNK).for_each(|(i, out)| {
-            *out = Vec2::ZERO;
-            let mi = mat[i];
-            let g = mi.props().tension;
-            if g <= 0.0 || !mi.is_fluid() {
-                return;
-            }
-            let mut pull = Vec2::ZERO;
-            for &j in &nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize] {
-                let j = j as usize;
-                if mat[j] != mi {
-                    continue;
-                }
-                let d = sp.d(pos[j] - pos[i]);
-                let l = d.length();
-                if l < 1e-6 || l >= r {
-                    continue;
-                }
-                let (a, b) = ((r - l).powi(3), l.powi(3));
-                let c = if 2.0 * l > r { a * b } else { 2.0 * a * b - r6 };
-                pull += d / l * (c * norm);
-            }
-            *out = pull * (g * scale);
-        });
-        (&mut self.vel, &self.delta).into_par_iter().with_min_len(CHEAP_CHUNK).for_each(|(v, d)| *v += *d);
     }
 
     /// Coulomb friction on velocities, after the position solve (the approach of Müller et
@@ -3004,6 +3101,7 @@ impl World {
     /// on velocities means friction never drags a particle into neighbours that have already
     /// been solved, which is what made friction pump energy into resting sand.
     fn apply_friction(&mut self, h: f32) {
+        let fixed = &self.fixed;
         // The world's edges grip this many times harder than plain friction would (see below).
         const BOX_GRIP: f32 = 5.0;
         let sp = self.space();
@@ -3028,7 +3126,7 @@ impl World {
                 for &i in grid.particles_in(cell as usize) {
                     let i = i as usize;
                     let mi = mat[i];
-                    let wi = mi.props().inv_mass;
+                    let wi = if !fixed.is_empty() && fixed[i] { 0.0 } else { mi.props().inv_mass };
                     let list = &nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize];
                     for (k, &j) in list.iter().enumerate() {
                         let push = pair_push[i * MAX_NEIGHBORS + k];
@@ -3037,7 +3135,7 @@ impl World {
                         }
                         let j = j as usize;
                         let mj = mat[j];
-                        let wj = mj.props().inv_mass;
+                        let wj = if !fixed.is_empty() && fixed[j] { 0.0 } else { mj.props().inv_mass };
                         let (fi, fj) = (friction_of(mi, bodies.is_loose(i, mi), temp[i]), friction_of(mj, bodies.is_loose(j, mj), temp[j]));
                         let (mu_s, mu_k) = (fi.0.min(fj.0), fi.1.min(fj.1));
                         if wi + wj == 0.0 || (mi.is_gas() && mj.is_gas()) || mi.props().ghost || mj.props().ghost || bodies.same(i, j) || tied(i, j) || !forward_pair(grid, cx, cy, i, j) {
@@ -3093,7 +3191,7 @@ impl World {
             .with_min_len(CHEAP_CHUNK)
             .for_each(|(i, (v, push, m, p, prev, predicted))| {
                 let props = m.props();
-                if props.inv_mass == 0.0 {
+                if props.inv_mass == 0.0 || (!fixed.is_empty() && fixed[i]) {
                     return;
                 }
                 let (mu_s, mu_k) = friction_of(*m, bodies.is_loose(i, *m), temp[i]);
@@ -3519,6 +3617,63 @@ mod tests {
         w.temp.iter_mut().for_each(|t| *t = 1700.0);
         run(&mut w, 60);
         assert!(w.count(MoltenSteel) > 0, "coal's carbon makes steel");
+    }
+
+    #[test]
+    fn coal_is_a_brittle_solid_whose_crumbs_are_dust_that_flashes_and_carbon_sublimes() {
+        use Material::*;
+        assert!(Coal.is_bondable() && !CoalDust.is_bondable(), "coal is a solid lump, dust a powder");
+        assert_eq!(Coal.props().loose_to, Some(CoalDust));
+        let (coal, dust) = (Coal.props().burn.unwrap(), CoalDust.props().burn.expect("coal dust burns"));
+        assert!(dust.seconds * 20.0 < coal.seconds && dust.ignite < coal.ignite, "dust flashes");
+        // No liquid: straight to vapour, and back to dust (soot).
+        assert_eq!(Coal.props().melt.map(|p| (p.to, p.at)), Some((CarbonVapour, CARBON_SUBLIMES)));
+        assert_eq!(CoalDust.props().melt.map(|p| p.to), Some(CarbonVapour));
+        assert_eq!(CarbonVapour.props().freeze.map(|p| p.to), Some(CoalDust));
+        assert!(CarbonVapour.is_gas() && Coal.props().liquid.is_none());
+
+        // Lit in air, a pile of dust is gone in moments while a lump of coal is still burning.
+        let burnt = |m: Material| {
+            let mut w = World::new(80.0, 80.0);
+            w.fill_rect(Vec2::new(30.0, 72.0), Vec2::new(50.0, 80.0), m);
+            let n = w.count(m);
+            w.temp.iter_mut().for_each(|t| *t = 700.0);
+            run(&mut w, 120);
+            1.0 - w.count(m) as f32 / n as f32
+        };
+        let (coal_gone, dust_gone) = (burnt(Coal), burnt(CoalDust));
+        assert!(dust_gone > 0.8 && coal_gone < 0.3, "dust {dust_gone}, coal {coal_gone} burnt in 2 s");
+
+        // Without air it can't burn: heated past 3,642 C it boils straight off, and cooled the
+        // vapour settles back as dust.
+        let mut w = World::new(80.0, 80.0);
+        w.params.atmosphere = false;
+        w.fill_rect(Vec2::new(30.0, 72.0), Vec2::new(50.0, 80.0), Coal);
+        let n = w.len();
+        for _ in 0..20 {
+            w.temp.iter_mut().for_each(|t| *t = 4200.0);
+            run(&mut w, 1);
+        }
+        assert!(w.count(CarbonVapour) > n / 2, "sublimed ({} of {n})", w.count(CarbonVapour));
+        for _ in 0..20 {
+            w.temp.iter_mut().for_each(|t| *t = 3000.0);
+            run(&mut w, 1);
+        }
+        assert!(w.count(CoalDust) > n / 2, "settled as dust ({} of {n})", w.count(CoalDust));
+    }
+
+    #[test]
+    fn water_stays_out_of_a_metal_plate_dropped_onto_it() {
+        // A thick steel plate slapping down onto water from high up: no water may be forced
+        // in among its particles (it showed as drops of water stuck inside the metal).
+        let mut w = World::new(200.0, 200.0);
+        w.fill_rect(Vec2::new(0.0, 160.0), Vec2::new(200.0, 200.0), Material::Water);
+        run(&mut w, 60);
+        w.fill_rect(Vec2::new(70.0, 36.5), Vec2::new(130.0, 40.0), Material::Steel);
+        run(&mut w, 300);
+        let steel: Vec<Vec2> = (0..w.len()).filter(|&i| w.mat[i] == Material::Steel).map(|i| w.pos[i]).collect();
+        let inside = (0..w.len()).filter(|&i| w.mat[i] == Material::Water && steel.iter().any(|s| s.distance(w.pos[i]) < 0.55)).count();
+        assert_eq!(inside, 0, "water inside the steel");
     }
 
     /// A world with no gravity and a one-particle-thick wire of each (material, from x, to x)
@@ -5272,7 +5427,9 @@ mod tests {
         w.fill_rect(Vec2::new(10.0, 70.0), Vec2::new(50.0, 100.0), Material::Sand);
         w.fill_rect(Vec2::new(60.0, 80.0), Vec2::new(110.0, 100.0), Material::Water);
         w.fill_rect(Vec2::new(125.0, 88.0), Vec2::new(140.0, 100.0), Material::Stone);
-        run(&mut w, 400);
+        // (Long enough for the water poured in to stop sloshing: at 400 frames it sometimes
+        // still lapped faintly, just audible.)
+        run(&mut w, 600);
         let (s, tex) = listen(&mut w, Vec2::new(80.0, 70.0), 120);
         eprintln!("still: {s:?} {tex:?}");
         assert!(s.is_empty(), "no strikes in a still scene: {s:?}");

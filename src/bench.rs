@@ -10,7 +10,7 @@ const DT: f32 = 1.0 / 60.0;
 
 /// `--bench-scenes`: the heaviest test scenes, headless, with where each step's time goes.
 pub fn bench_scenes() {
-    let scenes: [(&str, fn(&mut World)); 3] = [("demolition", scene::demolition), ("harbour", scene::harbour), ("foundry", scene::foundry)];
+    let scenes: [(&str, fn(&mut World)); 4] = [("demolition", scene::demolition), ("harbour", scene::harbour), ("foundry", scene::foundry), ("ocean", ocean)];
     let only = std::env::var("P_ONLY").ok();
     for (name, build) in scenes {
         if only.as_deref().is_some_and(|o| o != name) {
@@ -44,6 +44,12 @@ pub fn bench_scenes() {
         println!("    {}", shown.join(", "));
         println!("    grid {:.2}, neighbours {:.2}, integrate+velocities {:.2}", grid / f, nbrs / f, integ / f);
     }
+}
+
+/// A deep pool across the whole world (most of a big scene is often water).
+fn ocean(w: &mut World) {
+    let (ww, wh) = (w.width, w.height);
+    w.fill_rect(glam::Vec2::new(0.0, wh * 0.4), glam::Vec2::new(ww, wh), crate::sim::Material::Water);
 }
 
 pub fn bench() {

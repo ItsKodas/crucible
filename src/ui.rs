@@ -116,6 +116,24 @@ impl Ui {
         self.picked(r)
     }
 
+    /// A material on the strip (as in Powder Toy): a block of its colour with its short code,
+    /// picked by any mouse button. `hit` is the part of it that can be clicked (it may be
+    /// partly scrolled out of sight).
+    pub fn element(&mut self, r: Rect, hit: Rect, fill: Color, code: &str, marks: [bool; 3]) -> Option<usize> {
+        draw_rectangle(r.x, r.y, r.w, r.h, fill);
+        if self.over(hit) {
+            draw_rectangle(r.x, r.y, r.w, r.h, Color::new(1.0, 1.0, 1.0, 0.2));
+        }
+        draw_rectangle_lines(r.x, r.y, r.w, r.h, 1.0, Color::new(0.0, 0.0, 0.0, 0.35));
+        Self::draw_marks(r, marks);
+        // Dark letters on a light colour, light on a dark one.
+        let light = 0.299 * fill.r + 0.587 * fill.g + 0.114 * fill.b > 0.55;
+        let ink = if light { Color::new(0.06, 0.06, 0.08, 1.0) } else { Color::new(0.95, 0.96, 0.98, 1.0) };
+        let m = measure_text(code, None, 17, 1.0);
+        draw_text(code, r.x + (r.w - m.width) * 0.5, r.y + (r.h + m.offset_y) * 0.5 - 1.0, 17.0, ink);
+        self.picked(hit)
+    }
+
     /// A compact palette cell: a small swatch and a name, picked by any mouse button.
     pub fn swatch_cell(&mut self, r: Rect, swatch: Color, label: &str, marks: [bool; 3]) -> Option<usize> {
         let hot = self.over(r);

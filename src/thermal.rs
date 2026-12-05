@@ -20,7 +20,7 @@
 //!   lava  -> stone below 1100,        stone -> lava above 1200
 //! Anything that sets into a bondable solid (ice, stone, glass) bonds to the same solid it
 //! touches (see rigid.rs), and bonds go when a particle changes material.
-use crate::sim::{
+use crate::sim::{CHEAP_CHUNK, 
     DIAMETER, MAX_NEIGHBORS, Material, NEIGHBOR_CHUNK, RADIUS, WATER_H, World,
 };
 use glam::Vec2;
@@ -79,40 +79,61 @@ impl World {
         let ambient = self.params.ambient;
         let h = dt / HEAT_STEPS as f32;
         let h2 = WATER_H * WATER_H;
+        // Nothing moves during the heat steps, so what each pair passes per degree of
+        // difference (its weight by distance and their conductivities), each particle's
+        // coupling to its neighbours and the air, and the air's share, are worked out once
+        // here; each step then only weighs up temperature differences.
+        let (pos, mat) = (&self.pos, &self.mat);
+        let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
+        let mut pass = vec![0.0f32; n * MAX_NEIGHBORS];
+        // Per particle: (coupling to everything, the air's share of it).
+        let mut couple = vec![(0.0f32, 0.0f32); n];
+        (pass.par_chunks_mut(MAX_NEIGHBORS), &mut couple).into_par_iter().enumerate().with_min_len(NEIGHBOR_CHUNK).for_each(|(i, (row, out))| {
+            let pi = mat[i].props();
+            let mut near = 0.0f32;
+            // How strongly it is coupled to everything it trades heat with, per step: the
+            // update is only stable while this stays under about one half (a particle can't
+            // give or take more heat than it holds). Flames hold little heat but conduct well,
+            // so without a limit their temperature overshot, flipped and ran off to infinity,
+            // and the NaN then spread into the water.
+            let mut coupling = 0.0f32;
+            for (k, &j) in nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize].iter().enumerate() {
+                let j = j as usize;
+                let r2 = sp.d(pos[i] - pos[j]).length_squared();
+                if r2 >= h2 {
+                    continue;
+                }
+                let w = 1.0 - r2.sqrt() / WATER_H;
+                let (ki, kj) = (pi.conductivity, mat[j].props().conductivity);
+                let kk = 2.0 * ki * kj / (ki + kj).max(1e-6);
+                row[k] = k_scale * kk * w;
+                coupling += k_scale * kk * w;
+                near += 1.0;
+            }
+            // Exposed surfaces (few neighbours) also trade heat with the air. A gas is thin by
+            // nature, so it would always count as exposed; it trades heat with the air much
+            // more slowly, so a steam cloud lasts a few seconds before it rains out.
+            let exposure = (1.0 - near / 10.0).clamp(0.0, 1.0) * pi.air;
+            let to_air = air * exposure * pi.heat_capacity;
+            *out = (coupling + to_air, to_air);
+        });
+        let mut felt_t = vec![0.0f32; n];
         let mut next = vec![0.0f32; n];
         for _ in 0..HEAT_STEPS {
-            let (pos, mat, temp) = (&self.pos, &self.mat, &self.temp);
-            let (nbrs, counts) = (&self.neighbors, &self.neighbor_count);
+            let temp = &self.temp;
+            felt_t.par_iter_mut().enumerate().with_min_len(CHEAP_CHUNK).for_each(|(i, f)| *f = felt(mat[i], temp[i]));
+            let felt_t = &felt_t;
+            let (pass, couple) = (&pass, &couple);
             next.par_iter_mut().enumerate().with_min_len(NEIGHBOR_CHUNK).for_each(|(i, out)| {
                 let pi = mat[i].props();
-                let ti = felt(mat[i], temp[i]);
+                let ti = felt_t[i];
                 let mut flow = 0.0;
-                let mut near = 0.0f32;
-                // How strongly it is coupled to everything it trades heat with, per step: the
-                // update is only stable while this stays under about one half (a particle can't
-                // give or take more heat than it holds). Flames hold little heat but conduct
-                // well, so without a limit their temperature overshot, flipped and ran off to
-                // infinity, and the NaN then spread into the water.
-                let mut coupling = 0.0f32;
-                for &j in &nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize] {
-                    let j = j as usize;
-                    let r2 = sp.d(pos[i] - pos[j]).length_squared();
-                    if r2 >= h2 {
-                        continue;
-                    }
-                    let w = 1.0 - r2.sqrt() / WATER_H;
-                    let (ki, kj) = (pi.conductivity, mat[j].props().conductivity);
-                    let k = 2.0 * ki * kj / (ki + kj).max(1e-6);
-                    flow += k_scale * k * w * (felt(mat[j], temp[j]) - ti);
-                    coupling += k_scale * k * w;
-                    near += 1.0;
+                let row = &pass[i * MAX_NEIGHBORS..];
+                for (k, &j) in nbrs[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + counts[i] as usize].iter().enumerate() {
+                    flow += row[k] * (felt_t[j as usize] - ti);
                 }
-                // Exposed surfaces (few neighbours) also trade heat with the air. A gas is thin
-                // by nature, so it would always count as exposed; it trades heat with the air
-                // much more slowly, so a steam cloud lasts a few seconds before it rains out.
-                let exposure = (1.0 - near / 10.0).clamp(0.0, 1.0) * pi.air;
-                flow += air * exposure * pi.heat_capacity * (ambient - ti);
-                coupling += air * exposure * pi.heat_capacity;
+                let (coupling, to_air) = couple[i];
+                flow += to_air * (ambient - ti);
                 let step = coupling * h / pi.heat_capacity;
                 let limit = if step > 0.45 { 0.45 / step } else { 1.0 };
                 let t = temp[i] + flow * limit * h / pi.heat_capacity;
@@ -580,9 +601,10 @@ const RUST_SECONDS: f32 = 30.0;
 /// Chance per second that touching molten metals (or molten iron and carbon) mix.
 const ALLOY_RATE: f32 = 12.0;
 /// Alloys: (one, the other, what they make) when the first touches the second.
-const ALLOYS: [(Material, Material, Material); 3] = [
-    // Steel: carbon (coal, or ash) dissolved in molten iron.
+const ALLOYS: [(Material, Material, Material); 4] = [
+    // Steel: carbon (coal, coal dust, or ash) dissolved in molten iron.
     (Material::MoltenIron, Material::Coal, Material::MoltenSteel),
+    (Material::MoltenIron, Material::CoalDust, Material::MoltenSteel),
     (Material::MoltenIron, Material::Ash, Material::MoltenSteel),
     (Material::MoltenCopper, Material::MoltenTin, Material::MoltenBronze),
 ];

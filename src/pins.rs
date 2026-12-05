@@ -28,6 +28,8 @@ impl Material {
 impl World {
     /// Alt + click at `at`: take out the pins near it, or pin what is there. True if it pinned.
     pub fn toggle_pin(&mut self, at: Vec2) -> bool {
+        // (Sleeping metal has to feel a pin come or go: see sleep.rs.)
+        self.sleep.wake_all = true;
         let near: Vec<u32> = self.pins.iter().filter(|(_, p)| p.distance(at) < UNPIN_REACH).map(|(&id, _)| id).collect();
         if !near.is_empty() {
             for id in near {

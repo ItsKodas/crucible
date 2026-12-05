@@ -26,6 +26,7 @@ pub fn roughness(m: Material) -> Option<f32> {
         Iron | Steel | Copper | Tin | Bronze => Some(0.1),
         Glass => Some(0.0),
         Ceramic => Some(0.03),
+        Coal => Some(0.4),
         _ => None,
     }
 }
@@ -42,6 +43,7 @@ fn teeth(m: Material) -> (f32, bool) {
         Iron | Steel | Copper | Tin | Bronze => (1.3, true),
         Ice => (1.0, true),
         Stone | Brick | Mortar => (0.7, false),
+        Coal => (1.1, false),
         _ => (0.0, false),
     }
 }

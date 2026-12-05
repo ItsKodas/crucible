@@ -7,14 +7,14 @@ use macroquad::prelude::*;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
     /// Categories.
-    Earth,
-    Water,
-    Metal,
+    Powder,
+    Liquids,
+    Solid,
     Fire,
     Gas,
-    Soft,
-    Build,
-    Power,
+    Electricity,
+    Radiation,
+    Special,
     /// The tools.
     Heat,
     Erase,
@@ -43,23 +43,26 @@ pub fn draw(icon: Icon, c: Vec2, s: f32, col: Color) {
     let h = s * 0.5;
     let w = (s * 0.08).max(1.5);
     match icon {
-        Icon::Earth => {
-            // Two mountains.
-            draw_triangle(vec2(c.x - h, c.y + h * 0.8), vec2(c.x - h * 0.15, c.y - h * 0.7), vec2(c.x + h * 0.6, c.y + h * 0.8), col);
-            let back = Color::new(col.r, col.g, col.b, col.a * 0.6);
-            draw_triangle(vec2(c.x - h * 0.1, c.y + h * 0.8), vec2(c.x + h * 0.45, c.y - h * 0.25), vec2(c.x + h, c.y + h * 0.8), back);
+        Icon::Powder => {
+            // A heap of grains: rows of dots, fewer up the top.
+            let r = h * 0.17;
+            for (row, count) in [(0usize, 4usize), (1, 3), (2, 2), (3, 1)] {
+                let y = c.y + h * 0.75 - row as f32 * r * 2.1;
+                for k in 0..count {
+                    let x = c.x + (k as f32 - (count - 1) as f32 * 0.5) * r * 2.3;
+                    draw_circle(x, y, r, col);
+                }
+            }
         }
-        Icon::Water => {
+        Icon::Liquids => {
             // A droplet.
             draw_circle(c.x, c.y + h * 0.3, h * 0.55, col);
             draw_triangle(vec2(c.x - h * 0.52, c.y + h * 0.15), vec2(c.x, c.y - h * 0.85), vec2(c.x + h * 0.52, c.y + h * 0.15), col);
         }
-        Icon::Metal => {
-            // An ingot: a trapezoid, its top face lighter.
-            let (t, b) = (c.y - h * 0.35, c.y + h * 0.55);
-            draw_triangle(vec2(c.x - h * 0.9, b), vec2(c.x - h * 0.55, t), vec2(c.x + h * 0.9, b), col);
-            draw_triangle(vec2(c.x - h * 0.55, t), vec2(c.x + h * 0.55, t), vec2(c.x + h * 0.9, b), col);
-            draw_line(c.x - h * 0.55, t, c.x + h * 0.55, t, w, Color::new(1.0, 1.0, 1.0, col.a * 0.6));
+        Icon::Solid => {
+            // A hollow square.
+            let q = h * 0.72;
+            draw_rectangle_lines(c.x - q, c.y - q, 2.0 * q, 2.0 * q, (s * 0.22).max(4.0), col);
         }
         Icon::Fire => {
             // A flame: a rounded base with three tongues of different heights licking up.
@@ -76,33 +79,7 @@ pub fn draw(icon: Icon, c: Vec2, s: f32, col: Color) {
                 draw_circle_lines(c.x + dx * h, c.y + dy * h, r * h, w * 1.2, col);
             }
         }
-        Icon::Soft => {
-            // A leaf: two arcs of a lens, and its vein.
-            for k in 0..12 {
-                let t = k as f32 / 11.0;
-                let y = c.y + h * 0.8 - t * h * 1.6;
-                let r = (t * std::f32::consts::PI).sin() * h * 0.55;
-                draw_line(c.x - r + (t - 0.5) * h * 0.4, y, c.x + r + (t - 0.5) * h * 0.4, y, h * 0.17, col);
-            }
-            draw_line(c.x - h * 0.3, c.y + h * 0.9, c.x + h * 0.25, c.y - h * 0.6, w, Color::new(0.08, 0.09, 0.11, col.a * 0.6));
-        }
-        Icon::Build => {
-            // Bricks: two courses, offset.
-            let (bw, bh, gap) = (h * 0.85, h * 0.5, h * 0.12);
-            for (row, off) in [(-1.0f32, 0.0f32), (0.0, bw * 0.5), (1.0, 0.0)] {
-                let y = c.y - bh * 0.5 + row * (bh + gap);
-                let mut x = c.x - h - off;
-                while x < c.x + h {
-                    let x0 = x.max(c.x - h);
-                    let x1 = (x + bw).min(c.x + h);
-                    if x1 > x0 {
-                        draw_rectangle(x0, y, x1 - x0, bh, col);
-                    }
-                    x += bw + gap;
-                }
-            }
-        }
-        Icon::Power => {
+        Icon::Electricity => {
             // A lightning bolt.
             let pts = [vec2(0.25, -0.95), vec2(-0.45, 0.1), vec2(0.0, 0.1), vec2(-0.25, 0.95), vec2(0.5, -0.15), vec2(0.05, -0.15)];
             let p = |k: usize| vec2(c.x + pts[k].x * h, c.y + pts[k].y * h);
@@ -110,6 +87,31 @@ pub fn draw(icon: Icon, c: Vec2, s: f32, col: Color) {
             draw_triangle(p(0), p(2), p(5), col);
             draw_triangle(p(5), p(2), p(4), col);
             draw_triangle(p(2), p(3), p(4), col);
+        }
+        Icon::Radiation => {
+            // The trefoil: a dot in the middle and three blades around it.
+            draw_circle(c.x, c.y, h * 0.16, col);
+            for k in 0..3 {
+                let mid = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::TAU / 3.0;
+                let steps = 8;
+                for j in 0..steps {
+                    let a0 = mid - 0.5 + j as f32 / steps as f32;
+                    let a1 = mid - 0.5 + (j + 1) as f32 / steps as f32;
+                    let (r0, r1) = (h * 0.3, h * 0.92);
+                    let p = |r: f32, a: f32| vec2(c.x + r * a.cos(), c.y + r * a.sin());
+                    draw_triangle(p(r0, a0), p(r1, a0), p(r1, a1), col);
+                    draw_triangle(p(r0, a0), p(r1, a1), p(r0, a1), col);
+                }
+            }
+        }
+        Icon::Special => {
+            // A four-pointed sparkle.
+            for (dx, dy) in [(0.0f32, -1.0f32), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+                let tip = vec2(c.x + dx * h * 0.95, c.y + dy * h * 0.95);
+                let side = vec2(-dy, dx) * h * 0.22;
+                draw_triangle(tip, vec2(c.x, c.y) + side, vec2(c.x, c.y) - side, col);
+            }
+            draw_circle(c.x, c.y, h * 0.24, col);
         }
         Icon::Heat => {
             // Three wavy lines of heat rising off a hot plate.

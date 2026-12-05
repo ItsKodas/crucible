@@ -424,7 +424,7 @@ void main() {
 /// see-through), 5 powder (gritty), 6 molten metal (glossy, with highlights drifting over it;
 /// its heat glow comes from the glow pass), 7 clone, 8 void, 9 brick, 11 ceramic, 12 vapour (and the
 /// everyday gases, faintly), 13 a clear liquid, 14 battery, 15 lamp, 16 laser, 17 molten wax, 18 molten rubber,
-/// 19 frost (frozen gases).
+/// 19 frost (frozen gases), 20 coal.
 const GENERIC_FRAG: &str = r#"
 uniform vec3 base;
 uniform float kind;
@@ -468,6 +468,13 @@ void main() {
         float n = vnoise(vec2(wp.x * 0.4 + time * 0.6, wp.y * 0.4));
         col *= 0.9 + 0.2 * n;
         col += vec3(0.35) * pow(max(lit, 0.0), 3.0) * edge;
+    } else if (kind > 19.5) {
+        // Coal: near black, its facets catching the light in a dull glassy sheen (still,
+        // unlike frost's twinkle), with a bevel where it was broken.
+        col *= 0.75 + 0.5 * grain;
+        col *= 1.0 + 0.5 * lit * edge;
+        col += vec3(0.16, 0.16, 0.18) * smoothstep(0.78, 0.95, grain);
+        col += vec3(0.18) * pow(max(lit, 0.0), 5.0) * edge;
     } else if (kind > 18.5) {
         // Frost (solid oxygen and hydrogen, dry ice): pale crystals, faceted by each
         // particle's own speckle, with glints that twinkle where the light catches a facet.
@@ -542,7 +549,7 @@ void main() {
 "#;
 
 /// The materials drawn by `GENERIC_FRAG`: (material, look, blob size).
-const GENERIC: [(Material, f32, f32); 45] = [
+const GENERIC: [(Material, f32, f32); 47] = [
     (Material::String, 3.0, 1.8),
     (Material::Fabric, 2.0, 2.6),
     (Material::Rubber, 1.0, 3.0),
@@ -582,7 +589,9 @@ const GENERIC: [(Material, f32, f32); 45] = [
     (Material::Hydrogen, 12.0, 4.5),
     (Material::LiquidHydrogen, 13.0, 2.8),
     (Material::SolidHydrogen, 19.0, 3.0),
-    (Material::Coal, 5.0, 2.8),
+    (Material::Coal, 20.0, 3.0),
+    (Material::CoalDust, 5.0, 2.6),
+    (Material::CarbonVapour, 12.0, 4.5),
     (Material::DryIce, 19.0, 3.0),
     (Material::CarbonDioxide, 12.0, 4.5),
     (Material::Battery, 14.0, 3.0),
@@ -1395,6 +1404,7 @@ impl Renderer {
                     | Material::Brick
                     | Material::Mortar
                     | Material::Coal
+                    | Material::CoalDust
                     | Material::Ceramic
                     | Material::FrozenOil
                     | Material::DryIce

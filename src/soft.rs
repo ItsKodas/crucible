@@ -192,6 +192,11 @@ const METAL_SHORTEST: f32 = 0.95;
 
 /// How much of its cold strength a metal keeps at `temp`: all of it when cold, falling towards
 /// its melting point.
+/// How strong metal `m` is at `temp`, against cold (1).
+pub(crate) fn metal_strength(m: Material, temp: f32) -> f32 {
+    metal_strength_at(m, temp)
+}
+
 fn metal_strength_at(m: Material, temp: f32) -> f32 {
     let melt = m.props().melt.map_or(1500.0, |p| p.at);
     let x = ((temp - 20.0) / (melt - 20.0)).clamp(0.0, 1.0);
@@ -417,10 +422,12 @@ impl World {
         // The cell each metal link belongs to (`seam`: the looped join's, solved last).
         let seam = ncx * ncy;
         let (mat, temp, pos) = (&self.mat, &self.temp, &self.pos);
+        let fixed = &self.fixed;
         let cell_of = |l: &Link| -> Option<usize> {
             let kind = mat[l.a as usize].props().link?;
             kind.plastic?;
-            if l.rest < 0.0 {
+            // (A sleeping piece's links aren't solved: see sleep.rs.)
+            if l.rest < 0.0 || (!fixed.is_empty() && fixed[l.a as usize]) {
                 return None;
             }
             let p = pos[l.a as usize];

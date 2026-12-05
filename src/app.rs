@@ -37,8 +37,8 @@ struct View {
 
 impl View {
     /// Fit the world into the window, inside `left`, `top` and `bottom` pixels of UI.
-    fn fit(w: &World, left: f32, top: f32, bottom: f32) -> Self {
-        let avail = (screen_width() - left).max(1.0);
+    fn fit(w: &World, left: f32, right: f32, top: f32, bottom: f32) -> Self {
+        let avail = (screen_width() - left - right).max(1.0);
         let tall = (screen_height() - top - bottom).max(1.0);
         let scale = (avail / w.width).min(tall / w.height);
         Self {
@@ -329,6 +329,7 @@ pub async fn run() {
     let (mut sim_ms, mut render_ms, mut frame_ms) = (Smooth(0.0), Smooth(0.0), Smooth(16.0));
     let timings = std::env::args().any(|a| a == "--timings");
     let mut timings_last = 0u64;
+    let mut present_ms = Smooth(0.0);
     let mut last_stats = world.stats;
     let mut renderer = Renderer::new();
 
@@ -456,7 +457,7 @@ pub async fn run() {
     }
     // `--no-ui` hides the sidebar (for screenshots of the world alone).
     let show_ui = !args.iter().any(|a| a == "--no-ui");
-    let (left, bottom) = if show_ui { (hud::RAIL, hud::BOTTOM) } else { (0.0, 0.0) };
+    let (left, bottom) = if show_ui { (hud::RAIL, hud::BOTTOM + hud::STRIP) } else { (0.0, 0.0) };
     let mut hud = hud::Hud::default();
     // For screenshots of the UI: `--open N` opens rail panel N (0 up), `--settings`,
     // `--scenes` and `--search text` open those.
@@ -465,7 +466,7 @@ pub async fn run() {
     }
     // `--pick clone|void` opens the Build panel with that list's grid.
     if let Some(k) = args.iter().position(|a| a == "--pick") {
-        hud.open = crate::catalog::Category::ALL.iter().position(|&c| c == crate::catalog::Category::Build);
+        hud.open = crate::catalog::Category::ALL.iter().position(|&c| c == crate::catalog::Category::Special);
         hud.picking = Some(if args.get(k + 1).is_some_and(|s| s == "void") { Material::Void } else { Material::Clone });
     }
     if args.iter().any(|a| a == "--settings") {
@@ -498,7 +499,7 @@ pub async fn run() {
         // (The top is measured each frame: Crucible's own frame, which adds the title strip,
         // only goes on once the window is up.)
         let top = if show_ui { hud::top() } else { 0.0 };
-        let view = View::fit(&world, left, top, bottom);
+        let view = View::fit(&world, left, left, top, bottom);
         ui.begin();
         // Typing into the search takes the keyboard (every shortcut is off meanwhile).
         let typing = show_ui && hud.keyboard(&mut c);
@@ -592,7 +593,16 @@ pub async fn run() {
             }
         }
         let wheel = mouse_wheel().1;
-        if wheel != 0.0 && !over_ui {
+        let alt_down = is_key_down(KeyCode::LeftAlt) || is_key_down(KeyCode::RightAlt);
+        if wheel != 0.0 && alt_down {
+            // Alt + scroll: the held material's next state, cooler scrolling up, hotter down
+            // (see the states key).
+            if let Some(k) = hud::state_slot(&c.tools) {
+                if let Tool::Paint(m) = c.tools[k] {
+                    c.tools[k] = Tool::Paint(crate::catalog::step_state(m, if wheel > 0.0 { -1 } else { 1 }));
+                }
+            }
+        } else if wheel != 0.0 && !over_ui {
             c.brush = (c.brush * if wheel > 0.0 { 1.15 } else { 1.0 / 1.15 }).clamp(1.0, 60.0);
         }
         let mouse = view.to_world(mx, my);
@@ -949,8 +959,9 @@ pub async fn run() {
             timings_last = (get_time() * 1.0) as u64;
             let s = last_stats;
             println!(
-                "{} particles | frame {:.1} ms | sim {:.1} ms (grid {:.1} neighbours {:.1} density {:.1} solve {:.1} velocity {:.1} heat+air {:.1}) | draw {:.1} ms | rest {:.1} ms",
+                "{} particles | present {:.1} ms | frame {:.1} ms | sim {:.1} ms (grid {:.1} neighbours {:.1} density {:.1} solve {:.1} velocity {:.1} heat+air {:.1}) | draw {:.1} ms | rest {:.1} ms",
                 world.len(),
+                present_ms.0,
                 frame_ms.0,
                 sim_ms.0,
                 s.grid_ms,
@@ -1071,7 +1082,11 @@ pub async fn run() {
             }
         }
 
+        let tp = Instant::now();
         next_frame().await;
+        if timings {
+            present_ms.add(tp.elapsed().as_secs_f32() * 1000.0);
+        }
         if frame_due {
             crate::frame::install();
             frame_due = false;

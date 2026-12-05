@@ -539,5 +539,11 @@ pub fn color(m: Material, tint: f32, speed: f32, temp: f32) -> [f32; 3] {
         Material::Lamp => [1.0, 0.93, 0.68],
         Material::Laser => [0.85, 0.18, 0.22],
         Material::Photon => [1.0, 1.0, 1.0],
+        Material::CoalDust => {
+            let k = 0.85 + 0.3 * tint;
+            [0.13 * k, 0.13 * k, 0.14 * k]
+        }
+        // Carbon vapour: a dark, sooty haze.
+        Material::CarbonVapour => [0.30, 0.28, 0.27],
     }
 }

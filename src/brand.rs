@@ -1,6 +1,6 @@
-//! Crucible's mark: a dark iron crucible brimming with molten metal, droplets rising from it
-//! (`assets/crucible.png`, with ready-made smaller sizes beside it, made with a good filter so
-//! they stay clean when tiny). Built into the game: the window and taskbar icon, and the mark
+//! Crucible's mark: a pixel-art iron crucible brimming with molten metal, droplets rising from
+//! it (`assets/crucible.png`, the art at 5x; ready-made smaller sizes beside it, scaled down by
+//! averaging so they stay clean when tiny). Built into the game: the window and taskbar icon, and the mark
 //! at the top-left of the top bar.
 
 const PNG_16: &[u8] = include_bytes!("../assets/crucible-16.png");

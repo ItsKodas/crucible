@@ -968,6 +968,8 @@ impl World {
                         continue;
                     }
                     let inv_other = match body_of[j] {
+                        // (Sleeping metal is as fixed as a wall.)
+                        _ if !self.fixed.is_empty() && self.fixed[j] => 0.0,
                         u32::MAX => mat[j].props().inv_mass,
                         b => {
                             let (bs, be) = ranges[b as usize];

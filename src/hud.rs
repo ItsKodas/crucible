@@ -1,7 +1,8 @@
-//! The game's UI around the world: a top bar (playback, time, undo, search, views, settings,
-//! scenes), an icon rail on the left whose categories open a panel of their substances (and
-//! a substance its states), a bottom bar (what each mouse button holds, the brush), a small
-//! card for what is under the cursor, and the settings, scenes and search pop-ups.
+//! The game's UI around the world: a top bar (views, search, creations, scenes, settings), a
+//! rail of tools on the left, a rail of material categories on the right, a strip above the
+//! bottom bar of the picked category's materials (as in Powder Toy), a bottom bar (what each
+//! mouse button holds, the brush, and at the right the stats and playback: time, undo, reset),
+//! a small card for what is under the cursor, and the settings, scenes and search pop-ups.
 //! Built for finding things: everything is grouped, named on hover and searchable.
 
 use super::*;
@@ -11,10 +12,25 @@ use crate::machines::{self, Kit};
 
 /// Bar sizes (pixels): the title strip (Crucible's own frame: its name and the window's
 /// buttons, the rest of it free to drag the window by), the toolbar under it, the bottom bar,
-/// and the rail.
+/// and the rails (one each side).
 const TITLE: f32 = 30.0;
 const TOOLBAR: f32 = 40.0;
 pub(super) const BOTTOM: f32 = 38.0;
+/// The strip of the open category's materials, above the bottom bar (as in Powder Toy).
+pub(super) const STRIP: f32 = 34.0;
+/// Each material's block on the strip, and the gap between them.
+const ELEMENT_W: f32 = 54.0;
+const ELEMENT_GAP: f32 = 4.0;
+
+/// The bottom of the world on screen: the top of the strip.
+fn floor_y() -> f32 {
+    screen_height() - BOTTOM - STRIP
+}
+
+/// The strip, between the rails.
+fn strip_rect() -> Rect {
+    Rect::new(RAIL, floor_y(), screen_width() - 2.0 * RAIL, STRIP)
+}
 
 /// The title strip's height (none with Windows' own frame, which has its own title bar).
 fn title() -> f32 {
@@ -27,7 +43,7 @@ pub(super) fn top() -> f32 {
 }
 pub(super) const RAIL: f32 = 48.0;
 
-/// The tools, with their keys and icons (always showing, down the bottom of the rail).
+/// The tools, with their keys and icons (always showing, down the left rail).
 const TOOLS: [(Tool, &str, &str, Icon); 9] = [
     (Tool::Temperature, "Temperature", "H", Icon::Heat),
     (Tool::Erase, "Erase", "E", Icon::Erase),
@@ -44,8 +60,14 @@ const TOOLS: [(Tool, &str, &str, Icon); 9] = [
 pub(super) const VIEWS: [(Style, &str); 6] =
     [(Style::Smooth, "Look"), (Style::Squares, "Grid"), (Style::Heat, "Heat"), (Style::Stress, "Stress"), (Style::Air, "Air"), (Style::Sound, "Sound")];
 
-/// The rail's icons: the six categories (the tools sit below them, see `TOOLS`).
-const RAIL_ICONS: [Icon; 8] = [Icon::Earth, Icon::Water, Icon::Metal, Icon::Fire, Icon::Gas, Icon::Soft, Icon::Build, Icon::Power];
+/// The right rail's icons: the material categories.
+const RAIL_ICONS: [Icon; 8] = [Icon::Powder, Icon::Liquids, Icon::Solid, Icon::Fire, Icon::Gas, Icon::Electricity, Icon::Radiation, Icon::Special];
+
+/// The mouse button whose material Alt + scroll steps through the states of (and the key
+/// shows): the left one, or the first holding a material.
+pub(super) fn state_slot(tools: &[Tool; 3]) -> Option<usize> {
+    (0..3).find(|&k| k == 0 && matches!(tools[0], Tool::Paint(_))).or_else(|| (0..3).find(|&k| matches!(tools[k], Tool::Paint(_))))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(super) enum Popover {
@@ -59,10 +81,20 @@ pub(super) enum Popover {
 /// What is open in the UI.
 #[derive(Default)]
 pub(super) struct Hud {
-    /// The rail category whose panel is open.
+    /// The category whose materials the strip shows (None: the first).
     pub open: Option<usize>,
-    /// The substance whose states are showing: (category, substance).
-    pub expanded: Option<(usize, usize)>,
+    /// How far the strip is scrolled (pixels), when its materials don't all fit.
+    scroll: f32,
+    /// The material just picked from the strip, and when (its name and description show for
+    /// a moment).
+    shown: Option<(Material, f64)>,
+    /// Whether the Clone and Void settings show (one of them is on a mouse button, or its
+    /// list is being picked).
+    kit_on: [bool; 2],
+    /// The states key: the family it shows, and where along it the highlight is (eased
+    /// towards the state held, so stepping through them slides).
+    key_family: Option<&'static str>,
+    key_at: f32,
     pub popover: Popover,
     /// Typing into the search.
     pub searching: bool,
@@ -137,9 +169,9 @@ impl Hud {
     /// The screen areas the UI covers this frame (the mouse over them isn't in the world).
     pub fn covers(&self) -> Vec<Rect> {
         let (w, h) = (screen_width(), screen_height());
-        let mut r = vec![Rect::new(0.0, 0.0, w, top()), Rect::new(0.0, h - BOTTOM, w, BOTTOM), Rect::new(0.0, top(), RAIL, h - top() - BOTTOM)];
-        if let Some(k) = self.open {
-            r.push(self.panel_rect(k));
+        let mut r = vec![Rect::new(0.0, 0.0, w, top()), Rect::new(0.0, h - BOTTOM, w, BOTTOM), Rect::new(0.0, top(), RAIL, h - top() - BOTTOM), Rect::new(w - RAIL, top(), RAIL, h - top() - BOTTOM), strip_rect()];
+        if let Some(k) = self.kit_rect() {
+            r.push(k);
         }
         if let Some(p) = self.picker_rect() {
             r.push(p);
@@ -190,7 +222,7 @@ impl Hud {
             closed = true;
         }
         if let Some(p) = self.picker_rect() {
-            if !on(p) && !self.open.is_some_and(|k| on(self.panel_rect(k))) {
+            if !on(p) && !self.kit_rect().is_some_and(|k| on(k)) {
                 self.picking = None;
                 closed = true;
             }
@@ -198,17 +230,15 @@ impl Hud {
         closed
     }
 
-    /// Esc: close the search, else a pop-up, else the open panel.
+    /// Esc: close the search, else a pop-up, else the Makes / Eats grid.
     pub fn escape(&mut self) {
         if self.searching {
             self.close_search();
         } else if self.popover != Popover::None {
             self.popover = Popover::None;
             self.naming = false;
-        } else if self.picking.is_some() {
-            self.picking = None;
         } else {
-            self.open = None;
+            self.picking = None;
         }
     }
 
@@ -301,34 +331,32 @@ impl Hud {
         Rect::new(s.x, s.y + s.h + 4.0, s.w, n * (ROW + 3.0) + 8.0)
     }
 
-    /// The panel a rail icon opens: its size from what is in it.
-    fn panel_rect(&self, k: usize) -> Rect {
-        let cat = Category::ALL[k];
-        let extra = match self.expanded {
-            Some((c, s)) if c == k && cat.substances()[s].states.len() > 1 => 1.0,
-            _ => 0.0,
-        };
-        let rows = cat.substances().len() as f32 + extra;
-        // Clone's and Void's lists, under them.
-        let mut chips = 0;
-        for s in cat.substances() {
-            match s.states[0] {
-                // (And its Flow slider.)
-                Material::Clone => chips += kit_rows(self.kits[0], false) + 1,
-                Material::Void => chips += kit_rows(self.kits[1], true),
-                _ => {}
+    /// The Clone and Void settings (what each makes or eats, and Clone's flow), at the bottom
+    /// right over the world, above the line naming the material; None when neither shows.
+    fn kit_rect(&self) -> Option<Rect> {
+        let mut tall = 8.0;
+        for k in 0..2 {
+            if self.kit_on[k] {
+                tall += KIT_HEAD + kit_rows(self.kits[k], k == 1) as f32 * (CHIP_H + 3.0) + 6.0;
+                if k == 0 {
+                    tall += CHIP_H + 3.0;
+                }
             }
         }
-        Rect::new(RAIL + 6.0, top() + 6.0, PANEL_W, 30.0 + rows * (ROW + 4.0) + chips as f32 * (CHIP_H + 3.0) + 6.0)
+        (tall > 8.0).then(|| Rect::new(screen_width() - RAIL - 6.0 - PANEL_W, floor_y() - 32.0 - tall, PANEL_W, tall))
     }
 
-    /// The material grid for a Makes or Eats list, beside the open panel.
+    /// The material grid for a Makes or Eats list, beside the Clone / Void settings.
     fn picker_rect(&self) -> Option<Rect> {
         self.picking?;
-        let panel = self.panel_rect(self.open?);
+        let panel = self.kit_rect()?;
         let n = kit_choices().len() + 1;
         let rows = n.div_ceil(KIT_COLS) as f32;
-        Some(Rect::new(panel.x + panel.w + 6.0, panel.y, 3.0 * 104.0 + 16.0 + 6.0, 30.0 + rows * (ROW + 3.0) + 6.0))
+        let pw = 3.0 * 104.0 + 16.0 + 6.0;
+        let ph = 30.0 + rows * (ROW + 3.0) + 6.0;
+        // (Its bottom level with the panel's.)
+        let y = (panel.y + panel.h - ph).max(top() + 6.0);
+        Some(Rect::new(panel.x - 6.0 - pw, y, pw, ph))
     }
 
     fn tip(&mut self, text: impl Into<String>, at: Vec2) {
@@ -337,6 +365,8 @@ impl Hud {
 }
 
 const ROW: f32 = 26.0;
+/// The heading over each of Clone's and Void's settings.
+const KIT_HEAD: f32 = 22.0;
 const PANEL_W: f32 = 236.0;
 const MAX_RESULTS: usize = 8;
 /// Settings pop-up width and height, and the scenes pop-up's grid.
@@ -346,14 +376,6 @@ const SCENE_W: f32 = 96.0;
 
 /// Where the top bar's controls sit (shared by drawing and by hit-testing).
 struct TopLayout {
-    play: Rect,
-    step: Rect,
-    time_label: Vec2,
-    time: Rect,
-    undo: Rect,
-    redo: Rect,
-    reset: Rect,
-    clear: Rect,
     search: Rect,
     views: [Rect; 6],
     gear: Rect,
@@ -370,28 +392,48 @@ fn top_layout() -> TopLayout {
     let w = screen_width();
     let (y, bh) = (title() + 7.0, TOOLBAR - 14.0);
     let b = |x: f32, w: f32| Rect::new(x, y, w, bh);
-    let o = 0.0;
-    let play = b(o + 8.0, 32.0);
-    let step = b(o + 44.0, 32.0);
-    let time_label = vec2(o + 86.0, y + bh * 0.5 + 5.0);
-    let time = b(o + 170.0, 110.0);
-    let undo = b(o + 296.0, 32.0);
-    let redo = b(o + 332.0, 32.0);
-    let reset = b(o + 376.0, 32.0);
-    let clear = b(o + 412.0, 32.0);
     let window = crate::frame::custom().then(|| std::array::from_fn(|k| Rect::new(w - WINDOW_BUTTON * (3 - k) as f32, 0.0, WINDOW_BUTTON, TITLE)));
-    let right = w;
-    let scenes = b(right - 96.0, 88.0);
-    let creations = b(scenes.x - 112.0, 106.0);
-    let gear = b(creations.x - 40.0, 34.0);
+    // The views at the left; the settings at the far right, with Creations and Scenes left
+    // of it; the search in the middle of the bar (or of the room left between them).
     let vw = 64.0;
-    let v0 = gear.x - 10.0 - 6.0 * (vw + 3.0);
-    let views = std::array::from_fn(|k| b(v0 + k as f32 * (vw + 3.0), vw));
-    // The search in what is left in the middle.
-    let (left, right) = (clear.x + clear.w + 16.0, v0 - 16.0);
+    let views = std::array::from_fn(|k| b(8.0 + k as f32 * (vw + 3.0), vw));
+    let gear = b(w - 8.0 - 34.0, 34.0);
+    let scenes = b(gear.x - 6.0 - 88.0, 88.0);
+    let creations = b(scenes.x - 6.0 - 106.0, 106.0);
+    let (left, right) = (8.0 + 6.0 * (vw + 3.0) + 16.0, creations.x - 16.0);
     let sw = (right - left).min(280.0).max(120.0);
-    let search = b(left + ((right - left) - sw).max(0.0) * 0.5, sw);
-    TopLayout { play, step, time_label, time, undo, redo, reset, clear, search, views, gear, scenes, creations, window }
+    let search = b((w * 0.5 - sw * 0.5).clamp(left, (right - sw).max(left)), sw);
+    TopLayout { search, views, gear, scenes, creations, window }
+}
+
+/// Where the playback controls sit, at the right of the bottom bar: right to left from the
+/// corner, play, step, the time, undo, redo, reset and clear (the stats to their left).
+struct PlayLayout {
+    play: Rect,
+    step: Rect,
+    time_label: Vec2,
+    time: Rect,
+    undo: Rect,
+    redo: Rect,
+    reset: Rect,
+    clear: Rect,
+}
+
+fn play_layout() -> PlayLayout {
+    let (w, h) = (screen_width(), screen_height());
+    let (y, bh) = (h - BOTTOM + 7.0, BOTTOM - 14.0);
+    let b = |x: f32, w: f32| Rect::new(x, y, w, bh);
+    let o = w - 452.0;
+    PlayLayout {
+        clear: b(o + 8.0, 32.0),
+        reset: b(o + 44.0, 32.0),
+        redo: b(o + 88.0, 32.0),
+        undo: b(o + 124.0, 32.0),
+        time: b(o + 172.0, 110.0),
+        time_label: vec2(o + 292.0, y + bh * 0.5 + 5.0),
+        step: b(o + 376.0, 32.0),
+        play: b(o + 412.0, 32.0),
+    }
 }
 
 fn settings_rect() -> Rect {
@@ -442,12 +484,51 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     hud.tip = None;
     let (w, h) = (screen_width(), screen_height());
 
-    // The hover card, at the world's bottom right.
+    // The hover card, at the world's top right.
     if !info.probe.is_empty() {
         let m = measure_text(&info.probe, None, 16, 1.0);
-        let r = Rect::new(info.world.x + info.world.w - m.width - 26.0, info.world.y + info.world.h - 34.0, m.width + 18.0, 26.0);
+        let r = Rect::new(info.world.x + info.world.w - m.width - 26.0, info.world.y + 8.0, m.width + 18.0, 26.0);
         panel(r);
         draw_text(&info.probe, r.x + 9.0, r.y + 18.0, 16.0, ui::TEXT);
+    }
+
+    // --- The states key, at the world's top left: the held material among its family's
+    // states, coolest at the top, hottest at the bottom (Alt + scroll steps through them; the
+    // highlight slides along). Faint, so the world shows through. ---
+    if let Some(Tool::Paint(m)) = state_slot(&c.tools).map(|k| c.tools[k]) {
+        let fam = catalog::family(m);
+        let k = fam.states.iter().position(|&s| s == m).unwrap_or(0) as f32;
+        if hud.key_family != Some(fam.name) {
+            hud.key_family = Some(fam.name);
+            hud.key_at = k;
+        }
+        hud.key_at += (k - hud.key_at) * (1.0 - (-14.0 * get_frame_time()).exp());
+        let n = fam.states.len();
+        // Each row grows towards full size the nearer the highlight is to it.
+        let near = |i: usize| (1.0 - (i as f32 - hud.key_at).abs()).clamp(0.0, 1.0);
+        let row_h = |i: usize| 20.0 + 14.0 * near(i);
+        let widest = fam.states.iter().map(|s| measure_text(s.name(), None, 20, 1.0).width).fold(0.0, f32::max);
+        let hint = n > 1;
+        let tall = (0..n).map(row_h).sum::<f32>() + 3.0 * (n - 1) as f32 + 12.0 + if hint { 18.0 } else { 0.0 };
+        let back = Rect::new(info.world.x + 10.0, info.world.y + 10.0, widest + 58.0, tall);
+        draw_rectangle(back.x, back.y, back.w, back.h, Color::new(0.06, 0.07, 0.09, 0.4));
+        let mut y = back.y + 6.0;
+        for (i, &s) in fam.states.iter().enumerate() {
+            let (rh, t) = (row_h(i), near(i));
+            let a = 0.3 + 0.6 * t;
+            let side = rh - 8.0;
+            let col = material_color(s);
+            draw_rectangle(back.x + 8.0, y + 4.0, side, side, Color::new(col.r, col.g, col.b, a));
+            draw_rectangle_lines(back.x + 8.0, y + 4.0, side, side, 1.0, Color::new(0.0, 0.0, 0.0, 0.4 * a));
+            let size = 14.0 + 6.0 * t;
+            draw_text(s.name(), back.x + 16.0 + side, y + rh * 0.5 + size * 0.32, size, Color::new(ui::TEXT.r, ui::TEXT.g, ui::TEXT.b, a));
+            y += rh + 3.0;
+        }
+        if hint {
+            draw_text("Alt + scroll", back.x + 10.0, back.y + back.h - 8.0, 14.0, Color::new(ui::MUTED.r, ui::MUTED.g, ui::MUTED.b, 0.6));
+        }
+    } else {
+        hud.key_family = None;
     }
 
     // --- Top bar ---
@@ -459,7 +540,8 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         draw_rectangle(0.0, 0.0, w, title(), Color::new(0.0, 0.0, 0.0, 0.22));
         draw_line(0.0, title(), w, title(), 1.0, Color::new(1.0, 1.0, 1.0, 0.05));
         let mark = hud.mark.get_or_insert_with(|| {
-            let (size, px) = crate::brand::mark(128);
+            // (The 32 one: scaled down from the 128 without mipmaps, the pixel art aliased.)
+            let (size, px) = crate::brand::mark(32);
             let t = Texture2D::from_rgba8(size as u16, size as u16, &px);
             t.set_filter(FilterMode::Linear);
             t
@@ -469,30 +551,6 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         draw_text("Crucible", 12.0 + ms + 8.0, title() * 0.5 + 5.0, 17.0, ui::MUTED);
     }
     let t = top_layout();
-    if icon_button(ui, hud, t.play, if c.paused { Icon::Play } else { Icon::Pause }, if c.paused { "Play  (Space)" } else { "Pause  (Space)" }, c.paused, true) {
-        c.paused = !c.paused;
-    }
-    if icon_button(ui, hud, t.step, Icon::Step, "Step one frame  (.)", false, true) {
-        c.paused = true;
-        act.step = true;
-    }
-    draw_text(&format!("Time {:.2}x", c.time_scale), t.time_label.x, t.time_label.y, 16.0, ui::MUTED);
-    ui.slider_log(3, t.time, &mut c.time_scale, 0.05, 2.0);
-    if ui.over(t.time) {
-        hud.tip("How fast time runs (slow motion below 1)", vec2(t.time.x, t.time.y + t.time.h + 4.0));
-    }
-    if icon_button(ui, hud, t.undo, Icon::Undo, "Undo  (Ctrl+Z)", false, history.can_undo()) {
-        act.undo = true;
-    }
-    if icon_button(ui, hud, t.redo, Icon::Redo, "Redo  (Ctrl+Y)", false, history.can_redo()) {
-        act.redo = true;
-    }
-    if icon_button(ui, hud, t.reset, Icon::Reset, "Reset the scene  (R)", false, true) {
-        act.load_scene = Some(c.scene);
-    }
-    if icon_button(ui, hud, t.clear, Icon::Clear, "Clear everything  (C)", false, true) {
-        act.load_scene = Some(1);
-    }
     // Search box.
     {
         let s = t.search;
@@ -572,7 +630,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
                 }
             }
         }
-        let controls: Vec<[f32; 4]> = [t.play, t.step, t.time, t.undo, t.redo, t.reset, t.clear, t.search, t.gear, t.scenes, t.creations, min, max, close]
+        let controls: Vec<[f32; 4]> = [t.search, t.gear, t.scenes, t.creations, min, max, close]
             .iter()
             .chain(t.views.iter())
             .map(|r| [r.x, r.y, r.w, r.h])
@@ -580,35 +638,13 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         crate::frame::set_bar(top(), controls);
     }
 
-    // --- Rail ---
+    // --- The left rail: the tools, stacked up from the bottom (smaller if the window is
+    // short), each picked by whichever mouse button clicks it ---
     draw_rectangle(0.0, top(), RAIL, h - top() - BOTTOM, ui::PANEL);
     draw_line(RAIL, top(), RAIL, h - BOTTOM, 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
-    let slot_r = |k: usize| Rect::new(7.0, top() + 8.0 + k as f32 * 42.0, RAIL - 14.0, 36.0);
-    for k in 0..RAIL_ICONS.len() {
-        let r = slot_r(k);
-        let (icon, name) = (RAIL_ICONS[k], Category::ALL[k].name());
-        // Marked when one of the mouse buttons holds something from it.
-        let holds = c.tools.iter().any(|t| matches!(t, Tool::Paint(m) if Category::of(*m).0 == Category::ALL[k]));
-        let open = hud.open == Some(k);
-        if ui.button(r, "", open) {
-            hud.open = if open { None } else { Some(k) };
-        }
-        icons::draw(icon, vec2(r.x + r.w * 0.5, r.y + r.h * 0.5), 22.0, if open { Color::new(1.0, 1.0, 1.0, 1.0) } else { ui::TEXT });
-        if holds && !open {
-            draw_circle(r.x + r.w - 4.0, r.y + 4.0, 3.0, ui::ACCENT);
-        }
-        if ui.over(r) {
-            hud.tip(name, vec2(r.x + r.w + 8.0, r.y + 8.0));
-        }
-    }
-    // The tools, always showing, stacked up from the bottom of the rail (smaller if the window
-    // is short), each picked by whichever mouse button clicks it.
-    let below = slot_r(RAIL_ICONS.len() - 1).y + 36.0 + 14.0;
-    let pitch = ((h - BOTTOM - 8.0 - below) / TOOLS.len() as f32).clamp(22.0, 38.0);
-    let tools_top = h - BOTTOM - 6.0 - pitch * TOOLS.len() as f32;
-    draw_line(9.0, tools_top - 7.0, RAIL - 9.0, tools_top - 7.0, 1.0, Color::new(1.0, 1.0, 1.0, 0.1));
+    let pitch = ((h - top() - BOTTOM - 14.0) / TOOLS.len() as f32).clamp(22.0, 42.0);
     for (k, (tool, name, key, icon)) in TOOLS.into_iter().enumerate() {
-        let r = Rect::new(7.0, tools_top + k as f32 * pitch, RAIL - 14.0, pitch - 4.0);
+        let r = Rect::new(7.0, h - BOTTOM - 2.0 - (TOOLS.len() - k) as f32 * pitch, RAIL - 14.0, pitch - 6.0);
         let held = c.tools.map(|t| t == tool);
         if let Some(slot) = ui.tool_button(r, "", held) {
             c.tools[slot] = tool;
@@ -620,100 +656,162 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         }
     }
 
-    // --- The open panel ---
-    if let Some(k) = hud.open {
-        let r = hud.panel_rect(k);
+    // --- The right rail: the material categories, stacked up from the bottom; the one picked
+    // shows its materials on the strip ---
+    let rx = w - RAIL;
+    draw_rectangle(rx, top(), RAIL, h - top() - BOTTOM, ui::PANEL);
+    draw_line(rx, top(), rx, h - BOTTOM, 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
+    for k in 0..RAIL_ICONS.len() {
+        let r = Rect::new(rx + 7.0, h - BOTTOM - 2.0 - (RAIL_ICONS.len() - k) as f32 * 42.0, RAIL - 14.0, 36.0);
+        let (icon, name) = (RAIL_ICONS[k], Category::ALL[k].name());
+        // Marked when one of the mouse buttons holds something from it.
+        let holds = c.tools.iter().any(|t| matches!(t, Tool::Paint(m) if catalog::category_of(*m) == Category::ALL[k]));
+        let open = hud.open.unwrap_or(0) == k;
+        if ui.button(r, "", open) {
+            hud.open = Some(k);
+        }
+        icons::draw(icon, vec2(r.x + r.w * 0.5, r.y + r.h * 0.5), 22.0, if open { Color::new(1.0, 1.0, 1.0, 1.0) } else { ui::TEXT });
+        if holds && !open {
+            draw_circle(r.x + 4.0, r.y + 4.0, 3.0, ui::ACCENT);
+        }
+        if ui.over(r) {
+            let tw = measure_text(name, None, 15, 1.0).width;
+            hud.tip(name, vec2(r.x - tw - 20.0, r.y + 8.0));
+        }
+    }
+
+    // --- The strip: the open category's materials, each a block of its colour with its short
+    // code (as in Powder Toy), picked by whichever mouse button clicks it. When they don't all
+    // fit, moving the mouse along the strip scrolls it. ---
+    let strip = strip_rect();
+    draw_rectangle(strip.x, strip.y, strip.w, strip.h, ui::PANEL);
+    draw_line(strip.x, strip.y, strip.x + strip.w, strip.y, 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
+    // Each entry shows the state of it a mouse button holds (glass on sand's block, once
+    // Alt + scroll has stepped sand to glass), else itself.
+    let entries = Category::ALL[hud.open.unwrap_or(0).min(Category::ALL.len() - 1)].entries();
+    let mats: Vec<Material> = entries
+        .iter()
+        .map(|&e| {
+            let held = state_slot(&c.tools).into_iter().chain(0..3).find_map(|k| match c.tools[k] {
+                Tool::Paint(m) if m != e && catalog::stands_for(e, m) => Some(m),
+                _ => None,
+            });
+            held.unwrap_or(e)
+        })
+        .collect();
+    let total = mats.len() as f32 * (ELEMENT_W + ELEMENT_GAP) - ELEMENT_GAP;
+    let (inner_x, inner_w) = (strip.x + 8.0, strip.w - 16.0);
+    let spare = total - inner_w;
+    if spare <= 0.0 {
+        hud.scroll = 0.0;
+    } else if ui.over(strip) {
+        // The mouse's place along the strip is the place along the list (a margin at each end
+        // reaches the very first and last).
+        let t = ((ui.mx - inner_x - 40.0) / (inner_w - 80.0).max(1.0)).clamp(0.0, 1.0);
+        hud.scroll = t * spare;
+    }
+    hud.scroll = hud.scroll.clamp(0.0, spare.max(0.0));
+    // Right-aligned beside the categories when they all fit.
+    let x0 = if spare <= 0.0 { inner_x + inner_w - total } else { inner_x - hud.scroll };
+    let mut hovered = None;
+    // (Clipped to the strip: a block scrolled half out of it is cut off at the edge.)
+    unsafe { get_internal_gl() }.quad_gl.scissor(Some((inner_x as i32, strip.y as i32, inner_w as i32, strip.h as i32)));
+    for (k, &m) in mats.iter().enumerate() {
+        let r = Rect::new(x0 + k as f32 * (ELEMENT_W + ELEMENT_GAP), strip.y + 6.0, ELEMENT_W, strip.h - 12.0);
+        let (l, rr) = (r.x.max(inner_x), (r.x + r.w).min(inner_x + inner_w));
+        if rr <= l {
+            continue;
+        }
+        let hit = Rect::new(l, r.y, rr - l, r.h);
+        if let Some(slot) = ui.element(r, hit, material_color(m), m.code(), c.tools.map(|t| t == Tool::Paint(m))) {
+            c.tools[slot] = Tool::Paint(m);
+            hud.shown = Some((m, get_time()));
+        }
+        if ui.over(hit) {
+            hovered = Some(m);
+        }
+    }
+    unsafe { get_internal_gl() }.quad_gl.scissor(None);
+    // The material's full name and what it does: the one under the mouse, or for a moment the
+    // one just picked.
+    let named = hovered.or(hud.shown.filter(|&(_, at)| get_time() - at < 3.0).map(|(m, _)| m));
+    if let Some(m) = named {
+        let text = format!("{}: {}", m.name(), m.about());
+        let tw = measure_text(&text, None, 16, 1.0).width;
+        let (tx, ty) = (strip.x + strip.w - 10.0 - tw, strip.y - 9.0);
+        draw_rectangle(tx - 8.0, ty - 17.0, tw + 16.0, 24.0, Color::new(0.0, 0.0, 0.0, 0.6));
+        draw_text(&text, tx, ty, 16.0, ui::TEXT);
+    }
+
+    // --- Clone's and Void's settings, while one of them is on a mouse button: what it makes
+    // or eats (a chip for each, click to take it off, and "+" for the grid of everything) and
+    // how fast Clone makes them ---
+    hud.kits = [c.makes, c.eats];
+    hud.kit_on = [Material::Clone, Material::Void].map(|m| c.tools.contains(&Tool::Paint(m)) || hud.picking == Some(m));
+    if let Some(r) = hud.kit_rect() {
         panel(r);
         let (x, inner) = (r.x + 8.0, r.w - 16.0);
         let mut y = r.y + 8.0;
-        draw_text(Category::ALL[k].name(), x, y + 14.0, 16.0, ui::MUTED);
-        y += 24.0;
-        {
-            for (si, sub) in Category::ALL[k].substances().iter().enumerate() {
-                let holds = c.tools.map(|t| matches!(t, Tool::Paint(m) if sub.states.contains(&m)));
-                let label = if sub.states.len() > 1 { format!("{}  >", sub.name) } else { sub.name.to_owned() };
-                if let Some(slot) = ui.swatch_cell(Rect::new(x, y, inner, ROW), material_color(sub.states[0]), &label, holds) {
-                    c.tools[slot] = Tool::Paint(sub.states[0]);
-                    hud.expanded = if sub.states.len() > 1 { Some((k, si)) } else { None };
-                }
-                y += ROW + 4.0;
-                if hud.expanded == Some((k, si)) && sub.states.len() > 1 {
-                    let n = sub.states.len() as f32;
-                    let cw = (inner - 14.0 - (n - 1.0) * 3.0) / n;
-                    for (j, &m) in sub.states.iter().enumerate() {
-                        let cr = Rect::new(x + 14.0 + j as f32 * (cw + 3.0), y, cw, ROW);
-                        if let Some(slot) = ui.swatch_cell(cr, material_color(m), m.name(), c.tools.map(|t| t == Tool::Paint(m))) {
-                            c.tools[slot] = Tool::Paint(m);
+        for (k, m0) in [Material::Clone, Material::Void].into_iter().enumerate() {
+            if !hud.kit_on[k] {
+                continue;
+            }
+            let void = k == 1;
+            ui.heading(x, y + 15.0, if void { "VOID" } else { "CLONE" });
+            y += KIT_HEAD;
+            let kit = if void { c.eats } else { c.makes };
+            let cw = (inner - (KIT_COLS as f32 - 1.0) * 3.0) / KIT_COLS as f32;
+            let cells = kit_cells(kit, void);
+            for (j, cell) in cells.iter().enumerate() {
+                let cr = Rect::new(x + (j % KIT_COLS) as f32 * (cw + 3.0), y + (j / KIT_COLS) as f32 * (CHIP_H + 3.0), cw, CHIP_H);
+                match *cell {
+                    KitCell::Label => {
+                        draw_text(if void { "Eats" } else { "Makes" }, cr.x + 2.0, cr.y + 16.0, 15.0, ui::MUTED);
+                    }
+                    KitCell::All => {
+                        ui.button(cr, "All", false);
+                        if ui.over(cr) {
+                            hud.tip("Eats everything that moves: + to pick some", vec2(cr.x, cr.y + cr.h + 4.0));
+                        }
+                    }
+                    KitCell::Has(m) => {
+                        if ui.swatch_cell(cr, material_color(m), m.name(), [false; 3]).is_some() {
+                            let left = kit & !machines::bit(m);
+                            let left = if void && left == 0 { machines::ALL } else { left };
+                            if void { c.eats = left } else { c.makes = left }
                         }
                         if ui.over(cr) {
-                            hud.tip(m.name(), vec2(cr.x, cr.y + cr.h + 4.0));
+                            hud.tip(format!("{}: click to take it off", m.name()), vec2(cr.x, cr.y + cr.h + 4.0));
                         }
                     }
-                    y += ROW + 4.0;
-                }
-                // Clone's Makes and Void's Eats lists: a chip for each (click to take it off),
-                // and "+" for the grid of everything.
-                let m0 = sub.states[0];
-                if matches!(m0, Material::Clone | Material::Void) {
-                    let void = m0 == Material::Void;
-                    let kit = if void { c.eats } else { c.makes };
-                    let cw = (inner - 14.0 - (KIT_COLS as f32 - 1.0) * 3.0) / KIT_COLS as f32;
-                    let cells = kit_cells(kit, void);
-                    for (j, cell) in cells.iter().enumerate() {
-                        let cr = Rect::new(x + 14.0 + (j % KIT_COLS) as f32 * (cw + 3.0), y + (j / KIT_COLS) as f32 * (CHIP_H + 3.0), cw, CHIP_H);
-                        match *cell {
-                            KitCell::Label => {
-                                draw_text(if void { "Eats" } else { "Makes" }, cr.x + 2.0, cr.y + 16.0, 15.0, ui::MUTED);
-                            }
-                            KitCell::All => {
-                                ui.button(cr, "All", false);
-                                if ui.over(cr) {
-                                    hud.tip("Eats everything that moves: + to pick some", vec2(cr.x, cr.y + cr.h + 4.0));
-                                }
-                            }
-                            KitCell::Has(m) => {
-                                if ui.swatch_cell(cr, material_color(m), m.name(), [false; 3]).is_some() {
-                                    let left = kit & !machines::bit(m);
-                                    let left = if void && left == 0 { machines::ALL } else { left };
-                                    if void { c.eats = left } else { c.makes = left }
-                                }
-                                if ui.over(cr) {
-                                    hud.tip(format!("{}: click to take it off", m.name()), vec2(cr.x, cr.y + cr.h + 4.0));
-                                }
-                            }
-                            KitCell::Add => {
-                                let open = hud.picking == Some(m0);
-                                if ui.button(cr, "+", open) {
-                                    hud.picking = if open { None } else { Some(m0) };
-                                }
-                                if ui.over(cr) {
-                                    hud.tip(if void { "Pick what it eats" } else { "Pick what it makes" }, vec2(cr.x, cr.y + cr.h + 4.0));
-                                }
-                            }
+                    KitCell::Add => {
+                        let open = hud.picking == Some(m0);
+                        if ui.button(cr, "+", open) {
+                            hud.picking = if open { None } else { Some(m0) };
                         }
-                    }
-                    y += cells.len().div_ceil(KIT_COLS) as f32 * (CHIP_H + 3.0);
-                    // Clone: how fast it makes them (an ooze to a jet).
-                    if !void {
-                        draw_text("Flow", x + 16.0, y + 16.0, 15.0, ui::MUTED);
-                        let sr = Rect::new(x + 14.0 + cw + 3.0, y + 3.0, inner - 14.0 - cw - 3.0 - 44.0, CHIP_H - 6.0);
-                        ui.slider_log(5, sr, &mut c.flow, machines::FLOW_MIN, machines::FLOW_MAX);
-                        draw_text(&format!("{:.0}/s", c.flow), sr.x + sr.w + 6.0, y + 16.0, 15.0, ui::TEXT);
-                        if ui.over(Rect::new(x, y, inner, CHIP_H)) {
-                            hud.tip("Particles a second from each open side: low oozes, high jets out", vec2(x, y + CHIP_H + 4.0));
+                        if ui.over(cr) {
+                            hud.tip(if void { "Pick what it eats" } else { "Pick what it makes" }, vec2(cr.x, cr.y + cr.h + 4.0));
                         }
-                        y += CHIP_H + 3.0;
                     }
                 }
             }
+            y += cells.len().div_ceil(KIT_COLS) as f32 * (CHIP_H + 3.0);
+            // Clone: how fast it makes them (an ooze to a jet).
+            if !void {
+                draw_text("Flow", x + 2.0, y + 16.0, 15.0, ui::MUTED);
+                let sr = Rect::new(x + cw + 3.0, y + 3.0, inner - cw - 3.0 - 44.0, CHIP_H - 6.0);
+                ui.slider_log(5, sr, &mut c.flow, machines::FLOW_MIN, machines::FLOW_MAX);
+                draw_text(&format!("{:.0}/s", c.flow), sr.x + sr.w + 6.0, y + 16.0, 15.0, ui::TEXT);
+                if ui.over(Rect::new(x, y, inner, CHIP_H)) {
+                    hud.tip("Particles a second from each open side: low oozes, high jets out", vec2(x - 300.0, y + CHIP_H + 4.0));
+                }
+                y += CHIP_H + 3.0;
+            }
+            y += 6.0;
         }
     }
-    hud.kits = [c.makes, c.eats];
-    if hud.open.is_none() {
-        hud.picking = None;
-    }
 
-    // --- The Makes / Eats grid, beside the panel ---
+    // --- The Makes / Eats grid, beside the Clone / Void settings ---
     if let (Some(r), Some(m0)) = (hud.picker_rect(), hud.picking) {
         let void = m0 == Material::Void;
         panel(r);
@@ -752,9 +850,9 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     // scroll over it) to set what the tool heats or cools things to.
     hud.gauge = None;
     if c.tools.contains(&Tool::Temperature) {
-        let bar_h = (h - top() - BOTTOM - 140.0).clamp(140.0, 320.0);
+        let bar_h = (floor_y() - top() - 140.0).clamp(140.0, 320.0);
         // (Room under the bar for the Instant / Gradual switch.)
-        let bar = Rect::new(RAIL + 22.0, h - BOTTOM - 46.0 - bar_h, 22.0, bar_h);
+        let bar = Rect::new(RAIL + 22.0, floor_y() - 46.0 - bar_h, 22.0, bar_h);
         // As wide as what it shows: the marks beside the bar, and the temperature above it.
         let value = crate::scene::temperature_short(c.temperature);
         let marks_right = bar.x + bar.w + 8.0 + measure_text("100k", None, 14, 1.0).width;
@@ -830,7 +928,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     hud.spark_panel = None;
     if c.tools.contains(&Tool::Spark) {
         let x0 = hud.gauge.map_or(RAIL + 10.0, |g| g.x + g.w + 10.0);
-        let back = Rect::new(x0, h - BOTTOM - 18.0 - 86.0, 196.0, 86.0);
+        let back = Rect::new(x0, floor_y() - 18.0 - 86.0, 196.0, 86.0);
         panel(back);
         hud.spark_panel = Some(back);
         ui.heading(back.x + 10.0, back.y + 18.0, "SPARK");
@@ -898,9 +996,40 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     draw_text(&size, x, by + bh * 0.5 + 5.0, 16.0, ui::MUTED);
     x += measure_text(&size, None, 16, 1.0).width + 10.0;
     ui.slider_log(1, Rect::new(x, by, 140.0, bh), &mut c.brush, 1.0, 60.0);
+    let brush_end = x + 140.0;
+    // The playback controls, at the right (see `play_layout`), and the stats left of them
+    // (if there is room).
+    let t = play_layout();
+    if icon_button(ui, hud, t.play, if c.paused { Icon::Play } else { Icon::Pause }, if c.paused { "Play  (Space)" } else { "Pause  (Space)" }, c.paused, true) {
+        c.paused = !c.paused;
+    }
+    if icon_button(ui, hud, t.step, Icon::Step, "Step one frame  (.)", false, true) {
+        c.paused = true;
+        act.step = true;
+    }
+    draw_text(&format!("Time {:.2}x", c.time_scale), t.time_label.x, t.time_label.y, 16.0, ui::MUTED);
+    ui.slider_log(3, t.time, &mut c.time_scale, 0.05, 2.0);
+    if ui.over(t.time) {
+        hud.tip("How fast time runs (slow motion below 1)", vec2(t.time.x, t.time.y + t.time.h + 4.0));
+    }
+    if icon_button(ui, hud, t.undo, Icon::Undo, "Undo  (Ctrl+Z)", false, history.can_undo()) {
+        act.undo = true;
+    }
+    if icon_button(ui, hud, t.redo, Icon::Redo, "Redo  (Ctrl+Y)", false, history.can_redo()) {
+        act.redo = true;
+    }
+    if icon_button(ui, hud, t.reset, Icon::Reset, "Reset the scene  (R)", false, true) {
+        act.load_scene = Some(c.scene);
+    }
+    if icon_button(ui, hud, t.clear, Icon::Clear, "Clear everything  (C)", false, true) {
+        act.load_scene = Some(1);
+    }
     let stats = format!("{} fps   {} particles", info.fps, info.particles);
     let m = measure_text(&stats, None, 15, 1.0);
-    draw_text(&stats, w - m.width - 12.0, by + bh * 0.5 + 5.0, 15.0, ui::MUTED);
+    let sx = t.clear.x - m.width - 18.0;
+    if sx > brush_end + 12.0 {
+        draw_text(&stats, sx, by + bh * 0.5 + 5.0, 15.0, ui::MUTED);
+    }
 
     // --- Pop-ups ---
     match hud.popover {
@@ -976,8 +1105,8 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
             let b = Rect::new(r.x + 4.0, r.y + 4.0 + k as f32 * (ROW + 3.0), r.w - 8.0, ROW);
             let picked = match *f {
                 Found::Material(m) => {
-                    let (cat, sub) = Category::of(m);
-                    let label = if sub.states.len() > 1 { format!("{}   ({}, {})", m.name(), sub.name, cat.name()) } else { format!("{}   ({})", m.name(), cat.name()) };
+                    let (cat, fam) = (catalog::category_of(m), catalog::family(m));
+                    let label = if fam.states.len() > 1 { format!("{}   ({}, {})", m.name(), fam.name, cat.name()) } else { format!("{}   ({})", m.name(), cat.name()) };
                     ui.swatch_cell(b, material_color(m), &label, c.tools.map(|t| t == Tool::Paint(m))).map(|s| (s, Tool::Paint(m)))
                 }
                 Found::Tool(t, name) => ui.tool_button(b, &format!("{name}   (tool)"), c.tools.map(|x| x == t)).map(|s| (s, t)),

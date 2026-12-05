@@ -22,6 +22,7 @@ mod light;
 mod machines;
 mod mesh;
 mod pins;
+mod sleep;
 mod render;
 mod rigid;
 mod scene;
