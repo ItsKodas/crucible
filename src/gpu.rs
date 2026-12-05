@@ -44,7 +44,7 @@ pub fn active() -> bool {
 
 /// The materials the GPU engine does so far.
 pub fn on_gpu(m: Material) -> bool {
-    matches!(m, Material::Water | Material::Sand | Material::Steel | Material::Stone)
+    matches!(m, Material::Water | Material::Sand | Material::Steel | Material::Stone | Material::Gravel)
 }
 
 /// The GPU engine is (or is about to be) running: the UI offers only what it can do.

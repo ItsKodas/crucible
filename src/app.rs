@@ -827,6 +827,35 @@ pub async fn run() {
             renderer.draw(&world, view.ox, view.oy, view.scale);
         }
         // Pins: a small silver head where each is.
+        // Gravel, and rubble (loose stone, the same thing), as gravel: small hexagonal chips of pale, varied stone in a soft
+        // haze of dust, each with a faint rim, so it reads as loose bits against the solid
+        // rock (drawn as blobs it melted together and into the rock).
+        {
+            let r = crate::sim::RADIUS * view.scale;
+            let gravel: Vec<usize> = (0..world.len()).filter(|&i| world.mat[i] == Material::Gravel || (world.mat[i] == Material::Stone && !world.is_solid(i))).collect();
+            let hash = |i: usize, k: u32| ((i as u32).wrapping_mul(2654435761).wrapping_add(k.wrapping_mul(40503)) >> 16 & 0xff) as f32 / 255.0;
+            let at = |i: usize| (view.ox + world.pos[i].x * view.scale, view.oy + world.pos[i].y * view.scale);
+            // The dust first, under all of it, so the gaps between chips look powdery.
+            for &i in &gravel {
+                let (x, y) = at(i);
+                draw_circle(x, y + r * 0.1, r * 1.3, Color::new(0.72, 0.68, 0.61, 0.10));
+            }
+            for &i in &gravel {
+                let (x, y) = at(i);
+                let (h1, h2, h3) = (hash(i, 1), hash(i, 2), hash(i, 3));
+                let t = 0.56 + 0.14 * h1;
+                let warm = 0.04 * (h2 - 0.5);
+                // A hexagon, points up and down, so packed neighbours meet flat face to flat
+                // face, about 0.9 of the spacing across the flats (a thin gap between them).
+                let sides = 6;
+                let rot = 30.0 + 8.0 * (h2 - 0.5);
+                let size = r * (1.02 + 0.06 * h3);
+                draw_poly(x + r * 0.08, y + r * 0.12, sides, size * 1.04, rot, Color::new(0.0, 0.0, 0.0, 0.22));
+                draw_poly(x, y, sides, size, rot, Color::new(t + warm, t * 0.96, t * 0.88 - warm, 1.0));
+                draw_poly(x - size * 0.25, y - size * 0.28, sides, size * 0.4, rot, Color::new(1.0, 0.98, 0.92, 0.14));
+                draw_poly_lines(x, y, sides, size, rot, (0.08 * view.scale).max(1.0), Color::new(0.22, 0.2, 0.17, 0.35));
+            }
+        }
         // Cracks that haven't opened: one dark line along each (the stone is drawn solid
         // across them; see mesh.rs), each touching pair's share a short stroke across its gap.
         {

@@ -326,7 +326,8 @@ void main() {
     vec4 d = texture2D(Detail, uv);
     float grain = d.a > 0.02 ? clamp(d.r / d.a, 0.0, 1.0) : 0.5;
     float broad = d.a > 0.02 ? clamp(d.g / d.a, 0.0, 1.0) : 0.5;
-    vec3 col = mix(vec3(0.30, 0.27, 0.25), vec3(0.52, 0.48, 0.44), 0.3 + 0.5 * broad);
+    // (Pale sandy grey-brown, like its gravel, a shade darker so loose bits still show.)
+    vec3 col = mix(vec3(0.46, 0.44, 0.40), vec3(0.70, 0.67, 0.61), 0.3 + 0.5 * broad);
     col *= mix(0.75, 1.2, grain);
     vec2 g = gradient(0);
     float gl = length(g);
@@ -1335,7 +1336,8 @@ impl Renderer {
             let p = vec2(world.pos[i].x, world.pos[i].y);
             match world.mat[i] {
                 Material::MoltenGlass => stamp(LAVA_SPLAT, Color::new(0.0, 0.0, k, 0.0), p),
-                Material::Stone if !solid.meshed[i] => stamp(ROCK_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
+                // (Rubble, loose stone, is drawn on top as separate pebbles: see `draw_rubble`.)
+                Material::Stone if !solid.meshed[i] && world.is_solid(i) => stamp(ROCK_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
                 Material::Glass if !solid.meshed[i] => stamp(GLASS_SPLAT, Color::new(0.0, k * (1.0 - world.wear(i)), 0.0, 0.0), p),
                 _ => {}
             }

@@ -545,5 +545,10 @@ pub fn color(m: Material, tint: f32, speed: f32, temp: f32) -> [f32; 3] {
         }
         // Carbon vapour: a dark, sooty haze.
         Material::CarbonVapour => [0.30, 0.28, 0.27],
+        // Gravel: pale, dusty broken stone.
+        Material::Gravel => {
+            let k = 0.9 + 0.2 * tint;
+            [0.63 * k, 0.6 * k, 0.55 * k]
+        }
     }
 }

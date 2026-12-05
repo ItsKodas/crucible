@@ -71,6 +71,7 @@ pub fn gpu_check(args: &[String]) {
     let (ww, wh) = (w.width, w.height);
     match what {
         "sand" => w.fill_rect(Vec2::new(ww * 0.5 - 25.0, wh - 50.0), Vec2::new(ww * 0.5 + 25.0, wh), Sand),
+        "steeldrop" => w.fill_rect(Vec2::new(ww * 0.5 - 40.0, 20.0), Vec2::new(ww * 0.5 + 40.0, 45.0), Steel),
         "steel" => w.fill_rect(Vec2::new(ww * 0.5 - 15.0, wh - 60.0), Vec2::new(ww * 0.5 + 15.0, wh - 30.0), Steel),
         "discs" => {
             // A stone disc resting on the floor, another dropped onto it.
@@ -120,6 +121,7 @@ pub fn gpu_check(args: &[String]) {
         }
     }
     let bonds0 = w.bonds.len();
+    let links0 = w.links.len();
     // `GPU_CHECK_CPU=1`: the same on the CPU engine, to compare.
     let cpu = std::env::var("GPU_CHECK_CPU").is_ok();
     let mut run = |w: &mut World| if cpu { w.step(DT) } else { gpu.step(w, DT) };
@@ -250,6 +252,16 @@ pub fn gpu_check(args: &[String]) {
     }
     if bonds0 > 0 {
         println!("    bonds {bonds0} -> {}", w.bonds.len());
+    }
+    // Metal: where it ended up, its shape, how fast it's still moving, links torn.
+    let steel: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == Steel).collect();
+    if !steel.is_empty() {
+        let k = steel.len() as f32;
+        let mx = steel.iter().map(|&i| w.pos[i].x).sum::<f32>() / k;
+        let mv = steel.iter().map(|&i| w.vel[i]).fold(Vec2::ZERO, |a, b| a + b) / k;
+        let (x0, x1) = steel.iter().fold((f32::MAX, f32::MIN), |(a, b), &i| (a.min(w.pos[i].x), b.max(w.pos[i].x)));
+        let (y0, y1) = steel.iter().fold((f32::MAX, f32::MIN), |(a, b), &i| (a.min(w.pos[i].y), b.max(w.pos[i].y)));
+        println!("    steel: centre x {mx:.1} (world middle {:.1}), mean velocity ({:.2}, {:.2}), {:.0} wide x {:.0} tall, links {links0} -> {}", ww * 0.5, mv.x, mv.y, x1 - x0, y1 - y0, w.links.len());
     }
     write_png(&w, Path::new(&out), 3);
     println!("picture: {out}");

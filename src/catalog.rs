@@ -46,7 +46,7 @@ impl Category {
     pub fn entries(self) -> &'static [Material] {
         use Material::*;
         match self {
-            Category::Powder => &[Sand, Ash, CoalDust, Rust, Mortar],
+            Category::Powder => &[Sand, Gravel, Ash, CoalDust, Rust, Mortar],
             Category::Liquids => &[Water, Oil],
             Category::Solid => &[Iron, Steel, Copper, Tin, Bronze, Stone, Wood, Wax, Coal, Rubber, Brick, Ceramic, Glass, String, Fabric],
             Category::Fire => &[Fire, Plasma, Gunpowder, Tnt],
@@ -65,6 +65,7 @@ pub const FAMILIES: &[Family] = {
     &[
         Family { name: "Sand", states: &[Sand, Glass, MoltenGlass, GlassVapour] },
         Family { name: "Rock", states: &[Stone, Lava, RockVapour] },
+        Family { name: "Gravel", states: &[Gravel] },
         Family { name: "Ash", states: &[Ash] },
         Family { name: "Coal", states: &[Coal, CoalDust, CarbonVapour] },
         Family { name: "Rust", states: &[Rust] },
@@ -244,6 +245,7 @@ impl Material {
             Photon => "PHOT",
             CoalDust => "CDST",
             CarbonVapour => "CRBV",
+            Gravel => "GRVL",
         }
     }
 
@@ -319,6 +321,7 @@ impl Material {
             Photon => "Light: travels in straight lines, reflects off metal, bends through glass and water.",
             CoalDust => "Coal ground fine: blows in the wind, and goes up in a quick flash.",
             CarbonVapour => "Carbon boiled off at 3,642 °C; condenses back into coal dust as it cools.",
+            Gravel => "Broken stone: heavy, coarse and grippy. Piles steeply, wears to sand in flowing water, melts into lava.",
         }
     }
 }

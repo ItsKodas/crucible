@@ -148,10 +148,11 @@ pub enum Material {
     Photon = 65,
     CoalDust = 66,
     CarbonVapour = 67,
+    Gravel = 68,
 }
 
 impl Material {
-    pub const ALL: [Material; 68] = [
+    pub const ALL: [Material; 69] = [
         Material::Sand,
         Material::Water,
         Material::Wall,
@@ -220,6 +221,7 @@ impl Material {
         Material::Photon,
         Material::CoalDust,
         Material::CarbonVapour,
+        Material::Gravel,
     ];
 
     pub fn name(self) -> &'static str {
@@ -292,6 +294,7 @@ impl Material {
             Material::Photon => "Photon",
             Material::CoalDust => "Coal dust",
             Material::CarbonVapour => "Carbon vapour",
+            Material::Gravel => "Gravel",
         }
     }
 
@@ -538,7 +541,7 @@ const fn metal_link(yield_strain: f32, ductility: f32) -> Option<crate::soft::Li
     })
 }
 
-const PROPS: [MaterialProps; 68] = [
+const PROPS: [MaterialProps; 69] = [
     // Sand: melts into molten glass.
     MaterialProps {
         inv_mass: 1.0 / 2.6, mu_static: 0.75, mu_kinetic: 0.55, sleep_speed: 2.0,
@@ -1191,6 +1194,17 @@ const PROPS: [MaterialProps; 68] = [
     MaterialProps {
         freeze: phase(Material::CoalDust, CARBON_SUBLIMES - 150.0),
         ..vapour(Material::CoalDust, CARBON_SUBLIMES, 0.1)
+    },
+    // Gravel: broken stone, loose. Heavy, coarse and grippy like stone's rubble; it melts into
+    // lava with the stone and wears down to sand in flowing water.
+    MaterialProps {
+        inv_mass: 1.0 / 2.6, mu_static: 0.85, mu_kinetic: 0.65, sleep_speed: 2.0,
+        conductivity: 1.2, heat_capacity: 2.0,
+        melt: phase(Material::Lava, 1200.0),
+        erosion: 250.0,
+        erodes_to: Some(Material::Sand),
+        air_drag: 0.3,
+        ..BASE
     },
 ];
 
