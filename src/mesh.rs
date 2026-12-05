@@ -102,6 +102,53 @@ impl SolidMesh {
     }
 }
 
+/// Neighbours touching this close are a crack that hasn't opened (diameters).
+const CRACK_TOUCH: f32 = 1.15;
+
+/// Below this damage both sides of a crack count as a clean break: drawn joined, with a line.
+pub const CLEAN_CRACK: f32 = 0.55;
+
+/// The unopened cracks in breakable solids: pairs of particles in pieces touching but not
+/// bonded, and each particle's damage (the share of its touching neighbours it has lost its
+/// bond to). A clean crack face has lost about 2 of 6; crumbled debris most of them.
+pub fn cracks(world: &World) -> (Vec<(usize, usize)>, Vec<f32>) {
+    let n = world.len();
+    if world.neighbor_count.len() != n || world.neighbors.len() < n * crate::sim::MAX_NEIGHBORS || world.bodies.body_of.len() != n || world.bonds.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let in_piece = |i: usize| world.mat[i].is_bondable() && world.bodies.body_of[i] != u32::MAX;
+    let mut bonded = std::collections::HashSet::new();
+    for (a, b, _) in world.bond_loads() {
+        bonded.insert((a.min(b), a.max(b)));
+    }
+    let touch2 = (CRACK_TOUCH * DIAMETER).powi(2);
+    let mut out = Vec::new();
+    let (mut touching, mut lost) = (vec![0u32; n], vec![0u32; n]);
+    for i in 0..n {
+        if !in_piece(i) {
+            continue;
+        }
+        let list = &world.neighbors[i * crate::sim::MAX_NEIGHBORS..i * crate::sim::MAX_NEIGHBORS + world.neighbor_count[i] as usize];
+        for &j in list {
+            let j = j as usize;
+            if j <= i || j >= n || !in_piece(j) || !world.mat[i].joins(world.mat[j]) {
+                continue;
+            }
+            if world.pos[i].distance_squared(world.pos[j]) < touch2 {
+                touching[i] += 1;
+                touching[j] += 1;
+                if !bonded.contains(&(i, j)) {
+                    lost[i] += 1;
+                    lost[j] += 1;
+                    out.push((i, j));
+                }
+            }
+        }
+    }
+    let damage = touching.iter().zip(&lost).map(|(&t, &l)| if t == 0 { 0.0 } else { l as f32 / t as f32 }).collect();
+    (out, damage)
+}
+
 /// Build the mesh. `snow` marks ice drawn as snow (not meshed).
 pub fn build(world: &World, snow: &[bool]) -> SolidMesh {
     let n = world.len();
@@ -139,6 +186,15 @@ pub fn build(world: &World, snow: &[bool]) -> SolidMesh {
     }
     for (a, b, _) in world.metal_link_loads() {
         join(a, b);
+    }
+    // A crack that hasn't opened (its two sides still touching) is drawn solid across, with
+    // one clean line along it on top (see `cracks`), not as a ragged gap.
+    let (pairs, damage) = cracks(world);
+    for (a, b) in pairs {
+        // Crumbled debris keeps its gaps.
+        if damage[a].max(damage[b]) < CLEAN_CRACK {
+            join(a, b);
+        }
     }
     // Walls side by side (a little hash grid of them).
     let walls: Vec<usize> = (0..n).filter(|&i| world.mat[i] == Material::Wall).collect();

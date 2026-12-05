@@ -1045,7 +1045,18 @@ impl World {
         let base_rounds = self.params.crack_rounds as f32;
         let _ = (dt, h);
         // Where the cracks are, and how many bonds every particle has left.
-        let contacts = self.crack_contacts(&self.bonded_pairs());
+        // Bonds added or removed since (painting, erasing, melting): every piece re-solves.
+        if self.stress_bonds != self.bonds.len() || self.stress_calm.len() != n {
+            self.stress_calm.clear();
+            self.stress_calm.resize(n, (Vec2::ZERO, false));
+        }
+        // Found once a frame; later rounds only add the bonds that just snapped (below).
+        if round == 0 || self.crack_cache.len() != n {
+            self.crack_cache = self.crack_contacts(&self.bonded_pairs());
+        }
+        let contacts = &self.crack_cache;
+        let vel = &self.vel;
+        let calm = SharedSlice::new(&mut self.stress_calm);
         let (pos, mat, load, temp) = (&self.pos, &self.mat, &self.load, &self.temp);
         let wind = &self.wind;
         let progress = &self.progress;
@@ -1091,6 +1102,7 @@ impl World {
 
                 // 1. Outside force on every particle, and the rigid motion they produce.
                 let mut force = Vec::with_capacity(count);
+                let mut weights = Vec::with_capacity(count);
                 let mut mass = Vec::with_capacity(count);
                 let o = pos[m[0] as usize];
                 let (mut c, mut total_m, mut total_f) = (Vec2::ZERO, 0.0f32, Vec2::ZERO);
@@ -1100,7 +1112,9 @@ impl World {
                     let mi = 1.0 / props.inv_mass;
                     // Gravity, what touches it, and the air's pressure on its surface.
                     let air = wind.get(i).map_or(Vec2::ZERO, |w| w.push);
+                    let weight = mi * sp.gravity_at(pos[i]) * props.gravity_scale;
                     let f = mi * (sp.gravity_at(pos[i]) * props.gravity_scale + load[i] + air);
+                    weights.push(weight);
                     force.push(f);
                     mass.push(mi);
                     c += sp.d(pos[i] - o) * mi;
@@ -1108,6 +1122,19 @@ impl World {
                     total_f += f;
                 }
                 c = o + c / total_m;
+                // A piece its last solve found nowhere near breaking skips this one: in later
+                // rounds (it didn't crack), and in the first if it's at rest under the same load.
+                let still = (0.5 * props.sleep_speed).powi(2);
+                let settled = m.iter().enumerate().all(|(k, &i)| {
+                    let (seen, ok) = unsafe { calm.get(i as usize) };
+                    // (Against the pushes alone, not the weight: a resting piece's weight is most
+                    // of its force but little of its stress, while pressure is the other way.)
+                    ok && (round > 0 || (vel[i as usize].length_squared() < still && (force[k] - seen).length() <= 0.03 * (force[k] - weights[k]).length() + 0.005 * weights[k].length() + 1e-4))
+                });
+                if settled {
+                    return snapped.into_iter();
+                }
+                let applied = force.clone();
                 let accel = total_f / total_m;
                 let (mut torque, mut inertia) = (0.0f32, 0.0f32);
                 for (k, &i) in m.iter().enumerate() {
@@ -1251,6 +1278,7 @@ impl World {
                     *s = (s.0 * fill, s.1 * fill, s.2 * fill);
                 }
                 let mut over: Vec<(f32, u32)> = Vec::new();
+                let mut peak = 0.0f32;
                 for (k, &bi) in order.iter().enumerate() {
                     let (a, b, e) = dirs[k];
                     let (sa, sb) = (tensor[a], tensor[b]);
@@ -1287,11 +1315,20 @@ impl World {
                     // Stress concentrates at the tip of a crack.
                     let tips = (contacts[bond.a as usize].1 > 0) as u32 + (contacts[bond.b as usize].1 > 0) as u32;
                     let felt = ratio.abs() * (1.0 + CRACK_TIP * tips as f32);
+                    peak = peak.max(felt);
                     // Too hot to be brittle: it has only just set (see `soft_above`).
                     let soft = temp[bond.a as usize].max(temp[bond.b as usize]) > soft_above;
                     if felt > 1.0 && converged && !soft {
                         over.push((felt, bi));
                     }
+                }
+                // Calm only with room to spare, so a load creeping up by less than the 3% that
+                // wakes it can't take a bond past breaking unseen.
+                // And only once the solve has fully settled: big pieces carry it over frames.
+                // (Far tighter than `converged`: stresses keep shifting as the solve carries on.)
+                let quiet = rs <= 1e-6 * scale && peak < 0.9;
+                for (k, &i) in m.iter().enumerate() {
+                    unsafe { calm.set(i as usize, (applied[k], quiet)) };
                 }
                 // Only the worst few snap per frame, so cracks run instead of the body crumbling.
                 over.sort_by(|x, y| y.0.total_cmp(&x.0));
@@ -1300,14 +1337,18 @@ impl World {
                 // has to be at the tip of an existing crack, so breaks grow into thin running
                 // lines instead of a band of scattered damage.
                 let mut starts = ((1 + count / 2000) as f32 * limits.crack_speed) as usize;
-                for &(_, k) in &over {
+                for &(felt, k) in &over {
                     if snapped.len() >= limit {
                         break;
                     }
                     // SAFETY: bonds and their particles belong to this task's body.
                     let b = unsafe { bonds.get(k as usize) };
                     let (a, c) = (b.a as usize, b.b as usize);
-                    let at_tip = contacts[a].1 > 0 || contacts[c].1 > 0;
+                    // The tip is the end of a crack face: a particle that has lost just one
+                    // bond. (Farther back along the face they've lost two; snapping there
+                    // would widen the crack into a band of debris instead of running it on.)
+                    // (Badly overloaded, it gives way anywhere along the face.)
+                    let at_tip = contacts[a].1 == 1 || contacts[c].1 == 1 || ((contacts[a].1 > 0 || contacts[c].1 > 0) && felt > 1.5);
                     if !at_tip {
                         if starts == 0 {
                             continue;
@@ -1321,6 +1362,7 @@ impl World {
             .collect();
 
         if breaks.is_empty() {
+            self.stress_bonds = self.bonds.len();
             return false;
         }
         if std::env::var("BOND_DEBUG").is_ok() { eprintln!("stress: {}", breaks.len()); }
@@ -1335,9 +1377,15 @@ impl World {
         let snapped: Vec<(usize, usize)> = self.bonds.iter().zip(&gone).filter(|(_, x)| **x).map(|(b, _)| (b.a as usize, b.b as usize)).collect();
         for (a, b) in snapped {
             self.snapped(a, b);
+            for p in [a, b] {
+                if let Some(c) = self.crack_cache.get_mut(p) {
+                    c.1 = c.1.saturating_add(1);
+                }
+            }
         }
         let mut k = gone.iter();
         self.bonds.retain(|_| !*k.next().unwrap());
+        self.stress_bonds = self.bonds.len();
         self.bodies_dirty = true;
         true
     }

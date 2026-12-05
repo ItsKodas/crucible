@@ -10,8 +10,8 @@ use glam::Vec2;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Substeps a frame, and solver passes each substep.
-const SUBSTEPS: u32 = 6;
-const ITERATIONS: u32 = 3;
+const SUBSTEPS: u32 = 8;
+const ITERATIONS: u32 = 4;
 /// Passes over metal's links each substep: metal is stiff, and a long beam needs its
 /// corrections carried right along it.
 const LINK_ITERATIONS: u32 = 30;
@@ -31,8 +31,8 @@ const SEPARATION_SHARE: f32 = 0.15;
 const LIQUID_SEPARATION: f32 = 3.0;
 /// Loose grains: how fast pushing them apart may launch them (units/s), and the share of the
 /// speed they hit with that they may bounce back with.
-const GRAIN_SEPARATION: f32 = 1.0;
-const GRAIN_BOUNCE: f32 = 0.1;
+const GRAIN_SEPARATION: f32 = 0.5;
+const GRAIN_BOUNCE: f32 = 0.0;
 
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);

@@ -1235,6 +1235,25 @@ impl Renderer {
             }
         };
         let k = SPLAT_INTENSITY;
+        // Whether a water particle is mostly among grains (sand): most of what it touches is.
+        let in_sand = |i: usize| {
+            let n = world.len();
+            if world.neighbor_count.len() != n || world.neighbors.len() < n * crate::sim::MAX_NEIGHBORS {
+                return false;
+            }
+            let list = &world.neighbors[i * crate::sim::MAX_NEIGHBORS..i * crate::sim::MAX_NEIGHBORS + world.neighbor_count[i] as usize];
+            let (mut sand, mut all) = (0, 0);
+            for &j in list {
+                let j = j as usize;
+                if j < n && world.pos[j].distance(world.pos[i]) < 1.5 {
+                    all += 1;
+                    if world.mat[j] == Material::Sand {
+                        sand += 1;
+                    }
+                }
+            }
+            all > 0 && sand * 2 >= all
+        };
         // Loose ice (single particles and tiny chunks) is drawn as snow, solid bodies as ice.
         let snow = world.snow_mask();
         // Solids (walls, stone, glass, ice, wood, metal) are drawn sharp, as a mesh over what is
@@ -1246,7 +1265,10 @@ impl Renderer {
                 Material::Wall if !solid.meshed[i] => stamp(WALL_SPLAT, Color::new(0.0, k, 0.0, 0.0), p),
                 Material::Water => {
                     let foam = (world.vel[i].length() / 160.0).clamp(0.0, 1.0);
-                    stamp(WATER_SPLAT, Color::new(k, 0.0, 0.0, k * foam * foam), p);
+                    // (A drop of water caught among grains is drawn small: drawn full size, a
+                    // few of them looked like a pocket of water inside the sand.)
+                    let size = if in_sand(i) { WATER_SPLAT * 0.45 } else { WATER_SPLAT };
+                    stamp(size, Color::new(k, 0.0, 0.0, k * foam * foam), p);
                 }
                 Material::Sand => stamp(SAND_SPLAT, Color::new(0.0, 0.0, k, 0.0), p),
                 // Glass grit turns sandy as it wears (see `wear_loose`).

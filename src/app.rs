@@ -807,6 +807,12 @@ pub async fn run() {
         }        last_mouse = Some(mouse);
 
         // --- Draw the world -------------------------------------------------------------
+        // (Painting or erasing changed the particles since the last step: on the GPU engine
+        // their neighbour lists, which the drawing reads, are made again first, or everything
+        // was drawn as plain blobs while the mouse was held.)
+        if gpu.is_some() && world.neighbor_count.len() != world.len() {
+            world.refresh_neighbors();
+        }
         let t_render = Instant::now();
         clear_background(ui::BG);
         draw_rectangle(view.ox, view.oy, world.width * view.scale, world.height * view.scale, Color::from_rgba(14, 16, 22, 255));
@@ -821,6 +827,42 @@ pub async fn run() {
             renderer.draw(&world, view.ox, view.oy, view.scale);
         }
         // Pins: a small silver head where each is.
+        // Cracks that haven't opened: one dark line along each (the stone is drawn solid
+        // across them; see mesh.rs), each touching pair's share a short stroke across its gap.
+        {
+            let w = (0.3 * view.scale).max(1.5);
+            let ink = Color::new(0.08, 0.07, 0.06, 0.85);
+            // Strong where the crack is a clean narrow break, fading out where it crumbles into
+            // debris. Each stroke is the shared edge of the two particles' cells, so
+            // neighbouring strokes link up into one line.
+            let half = crate::sim::DIAMETER / (2.0 * 3f32.sqrt());
+            let (pairs, damage) = crate::mesh::cracks(&world);
+            let mut strokes = Vec::new();
+            for (a, b) in pairs {
+                let d = damage[a].max(damage[b]);
+                let strength = ((crate::mesh::CLEAN_CRACK - d) / 0.2).clamp(0.0, 1.0);
+                if strength <= 0.0 {
+                    continue;
+                }
+                let (pa, pb) = (world.pos[a], world.pos[b]);
+                let mid = (pa + pb) * 0.5;
+                let across = (pb - pa).perp().normalize_or_zero() * half;
+                let (s, e) = (mid - across, mid + across);
+                strokes.push((Vec2::new(view.ox + s.x * view.scale, view.oy + s.y * view.scale), Vec2::new(view.ox + e.x * view.scale, view.oy + e.y * view.scale), strength));
+            }
+            // Drawn as a groove, in layers so strokes don't overlap each other's: a soft shadow
+            // spilling around it, the dark core, and the lower lip catching the light.
+            let lip = Vec2::new(0.0, w * 0.9);
+            for &(s, e, k) in &strokes {
+                draw_line(s.x, s.y, e.x, e.y, w * 2.6, Color::new(0.0, 0.0, 0.0, 0.18 * k));
+            }
+            for &(s, e, k) in &strokes {
+                draw_line(s.x + lip.x, s.y + lip.y, e.x + lip.x, e.y + lip.y, w * 0.6, Color::new(1.0, 0.96, 0.9, 0.16 * k));
+            }
+            for &(s, e, k) in &strokes {
+                draw_line(s.x, s.y, e.x, e.y, w, Color::new(ink.r, ink.g, ink.b, ink.a * k));
+            }
+        }
         for p in world.pins.values() {
             let (x, y) = (view.ox + p.x * view.scale, view.oy + p.y * view.scale);
             let r = (view.scale * 0.8).clamp(3.0, 7.0);

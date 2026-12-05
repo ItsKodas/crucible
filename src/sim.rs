@@ -1581,6 +1581,13 @@ pub struct World {
     pub(crate) sub_push: Vec<Vec2>,
     pub(crate) v_start: Vec<Vec2>,
     pub(crate) stress_u: Vec<Vec2>,
+    /// Per particle: whether its piece's last stress solve found nothing near breaking,
+    /// and the force it was solved with (pieces at rest skip the solve; see `solve_stress`).
+    pub(crate) stress_calm: Vec<(Vec2, bool)>,
+    /// The bond count when the calm flags were last valid (an edit since clears them).
+    pub(crate) stress_bonds: usize,
+    /// Each particle's crack contacts (see `crack_contacts`), kept through a frame's rounds.
+    pub(crate) crack_cache: Vec<(u8, u8)>,
     /// Outside force per unit mass on each body particle, smoothed over `Params::load_smoothing`
     /// seconds (see `smooth_loads`).
     pub(crate) load: Vec<Vec2>,
@@ -1806,6 +1813,9 @@ impl World {
             sub_push: Vec::new(),
             v_start: Vec::new(),
             stress_u: Vec::new(),
+            stress_calm: Vec::new(),
+            stress_bonds: 0,
+            crack_cache: Vec::new(),
             load: Vec::new(),
             delta: Vec::new(),
             lambda: Vec::new(),
@@ -1898,6 +1908,7 @@ impl World {
         self.flame.clear();
         self.air.clear();
         self.stress_u.clear();
+        self.stress_calm.clear();
         self.load.clear();
         self.bonds.clear();
         self.links.clear();
@@ -1969,6 +1980,7 @@ impl World {
         self.rng = s.rng;
         self.still = vec![0; n];
         self.stress_u = vec![Vec2::ZERO; n];
+        self.stress_calm = vec![(Vec2::ZERO, false); n];
         self.load = vec![Vec2::ZERO; n];
         self.rebase.clear();
         self.neighbor_count.clear();
@@ -2001,6 +2013,7 @@ impl World {
         self.ids.push(self.next_id);
         self.next_id = self.next_id.wrapping_add(1);
         self.stress_u.push(Vec2::ZERO);
+        self.stress_calm.push((Vec2::ZERO, false));
         self.load.push(Vec2::ZERO);
         self.grid_valid = false;
     }
@@ -2130,6 +2143,12 @@ impl World {
     /// GPU keeps its own; the stress solve finds crack faces with these, and the drawing finds
     /// heaps of rubble).
     pub(crate) fn gpu_end(&mut self, ms: f32) {
+        self.refresh_neighbors();
+        self.stats.total_ms = ms;
+    }
+
+    /// The grid and neighbour lists for where everything is now.
+    pub(crate) fn refresh_neighbors(&mut self) {
         let n = self.len();
         self.grid.build(&self.pos);
         self.grid_valid = true;
@@ -2137,7 +2156,6 @@ impl World {
         self.neighbor_count.resize(n, 0);
         self.cand_valid = false;
         self.build_neighbors();
-        self.stats.total_ms = ms;
     }
 
     /// After a step on the GPU, the cracking (on the CPU, as in `step`): the outside pushes
@@ -2158,6 +2176,7 @@ impl World {
         self.outside.resize(n, Vec2::ZERO);
         self.load.resize(n, Vec2::ZERO);
         self.stress_u.resize(n, Vec2::ZERO);
+        self.stress_calm.resize(n, (Vec2::ZERO, false));
         self.progress.resize(n, 0.0);
         let sp = self.space();
         for &(s, e) in &self.bodies.ranges {
@@ -2292,6 +2311,7 @@ impl World {
             self.progress.clear();
         }
         retain(&mut self.stress_u, keep);
+        retain(&mut self.stress_calm, keep);
         retain(&mut self.load, keep);
         retain(&mut self.ids, keep);
         // Bonds follow their particles to the new indices; bonds to erased particles go.
@@ -2425,6 +2445,7 @@ impl World {
         permute(&mut self.temp, &order);
         permute(&mut self.rest, &order);
         permute(&mut self.stress_u, &order);
+        permute(&mut self.stress_calm, &order);
         permute(&mut self.load, &order);
         // Bonds store particle indices, so point them at the new positions in the arrays.
         let mut new_index = vec![0u32; order.len()];
@@ -2495,6 +2516,7 @@ impl World {
         self.still.resize(n, 0);
         self.progress.resize(n, 0.0);
         self.stress_u.resize(n, Vec2::ZERO);
+        self.stress_calm.resize(n, (Vec2::ZERO, false));
         self.load.resize(n, Vec2::ZERO);
         self.free.resize(n, Vec2::ZERO);
         self.outside.clear();
