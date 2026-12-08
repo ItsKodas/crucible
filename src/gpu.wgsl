@@ -94,7 +94,7 @@ struct Link {
 @group(0) @binding(14) var<storage, read> members: array<u32>;
 @group(0) @binding(15) var<storage, read> ranges: array<vec2u>;
 // Where each particle of a rigid piece sits in its piece's rest shape.
-@group(0) @binding(16) var<storage, read> rest: array<vec2f>;
+@group(0) @binding(16) var<storage, read_write> rest: array<vec2f>;
 
 const DIAMETER: f32 = 1.0;
 const RADIUS: f32 = 0.5;
@@ -496,7 +496,9 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
     // corrections can't add up into a pile creeping flat. Linked solids (metal) don't.
     // (Grains touching water never settle: underwater sand has to keep sinking and slumping,
     // pushing the water out, and the water holding it up isn't a floor.)
-    if (m.kind == 2u && m.sleep > 0.0 && m.link_k == 0.0 && body(i) == 0u && lam[i] == 0.0) {
+    // (Metal too: bent metal holds stresses its links can't all meet, and the passes'
+    // tug-of-war over them, with friction, walked it slowly across the floor at rest.)
+    if (m.kind == 2u && m.sleep > 0.0 && body(i) == 0u && lam[i] == 0.0) {
         let g = gravity_at(pos[i]) * m.gravity_scale;
         let gl = length(g);
         let free = pos[i] + before * P.dt;
@@ -607,6 +609,9 @@ fn total(t: u32) {
 // where its bits have been pushed), and every bit put back into that shape. `record`: also
 // add up how far the outside pushed each bit this substep (once a substep, after the first
 // contact pass, as the CPU's one pass does).
+// How far (in yield strains of a width) a metal bit must be pushed out of shape to dent.
+const BEND: f32 = 1.0;
+
 fn fit_shape(b: u32, t: u32, record: bool) {
     let r = ranges[b];
     let count = f32(r.y - r.x);
@@ -633,6 +638,7 @@ fn fit_shape(b: u32, t: u32, record: bool) {
     let angle = atan2(a.z - a.y, a.x + a.w);
     let cs = cos(angle);
     let sn = sin(angle);
+    let metal = mats[mat[members[r.x]] & 255u].link_k > 0.0;
     for (var k = r.x + t; k < r.y; k += 256u) {
         let i = members[k];
         if (record) {
@@ -640,7 +646,20 @@ fn fit_shape(b: u32, t: u32, record: bool) {
             push[i] += pred[i] - (pos[i] + vel[i] * P.dt);
         }
         let q = rest[i] - rc;
-        pred[i] = c + vec2f(cs * q.x - sn * q.y, sn * q.x + cs * q.y);
+        var goal = c + vec2f(cs * q.x - sn * q.y, sn * q.x + cs * q.y);
+        // Metal pushed out of shape past its yield takes the dent: its rest position follows
+        // (once a substep), so it stays bent.
+        if (record && metal) {
+            let d = pred[i] - goal;
+            let dl = length(d);
+            let y = mats[mat[i] & 255u].give * DIAMETER * BEND;
+            if (dl > y) {
+                let flow = d * (1.0 - y / dl);
+                rest[i] += vec2f(cs * flow.x + sn * flow.y, -sn * flow.x + cs * flow.y);
+                goal += flow;
+            }
+        }
+        pred[i] = goal;
     }
 }
 
@@ -698,11 +717,20 @@ const LINK_THREADS: u32 = 1024u;
 // round, the links are pulled back to length group by group: links in a group share no
 // particle, so each is solved whole at once, and each group sees the last's corrections (as
 // the CPU solves them, one after another: stiff, as metal is).
-@compute @workgroup_size(1024)
-fn links_all(@builtin(local_invocation_index) t: u32) {
+// Link passes before metal takes its set each substep (see `take_set`).
+const SET_AFTER: u32 = 2u;
+// The GPU's metal against its yield strain (its passes make it stiffer than the CPU's).
+const GIVE_SCALE: f32 = 0.5;
+
+// A link still bent or stretched past its yield takes a set (its rest length follows), once a
+// substep, after the first `SET_AFTER` link passes: by then the springy part of a knock (a
+// landing's motion, which the passes take up) is gone, and what's left is strain the metal
+// couldn't hold. (Before any passes, landings crushed links to half and drew them out threefold
+// in a frame, and a dropped slab's bottom shredded; after all of them, the metal never dented.)
+fn take_set(t: u32) {
     for (var k = t; k < P.nlinks; k += LINK_THREADS) {
         let l = links[k];
-        if (l.rest <= 0.0) {
+        if (l.rest <= 0.0 || body(l.a) != 0u) {
             continue;
         }
         let m = mats[mat[l.a] & 255u];
@@ -711,17 +739,24 @@ fn links_all(@builtin(local_invocation_index) t: u32) {
             continue;
         }
         let strain = (len - l.rest) / l.rest;
-        if (abs(strain) > m.give) {
-            links[k].rest = max(l.rest + (len - l.rest) * (1.0 - m.give / abs(strain)), 0.95 * DIAMETER);
+        let give = m.give * GIVE_SCALE;
+        if (abs(strain) > give) {
+            links[k].rest = max(l.rest + (len - l.rest) * (1.0 - give / abs(strain)), 0.95 * DIAMETER);
         }
     }
-    storageBarrier();
-    workgroupBarrier();
+}
+
+@compute @workgroup_size(1024)
+fn links_all(@builtin(local_invocation_index) t: u32) {
     for (var round = 0u; round < P.link_passes; round++) {
-        for (var c = 0u; c < P.colors; c++) {
+        for (var cc = 0u; cc < P.colors; cc++) {
+            // (Groups in turn, back to front every other pass: always the same way round, the
+            // order's own lean added up where the links can't all be met, as in bent metal,
+            // and dragged it steadily sideways.)
+            let c = select(cc, P.colors - 1u - cc, (round & 1u) == 1u);
             for (var k = color_start[c] + t; k < color_start[c + 1u]; k += LINK_THREADS) {
                 let l = links[k];
-                if (l.rest <= 0.0) {
+                if (l.rest <= 0.0 || body(l.a) != 0u) {
                     continue;
                 }
                 let ma = mats[mat[l.a] & 255u];
@@ -748,6 +783,11 @@ fn links_all(@builtin(local_invocation_index) t: u32) {
                 pred[l.a] = pa + fix * wa;
                 pred[l.b] = pb - fix * wb;
             }
+            storageBarrier();
+            workgroupBarrier();
+        }
+        if (round + 1u == SET_AFTER) {
+            take_set(t);
             storageBarrier();
             workgroupBarrier();
         }

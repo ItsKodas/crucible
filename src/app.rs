@@ -856,6 +856,37 @@ pub async fn run() {
                 draw_poly_lines(x, y, sides, size, rot, (0.08 * view.scale).max(1.0), Color::new(0.22, 0.2, 0.17, 0.35));
             }
         }
+        // Bits of metal torn off on their own: jagged shards, each its own shape, so they read
+        // as broken-off chunks, not as part of the piece they came from.
+        {
+            let r = crate::sim::RADIUS * view.scale;
+            let mut linked = vec![false; world.len()];
+            for l in &world.links {
+                if l.rest >= 0.0 {
+                    for e in [l.a as usize, l.b as usize] {
+                        if let Some(x) = linked.get_mut(e) {
+                            *x = true;
+                        }
+                    }
+                }
+            }
+            let hash = |i: usize, k: u32| ((i as u32).wrapping_mul(2246822519).wrapping_add(k.wrapping_mul(3266489917)) >> 16 & 0xff) as f32 / 255.0;
+            for i in 0..world.len() {
+                if linked[i] || !world.mat[i].props().link.is_some_and(|l| l.plastic.is_some()) {
+                    continue;
+                }
+                let (x, y) = (view.ox + world.pos[i].x * view.scale, view.oy + world.pos[i].y * view.scale);
+                let (h1, h2, h3) = (hash(i, 1), hash(i, 2), hash(i, 3));
+                let sides = 3 + (h1 * 2.999) as u8;
+                let rot = h2 * 360.0;
+                let size = r * (0.95 + 0.35 * h3);
+                let base = crate::scene::color(world.mat[i], h1, 0.0, world.temp[i]);
+                let t = 0.85 + 0.25 * h2;
+                draw_poly(x + r * 0.1, y + r * 0.14, sides, size, rot, Color::new(0.0, 0.0, 0.0, 0.3));
+                draw_poly(x, y, sides, size, rot, Color::new(base[0] * t, base[1] * t, base[2] * t, 1.0));
+                draw_poly_lines(x, y, sides, size, rot, (0.08 * view.scale).max(1.0), Color::new(1.0, 1.0, 1.0, 0.25));
+            }
+        }
         // Cracks that haven't opened: one dark line along each (the stone is drawn solid
         // across them; see mesh.rs), each touching pair's share a short stroke across its gap.
         {

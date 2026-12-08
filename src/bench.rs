@@ -261,6 +261,11 @@ pub fn gpu_check(args: &[String]) {
         let mv = steel.iter().map(|&i| w.vel[i]).fold(Vec2::ZERO, |a, b| a + b) / k;
         let (x0, x1) = steel.iter().fold((f32::MAX, f32::MIN), |(a, b), &i| (a.min(w.pos[i].x), b.max(w.pos[i].x)));
         let (y0, y1) = steel.iter().fold((f32::MAX, f32::MIN), |(a, b), &i| (a.min(w.pos[i].y), b.max(w.pos[i].y)));
+        // How far apart linked neighbours sit (nearest links only), as a share of a width.
+        let near: Vec<f32> = w.links.iter().filter(|l| l.made < 1.1 && l.rest >= 0.0).map(|l| w.pos[l.a as usize].distance(w.pos[l.b as usize])).collect();
+        let spread = near.iter().sum::<f32>() / near.len().max(1) as f32;
+        let loose = near.iter().filter(|&&d| d > 1.15).count();
+        println!("    steel neighbours: mean {spread:.3} apart, {loose} of {} over 1.15", near.len());
         println!("    steel: centre x {mx:.1} (world middle {:.1}), mean velocity ({:.2}, {:.2}), {:.0} wide x {:.0} tall, links {links0} -> {}", ww * 0.5, mv.x, mv.y, x1 - x0, y1 - y0, w.links.len());
     }
     write_png(&w, Path::new(&out), 3);

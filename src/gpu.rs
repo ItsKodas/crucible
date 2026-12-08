@@ -151,6 +151,10 @@ pub struct Gpu {
     items: wgpu::Buffer,
     grid: (u32, u32),
     bufs: Option<Buffers>,
+    /// Metal's link count and the particle count last frame: when either changes (a tear, a
+    /// join, metal painted or erased), metal pieces take their rest shape afresh from where
+    /// they are.
+    metal_seen: (usize, usize),
 }
 
 impl Gpu {
@@ -221,7 +225,9 @@ impl Gpu {
         entries.extend((10..=11).map(|b| entry(b, wgpu::BufferBindingType::Storage { read_only: false })));
         entries.push(entry(12, wgpu::BufferBindingType::Storage { read_only: true }));
         entries.push(entry(13, wgpu::BufferBindingType::Storage { read_only: false }));
-        entries.extend((14..=16).map(|b| entry(b, wgpu::BufferBindingType::Storage { read_only: true })));
+        entries.extend((14..=15).map(|b| entry(b, wgpu::BufferBindingType::Storage { read_only: true })));
+        // (Rest shapes: metal's dents are written back into them.)
+        entries.push(entry(16, wgpu::BufferBindingType::Storage { read_only: false }));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gpu"), source: wgpu::ShaderSource::Wgsl(include_str!("gpu.wgsl").into()) });
         if std::env::var("GPU_TIME").is_ok() { eprintln!("  module: {:.2} s", started.elapsed().as_secs_f32()); }
@@ -260,7 +266,7 @@ impl Gpu {
         }
         eprintln!("GPU engine ({:?}) ready in {:.2} s", info.backend, started.elapsed().as_secs_f32());
         let (cells, items) = (buffer(16, wgpu::BufferUsages::STORAGE), buffer(16, wgpu::BufferUsages::STORAGE));
-        let mut gpu = Self { device, queue, layout, passes, params, mats, cells, items, grid: (0, 0), bufs: None };
+        let mut gpu = Self { device, queue, layout, passes, params, mats, cells, items, grid: (0, 0), bufs: None, metal_seen: (usize::MAX, 0) };
         gpu.set_size(width, height);
         Some(gpu)
     }
@@ -303,7 +309,7 @@ impl Gpu {
         let ranges = mk(cap * 8, rw);
         let rest = mk(cap * 8, rw);
         // (Read back: positions and velocities, the links, settling counts and outside pushes.)
-        let read = mk(cap * (8 + 8 + 4 + 8) + link_cap * 16, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let read = mk(cap * (8 + 8 + 4 + 8 + 8) + link_cap * 16, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
         }
@@ -405,7 +411,7 @@ impl Gpu {
                     Some(l) => (l.stiffness, l.plastic.map_or(f32::INFINITY, |p| p.yield_strain)),
                     None => (0.0, f32::INFINITY),
                 };
-                Mat { inv_mass: pr.inv_mass, gravity_scale: pr.gravity_scale, mu_s, mu_k, kind, visc, tension: pr.tension, link_k, give, sleep: pr.sleep_speed * world.params.sleep_scale, _pad: [0.0; 2] }
+                Mat { inv_mass: pr.inv_mass, gravity_scale: pr.gravity_scale, mu_s, mu_k, kind, visc, tension: pr.tension, link_k, give, sleep: if pr.link.is_some_and(|l| l.plastic.is_some()) { pr.loose_sleep } else { pr.sleep_speed } * world.params.sleep_scale, _pad: [0.0; 2] }
             })
             .collect();
         let ids: Vec<u32> = world.mat.iter().map(|&m| m as u32).collect();
@@ -474,8 +480,71 @@ impl Gpu {
             }
             ranges.push([start, members.len() as u32]);
         }
-        let nbodies = ranges.len();
+        let nstone = ranges.len();
         world.rest.resize(n, Vec2::ZERO);
+        // Metal pieces (particles joined by links) are shape-matched like stone: rigid, but a
+        // bit pushed out of shape past the metal's yield takes the dent (its rest position
+        // follows; see `fit_shape`), and links drawn out past its ductility tear (`tear`).
+        // (Solved as a web of links on the GPU, the links and the contacts fought: metal
+        // drifted, spun and shredded.)
+        {
+            let piece = world.metal_pieces();
+            let fresh = self.metal_seen != (nl, n);
+            self.metal_seen = (nl, n);
+            let mut groups: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+            for i in 0..n {
+                if adj_start[i + 1] > adj_start[i] {
+                    groups.entry(piece[i]).or_default().push(i as u32);
+                }
+            }
+            let mut groups: Vec<Vec<u32>> = groups.into_values().filter(|g| g.len() as u32 >= crate::rigid::MIN_SOLID).collect();
+            groups.sort_by_key(|g| g[0]);
+            // Metal can't be crushed into less room: bits of a piece whose rest positions have
+            // been dented closer than a width are pushed apart again in the rest shape, so a
+            // squashed part spreads out sideways (a bulge) instead of packing into itself.
+            if !fresh && world.neighbor_count.len() == n && world.neighbors.len() >= n * crate::sim::MAX_NEIGHBORS {
+                let mut piece_of = vec![u32::MAX; n];
+                for (k, g) in groups.iter().enumerate() {
+                    for &i in g {
+                        piece_of[i as usize] = k as u32;
+                    }
+                }
+                let room = 0.97 * crate::sim::DIAMETER;
+                for _ in 0..4 {
+                    for i in 0..n {
+                        if piece_of[i] == u32::MAX {
+                            continue;
+                        }
+                        let m = crate::sim::MAX_NEIGHBORS;
+                        for k in 0..world.neighbor_count[i] as usize {
+                            let j = world.neighbors[i * m + k] as usize;
+                            if j <= i || j >= n || piece_of[j] != piece_of[i] {
+                                continue;
+                            }
+                            let d = world.rest[j] - world.rest[i];
+                            let l = d.length();
+                            if l < room && l > 1e-6 {
+                                let f = d / l * ((room - l) * 0.5);
+                                world.rest[i] -= f;
+                                world.rest[j] += f;
+                            }
+                        }
+                    }
+                }
+            }
+            for g in groups {
+                let start = members.len() as u32;
+                for &i in &g {
+                    ids[i as usize] = (ids[i as usize] & 255) | ((ranges.len() as u32 + 1) << 8);
+                    members.push(i);
+                    if fresh {
+                        world.rest[i as usize] = world.pos[i as usize];
+                    }
+                }
+                ranges.push([start, members.len() as u32]);
+            }
+        }
+        let nbodies = ranges.len();
         let params = Params { nlinks: nl as u32, colors: colors as u32, nbodies: nbodies as u32, ..params };
         self.room(n, nl);
         let b = self.bufs.as_ref().unwrap();
@@ -546,12 +615,16 @@ impl Gpu {
         let still_bytes = (n * 4) as u64;
         enc.copy_buffer_to_buffer(&b.still, 0, &b.read, bytes * 2 + link_bytes, still_bytes);
         enc.copy_buffer_to_buffer(&b.push, 0, &b.read, bytes * 2 + link_bytes + still_bytes, bytes);
+        // (And the rest shapes: metal's dents.)
+        if nbodies > 0 {
+            enc.copy_buffer_to_buffer(&b.rest, 0, &b.read, bytes * 3 + link_bytes + still_bytes, bytes);
+        }
         let enc_ms = t_enc.elapsed().as_secs_f32() * 1000.0;
         let t_gpu = std::time::Instant::now();
         self.queue.submit([enc.finish()]);
 
         // Back: positions, velocities, and how long each link now is at rest.
-        let slice = b.read.slice(..bytes * 3 + link_bytes + still_bytes);
+        let slice = b.read.slice(..bytes * 4 + link_bytes + still_bytes);
         let push: Vec<Vec2>;
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
@@ -572,11 +645,15 @@ impl Gpu {
             }
             let at = (bytes * 2 + link_bytes + still_bytes) as usize;
             push = data[at..at + bytes as usize].chunks_exact(8).map(|c| Vec2::new(f32::from_le_bytes(c[0..4].try_into().unwrap()), f32::from_le_bytes(c[4..8].try_into().unwrap()))).collect();
+            if nbodies > nstone {
+                let rest: &[Vec2] = bytemuck::cast_slice(&data[at + bytes as usize..at + 2 * bytes as usize]);
+                world.rest.copy_from_slice(&rest[..n]);
+            }
         }
         b.read.unmap();
         tear(world, &which, &adj_start);
         world.gpu_end(t.elapsed().as_secs_f32() * 1000.0);
-        if nbodies > 0 {
+        if nstone > 0 {
             world.gpu_crack(dt, h, &push, &v0);
         }
     }
@@ -588,17 +665,33 @@ impl Gpu {
 fn tear(world: &mut World, which: &[usize], adj_start: &[u32]) {
     let links_at = |i: usize| adj_start[i + 1] - adj_start[i];
     let mut torn = false;
+    let debug = std::env::var("STEEL_DEBUG").is_ok();
+    let (mut n_wide, mut n_drawn, mut n_all, mut r_sum, mut r_max, mut r_min) = (0, 0, 0, 0.0f32, 0.0f32, f32::MAX);
     for &k in which {
         let l = world.links[k];
         let (a, b) = (l.a as usize, l.b as usize);
         let Some(plastic) = world.mat[a].props().link.and_then(|k| k.plastic) else { continue };
         let len = world.pos[a].distance(world.pos[b]);
-        let drawn = l.rest / l.made - 1.0 > plastic.ductility;
+        // (Drawn out: a dent's stretch shows in how far apart its ends now are.)
+        let drawn = l.rest.max(len) / l.made - 1.0 > plastic.ductility;
         let wide = len > l.rest + 2.0 * crate::sim::DIAMETER;
         if wide || (drawn && links_at(a) > 1 && links_at(b) > 1) {
             world.links[k].rest = -1.0;
             torn = true;
+            if debug {
+                if wide { n_wide += 1 } else { n_drawn += 1 }
+            }
         }
+        if debug && l.rest >= 0.0 {
+            let r = l.rest / l.made;
+            r_sum += r;
+            r_max = r_max.max(r);
+            r_min = r_min.min(r);
+            n_all += 1;
+        }
+    }
+    if debug {
+        eprintln!("tear: wide {n_wide} drawn {n_drawn}; rest/made mean {:.3} min {r_min:.3} max {r_max:.3} over {n_all}", r_sum / n_all.max(1) as f32);
     }
     if torn {
         world.links.retain(|l| l.rest >= 0.0);
