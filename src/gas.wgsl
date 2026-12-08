@@ -52,6 +52,14 @@ struct GasParams {
     // How much the air in a filled cell moves with what fills it (1: fully; 0: held still).
     follow: f32,
     _p2: f32,
+    fix_c: vec4f,
+    fix_d: vec4f,
+    // How light each gas in `gd` makes its air (as `lift` for steam; less than 0: heavier,
+    // it sinks).
+    lift_d: vec4f,
+    // The same for `ge` (metal vapours).
+    fix_e: vec4f,
+    lift_e: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> G: GasParams;
@@ -75,6 +83,18 @@ struct GasParams {
 @group(0) @binding(12) var<storage, read_write> div: array<f32>;
 @group(0) @binding(13) var<storage, read_write> pa: array<f32>;
 @group(0) @binding(14) var<storage, read_write> pb: array<f32>;
+// More amounts: ceramic vapour, wax vapour, oil vapour, unused; and what goes in of them.
+@group(0) @binding(15) var<storage, read_write> gc: array<vec4f>;
+@group(0) @binding(16) var<storage, read_write> gc2: array<vec4f>;
+@group(0) @binding(17) var<storage, read> srcc: array<vec4f>;
+// Amounts: oxygen, hydrogen, carbon dioxide, (unused).
+@group(0) @binding(18) var<storage, read_write> gd: array<vec4f>;
+@group(0) @binding(19) var<storage, read_write> gd2: array<vec4f>;
+@group(0) @binding(20) var<storage, read> srcd: array<vec4f>;
+// Iron, steel, copper, tin vapour.
+@group(0) @binding(21) var<storage, read_write> ge: array<vec4f>;
+@group(0) @binding(22) var<storage, read_write> ge2: array<vec4f>;
+@group(0) @binding(23) var<storage, read> srce: array<vec4f>;
 
 // How much air a cell holds, against what's put in it, for mixing temperatures.
 const AIR_MASS: f32 = 0.25;
@@ -144,7 +164,13 @@ fn source(@builtin(global_invocation_id) id: vec3u) {
         gb[i] = vec4f(G.ambient, 0.0, 0.0, 0.0);
         pa[i] = 0.0;
         pb[i] = 0.0;
+        gc[i] = vec4f(0.0, 0.0, 0.0, 0.0);
+        gd[i] = vec4f(0.0, 0.0, 0.0, 0.0);
+        ge[i] = vec4f(0.0, 0.0, 0.0, 0.0);
     }
+    gc[i] = max(gc[i] * G.fix_c + srcc[i], vec4f(0.0, 0.0, 0.0, 0.0));
+    gd[i] = max(gd[i] * G.fix_d + srcd[i], vec4f(0.0, 0.0, 0.0, 0.0));
+    ge[i] = max(ge[i] * G.fix_e + srce[i], vec4f(0.0, 0.0, 0.0, 0.0));
     let sa = srca[i];
     let sb = srcb[i];
     ga[i] = max(ga[i] * G.fix_a + sa, vec4f(0.0, 0.0, 0.0, 0.0));
@@ -236,7 +262,7 @@ fn forces(@builtin(global_invocation_id) id: vec3u) {
     // Hot air rises (by how much lighter it is than the air around: its rise over the room's
     // absolute temperature), and steamy air too.
     let g = length(G.gravity);
-    let light = (b.x - env) / (env + 273.15) + G.lift * min(a.x, 1.0);
+    let light = (b.x - env) / (env + 273.15) + G.lift * min(a.x, 1.0) + dot(G.lift_d, min(gd[i], vec4f(1.0))) + dot(G.lift_e, min(ge[i], vec4f(1.0)));
     v += up_at(p) * (g * G.buoy * light * dt);
     // Spin kept up (vorticity confinement): the small curls that the grid's blur would smooth
     // away are pushed round again, so smoke and flames curl.
@@ -271,6 +297,9 @@ fn carry(@builtin(global_invocation_id) id: vec3u) {
         vel2[i] = solid[i].yz;
         ga2[i] = ga[i];
         gb2[i] = gb[i];
+        gc2[i] = gc[i];
+        gd2[i] = gd[i];
+        ge2[i] = ge[i];
         return;
     }
     // Back along the flow (midpoint), to where what arrives here was a step ago.
@@ -303,6 +332,9 @@ fn carry(@builtin(global_invocation_id) id: vec3u) {
     // (Pressure isn't carried along: the flow is slow beside the speed of sound, and carrying
     // it back along the flow doesn't keep its total, so a sealed space would leak.)
     gb2[i].w = gb[i].w;
+    gc2[i] = gc[i00] * w00 + gc[i10] * w10 + gc[i01] * w01 + gc[i11] * w11;
+    gd2[i] = gd[i00] * w00 + gd[i10] * w10 + gd[i01] * w01 + gd[i11] * w11;
+    ge2[i] = ge[i00] * w00 + ge[i10] * w10 + ge[i01] * w01 + ge[i11] * w11;
 }
 
 // The flow beside a cell for its outflow: past a wall or the world's edge, the mirror of the

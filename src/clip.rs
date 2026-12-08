@@ -108,7 +108,7 @@ size {} {}
                 Some("l") => {
                     let (a, b) = (*index.get(int(1)? as usize)?, *index.get(int(2)? as usize)?);
                     if a != u32::MAX && b != u32::MAX {
-                        clip.links.push(Link { a, b, rest: num(3)?, made: num(4)? });
+                        clip.links.push(Link { made: num(4)?, ..Link::new(a, b, num(3)?) });
                     }
                 }
                 _ => {}

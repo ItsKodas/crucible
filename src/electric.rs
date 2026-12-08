@@ -111,6 +111,10 @@ impl World {
 
     /// Spark conductor `i` at `volts`, if it is idle (not live, not resting). Whether it was.
     fn spark(&mut self, i: usize, volts: f32) -> bool {
+        // (The GPU engine's electricity is voltages, not sparks: see power.rs.)
+        if crate::gpu::active() {
+            return self.charge(i, volts.clamp(MIN_VOLTS, MAX_VOLTS));
+        }
         if !self.mat[i].conducts() {
             return false;
         }
@@ -226,7 +230,11 @@ impl World {
             let heat = if struck { STRIKE_HEAT } else { PATH_HEAT };
             self.temp[i] = self.temp[i].max(heat);
             if struck {
-                self.spark(i, MAX_VOLTS);
+                if crate::gpu::active() {
+                    self.charge(i, crate::power::LIGHTNING_VOLTS);
+                } else {
+                    self.spark(i, MAX_VOLTS);
+                }
             }
         }
         self.blast(end, 3.0, THUNDER);

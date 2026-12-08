@@ -48,8 +48,11 @@ struct Params {
     wave_from: f32,
     wave_to: f32,
     subs: u32,
-    _pad3: f32,
-    _pad4: f32,
+    // How fast a springy solid's (rubber's) own links may launch it, past how fast it was
+    // already going that way (its bounce).
+    sep_spring: f32,
+    // Metal's pieces: their runs in `ranges`, after the rigid pieces', start here.
+    metal_from: u32,
 };
 
 // One material: how it moves. kind: 0 off, 1 liquid, 2 solid grains, 3 fixed.
@@ -67,16 +70,23 @@ struct Mat {
     give: f32,
     // Grains slower than this (units/s), resting on others, settle: they stay put.
     sleep: f32,
-    _pad1: f32,
-    _pad2: f32,
+    // Putty (melted rubber): the share of a link's stretch or squash it gives way to a substep.
+    creep: f32,
+    // Springy links (rubber): solved only in this many of the link rounds each substep (0: all
+    // of them), so a squash isn't all put right at once, and springs back over a few substeps.
+    spring_rounds: f32,
 };
 
-// A link between two particles, at rest `rest` apart (made `made` apart).
+// One entry of a metal bit's cluster: a bit it is tied to, where that bit's own entry for this
+// one is, and where the bit sits in this cluster's own frame.
+
+// A link between two particles, at rest `rest` apart, pulling back with `k` (below zero: a
+// rope's or cloth's, which only pulls; slack, it doesn't push).
 struct Link {
     a: u32,
     b: u32,
     rest: f32,
-    made: f32,
+    k: f32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -103,6 +113,11 @@ struct Link {
 @group(0) @binding(16) var<storage, read_write> rest: array<vec2f>;
 // Each liquid particle's viscosity (per substep): lava's thickens as it cools.
 @group(0) @binding(17) var<storage, read> pvisc: array<f32>;
+// Metal's clusters (see `fit_cluster`): where each metal bit's entries start in `ment` (its
+// cluster: the metal it is tied to), the entries, and each cluster's fit this round.
+@group(0) @binding(18) var<storage, read> moff: array<u32>;
+@group(0) @binding(19) var<storage, read> ment: array<u32>;
+@group(0) @binding(20) var<storage, read_write> mfit: array<vec4f>;
 
 const DIAMETER: f32 = 1.0;
 const RADIUS: f32 = 0.5;
@@ -503,6 +518,8 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
         var bounce = 0.0;
         if (m.kind == 1u) {
             extra = P.sep_liquid;
+        } else if (m.spring_rounds > 0.0) {
+            extra = P.sep_spring;
         } else if (m.link_k == 0.0 && body(i) == 0u) {
             extra = P.sep_grain;
             bounce = P.grain_bounce * max(-dot(before, d), 0.0);
@@ -525,7 +542,7 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
     // pushing the water out, and the water holding it up isn't a floor.)
     // (Metal too: bent metal holds stresses its links can't all meet, and the passes'
     // tug-of-war over them, with friction, walked it slowly across the floor at rest.)
-    if (m.kind == 2u && m.sleep > 0.0 && body(i) == 0u && lam[i] == 0.0) {
+    if (m.kind == 2u && m.sleep > 0.0 && body(i) == 0u && lam[i] == 0.0 && moff[i + 1u] == moff[i]) {
         let g = gravity_at(pos[i]) * m.gravity_scale;
         let gl = length(g);
         let free = pos[i] + before * P.dt;
@@ -639,9 +656,6 @@ fn total(t: u32) {
 // where its bits have been pushed), and every bit put back into that shape. `record`: also
 // add up how far the outside pushed each bit this substep (once a substep, after the first
 // contact pass, as the CPU's one pass does).
-// How far (in yield strains of a width) a metal bit must be pushed out of shape to dent.
-const BEND: f32 = 1.0;
-
 fn fit_shape(b: u32, t: u32, record: bool) {
     let r = ranges[b];
     let count = f32(r.y - r.x);
@@ -668,7 +682,6 @@ fn fit_shape(b: u32, t: u32, record: bool) {
     let angle = atan2(a.z - a.y, a.x + a.w);
     let cs = cos(angle);
     let sn = sin(angle);
-    let metal = mats[mat[members[r.x]] & 255u].link_k > 0.0;
     for (var k = r.x + t; k < r.y; k += 256u) {
         let i = members[k];
         if (record) {
@@ -676,19 +689,7 @@ fn fit_shape(b: u32, t: u32, record: bool) {
             push[i] += pred[i] - (pos[i] + vel[i] * P.dt);
         }
         let q = rest[i] - rc;
-        var goal = c + vec2f(cs * q.x - sn * q.y, sn * q.x + cs * q.y);
-        // Metal pushed out of shape past its yield takes the dent: its rest position follows
-        // (once a substep), so it stays bent.
-        if (record && metal) {
-            let d = pred[i] - goal;
-            let dl = length(d);
-            let y = mats[mat[i] & 255u].give * DIAMETER * BEND;
-            if (dl > y) {
-                let flow = d * (1.0 - y / dl);
-                rest[i] += vec2f(cs * flow.x + sn * flow.y, -sn * flow.x + cs * flow.y);
-                goal += flow;
-            }
-        }
+        let goal = c + vec2f(cs * q.x - sn * q.y, sn * q.x + cs * q.y);
         pred[i] = goal;
     }
 }
@@ -737,7 +738,7 @@ fn rigid_vel(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) 
     }
 }
 
-// --- Links (metal) ---
+// --- Links (string, fabric, rubber) ---
 
 const LINK_THREADS: u32 = 1024u;
 
@@ -747,37 +748,65 @@ const LINK_THREADS: u32 = 1024u;
 // round, the links are pulled back to length group by group: links in a group share no
 // particle, so each is solved whole at once, and each group sees the last's corrections (as
 // the CPU solves them, one after another: stiff, as metal is).
-// Link passes before metal takes its set each substep (see `take_set`).
-const SET_AFTER: u32 = 2u;
-// The GPU's metal against its yield strain (its passes make it stiffer than the CPU's).
-const GIVE_SCALE: f32 = 0.5;
+// Pieces bigger than this (particles) don't move when a link tied to them pulls: they hold
+// it like a wall (they are far heavier than any rope or rubber).
+const PIECE_MOVE_MAX: u32 = 256u;
 
-// A link still bent or stretched past its yield takes a set (its rest length follows), once a
-// substep, after the first `SET_AFTER` link passes: by then the springy part of a knock (a
-// landing's motion, which the passes take up) is gone, and what's left is strain the metal
-// couldn't hold. (Before any passes, landings crushed links to half and drew them out threefold
-// in a frame, and a dropped slab's bottom shredded; after all of them, the metal never dented.)
-fn take_set(t: u32) {
+// A link's ends: how much of a correction each takes (its share by mass; an end in a piece
+// carries the whole piece's mass and moves the whole piece, so a rope can hold a weight up).
+fn end_weight(i: u32) -> f32 {
+    let m = mats[mat[i] & 255u];
+    if (m.kind == 3u) {
+        return 0.0;
+    }
+    let b = body(i);
+    if (b == 0u) {
+        return m.inv_mass;
+    }
+    let r = ranges[b - 1u];
+    // (A big piece, a floor say, holds like a wall: moving every bit of it, link by link,
+    // round after round, stalled the whole GPU.)
+    if (r.y - r.x > PIECE_MOVE_MAX) {
+        return 0.0;
+    }
+    return m.inv_mass / f32(r.y - r.x);
+}
+
+fn move_end(i: u32, by: vec2f) {
+    let b = body(i);
+    if (b == 0u) {
+        pred[i] += by;
+        return;
+    }
+    let r = ranges[b - 1u];
+    if (r.y - r.x > PIECE_MOVE_MAX) {
+        return;
+    }
+    for (var k = r.x; k < r.y; k++) {
+        pred[members[k]] += by;
+    }
+}
+
+// Putty gives way to where it is held, once a substep (never shorter than particles touch).
+fn creep_links(t: u32) {
     for (var k = t; k < P.nlinks; k += LINK_THREADS) {
         let l = links[k];
-        if (l.rest <= 0.0 || body(l.a) != 0u) {
+        if (l.rest <= 0.0) {
             continue;
         }
-        let m = mats[mat[l.a] & 255u];
-        let len = length(pred[l.b] - pred[l.a]);
-        if (len < 1e-6) {
-            continue;
-        }
-        let strain = (len - l.rest) / l.rest;
-        let give = m.give * GIVE_SCALE;
-        if (abs(strain) > give) {
-            links[k].rest = max(l.rest + (len - l.rest) * (1.0 - give / abs(strain)), 0.95 * DIAMETER);
+        let c = max(mats[mat[l.a] & 255u].creep, mats[mat[l.b] & 255u].creep);
+        if (c > 0.0) {
+            let len = length(pred[l.b] - pred[l.a]);
+            links[k].rest = max(l.rest + (len - l.rest) * c, 0.9 * DIAMETER);
         }
     }
 }
 
 @compute @workgroup_size(1024)
 fn links_all(@builtin(local_invocation_index) t: u32) {
+    creep_links(t);
+    storageBarrier();
+    workgroupBarrier();
     for (var round = 0u; round < P.link_passes; round++) {
         for (var cc = 0u; cc < P.colors; cc++) {
             // (Groups in turn, back to front every other pass: always the same way round, the
@@ -786,40 +815,175 @@ fn links_all(@builtin(local_invocation_index) t: u32) {
             let c = select(cc, P.colors - 1u - cc, (round & 1u) == 1u);
             for (var k = color_start[c] + t; k < color_start[c + 1u]; k += LINK_THREADS) {
                 let l = links[k];
-                if (l.rest <= 0.0 || body(l.a) != 0u) {
+                // (Links inside a metal piece: its shape holds it.)
+                if (l.rest <= 0.0 || (body(l.a) != 0u && body(l.a) == body(l.b))) {
                     continue;
                 }
-                let ma = mats[mat[l.a] & 255u];
-                let mb = mats[mat[l.b] & 255u];
-                var wa = ma.inv_mass;
-                var wb = mb.inv_mass;
-                if (ma.kind == 3u) {
-                    wa = 0.0;
+                let rounds = max(mats[mat[l.a] & 255u].spring_rounds, mats[mat[l.b] & 255u].spring_rounds);
+                if (rounds > 0.0 && f32(round) >= rounds) {
+                    continue;
                 }
-                if (mb.kind == 3u) {
-                    wb = 0.0;
-                }
+                let wa = end_weight(l.a);
+                let wb = end_weight(l.b);
                 if (wa + wb <= 0.0) {
                     continue;
                 }
-                let pa = pred[l.a];
-                let pb = pred[l.b];
-                let d = pb - pa;
+                let d = pred[l.b] - pred[l.a];
                 let len = length(d);
-                if (len < 1e-6) {
+                if (len < 1e-6 || (l.k < 0.0 && len <= l.rest)) {
                     continue;
                 }
-                let fix = d * ((len - l.rest) / len * ma.link_k / (wa + wb));
-                pred[l.a] = pa + fix * wa;
-                pred[l.b] = pb - fix * wb;
+                let fix = d * ((len - l.rest) / len * abs(l.k) / (wa + wb));
+                move_end(l.a, fix * wa);
+                move_end(l.b, -fix * wb);
             }
             storageBarrier();
             workgroupBarrier();
         }
-        if (round + 1u == SET_AFTER) {
-            take_set(t);
-            storageBarrier();
-            workgroupBarrier();
-        }
     }
+}
+
+// --- Metal ---
+//
+// Metal keeps a rest shape (`rest`, in its own frame): where each bit would sit with nothing
+// pushing on it. Two things pull it back to that shape. Its whole piece is fitted to where its
+// bits are now (its middle, and how far it has turned), and every bit is drawn a share of the
+// way (`METAL_HOLD`) to where the fit puts it: what keeps a long beam up. And each bit with the
+// metal it is tied to makes a small cluster, fitted the same way, each bit drawn to the average
+// of where each cluster it is in would put it (`METAL_PULL`): what keeps a dent or a bend
+// smooth, the bits around a pushed one going with it. Pushed further from the fit than its
+// metal's yield, a bit's rest place takes the rest of the way (once a substep): the metal dents
+// and bends and stays so. Bits of one metal piece still push each other apart (they aren't one
+// rigid piece): squashed one way, metal spreads the other, and doesn't pack into itself. Heat
+// (`pvisc`, for metal: how much of its strength it keeps) makes it softer and quicker to give.
+
+// Shares of the way to their goals metal bits are drawn each round (times their stiffness and
+// how strong their heat leaves them): to the whole piece's fit, and to their clusters'.
+override METAL_HOLD: f32 = 0.5;
+override METAL_PULL: f32 = 1.0;
+// How far (in yield strains of a width) a bit must be pushed from its piece's fit to dent it,
+// and the share of what's past that its rest place takes.
+override METAL_YIELD: f32 = 0.5;
+override METAL_FLOW: f32 = 1.0;
+
+fn turn(v: vec2f, c: f32, s: f32) -> vec2f {
+    return vec2f(c * v.x - s * v.y, s * v.x + c * v.y);
+}
+
+fn fit_metal(b: u32, t: u32, take: bool) {
+    let r = ranges[P.metal_from + b];
+    let count = f32(r.y - r.x);
+    var s = vec4f(0.0, 0.0, 0.0, 0.0);
+    for (var k = r.x + t; k < r.y; k += 256u) {
+        let i = members[k];
+        s += vec4f(pred[i], rest[i]);
+    }
+    sums[t] = s;
+    total(t);
+    let c = sums[0].xy / count;
+    let rc = sums[0].zw / count;
+    workgroupBarrier();
+    s = vec4f(0.0, 0.0, 0.0, 0.0);
+    for (var k = r.x + t; k < r.y; k += 256u) {
+        let i = members[k];
+        let p = pred[i] - c;
+        let q = rest[i] - rc;
+        s += vec4f(p.x * q.x, p.x * q.y, p.y * q.x, p.y * q.y);
+    }
+    sums[t] = s;
+    total(t);
+    let a = sums[0];
+    let angle = atan2(a.z - a.y, a.x + a.w);
+    let cs = cos(angle);
+    let sn = sin(angle);
+    for (var k = r.x + t; k < r.y; k += 256u) {
+        let i = members[k];
+        let m = mats[mat[i] & 255u];
+        let d = pred[i] - (c + turn(rest[i] - rc, cs, sn));
+        // (The dent shows from the next pass on: pulled now by all of `d`, the piece's bits'
+        // pulls still add up to nothing.)
+        if (take) {
+            let y = m.give * METAL_YIELD * DIAMETER * pvisc[i];
+            let dl = length(d);
+            if (dl > y) {
+                rest[i] += turn(d * ((1.0 - y / dl) * METAL_FLOW), cs, -sn);
+            }
+        }
+        pred[i] -= d * min(METAL_HOLD * m.link_k * pvisc[i], 1.0);
+    }
+}
+
+@compute @workgroup_size(256)
+fn metal_shape(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+    fit_metal(wg.x, t, false);
+}
+
+@compute @workgroup_size(256)
+fn metal_shape_take(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+    fit_metal(wg.x, t, true);
+}
+
+// A bit's cluster: its middle now (`c`) and in the rest shape (`rc`, from the bit), and its turn.
+@compute @workgroup_size(256)
+fn metal_fit(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if (i >= P.n) {
+        return;
+    }
+    let s0 = moff[i];
+    let s1 = moff[i + 1u];
+    if (s0 == s1) {
+        return;
+    }
+    let count = f32(s1 - s0 + 1u);
+    var c = pred[i];
+    var rc = vec2f(0.0, 0.0);
+    for (var k = s0; k < s1; k++) {
+        let j = ment[k];
+        c += pred[j];
+        rc += rest[j] - rest[i];
+    }
+    c /= count;
+    rc /= count;
+    var p = pred[i] - c;
+    var q = -rc;
+    var a = vec4f(p.x * q.x, p.x * q.y, p.y * q.x, p.y * q.y);
+    for (var k = s0; k < s1; k++) {
+        let j = ment[k];
+        p = pred[j] - c;
+        q = rest[j] - rest[i] - rc;
+        a += vec4f(p.x * q.x, p.x * q.y, p.y * q.x, p.y * q.y);
+    }
+    let angle = atan2(a.z - a.y, a.x + a.w);
+    mfit[2u * i] = vec4f(c, rc);
+    mfit[2u * i + 1u] = vec4f(cos(angle), sin(angle), 0.0, 0.0);
+}
+
+@compute @workgroup_size(256)
+fn metal_goal(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if (i >= P.n) {
+        return;
+    }
+    let s0 = moff[i];
+    let s1 = moff[i + 1u];
+    if (s0 == s1) {
+        return;
+    }
+    // Where each cluster it is in (its own too, where it sits at 0) would put it, each
+    // weighted by one over the cluster's size: each cluster's pulls then add up to nothing, so
+    // a piece isn't shoved along by its own shape (taking each bit's plain average, edge bits
+    // in fewer clusters than the rest, slid a dented piece steadily sideways).
+    let p = pred[i];
+    var f = mfit[2u * i];
+    var r = mfit[2u * i + 1u];
+    var shift = (f.xy + turn(-f.zw, r.x, r.y) - p) / f32(s1 - s0 + 1u);
+    for (var k = s0; k < s1; k++) {
+        let j = ment[k];
+        f = mfit[2u * j];
+        r = mfit[2u * j + 1u];
+        shift += (f.xy + turn(rest[i] - rest[j] - f.zw, r.x, r.y) - p) / f32(moff[j + 1u] - moff[j] + 1u);
+    }
+    let m = mats[mat[i] & 255u];
+    pred[i] += shift * min(METAL_PULL * m.link_k * pvisc[i], 1.0);
 }

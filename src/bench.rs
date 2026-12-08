@@ -74,6 +74,93 @@ pub fn gpu_check(args: &[String]) {
     match what {
         "sand" => w.fill_rect(Vec2::new(ww * 0.5 - 25.0, wh - 50.0), Vec2::new(ww * 0.5 + 25.0, wh), Sand),
         "steeldrop" => w.fill_rect(Vec2::new(ww * 0.5 - 40.0, 20.0), Vec2::new(ww * 0.5 + 40.0, 45.0), Steel),
+        "steelhigh" => w.fill_rect(Vec2::new(ww * 0.5 - 20.0, 10.0), Vec2::new(ww * 0.5 + 20.0, 40.0), Steel),
+        "steelbeam" | "steelhit" => {
+            // A steel beam across two stone blocks (it should sag a little and hold); with a
+            // stone block dropped on its middle (`steelhit`: it should bend, and stay bent).
+            w.fill_rect(Vec2::new(ww * 0.5 - 90.0, wh - 30.0), Vec2::new(ww * 0.5 - 70.0, wh), Stone);
+            w.fill_rect(Vec2::new(ww * 0.5 + 70.0, wh - 30.0), Vec2::new(ww * 0.5 + 90.0, wh), Stone);
+            w.fill_rect(Vec2::new(ww * 0.5 - 88.0, wh - 37.5), Vec2::new(ww * 0.5 + 88.0, wh - 30.5), Steel);
+            if what == "steelhit" {
+                w.fill_rect(Vec2::new(ww * 0.5 - 12.0, 10.0), Vec2::new(ww * 0.5 + 12.0, 34.0), Stone);
+            }
+        }
+        "steelcrush" => {
+            // Two steel beams stacked on the floor and a big stone block dropped on them: they
+            // should squash flat and spread, not burst into powder.
+            w.fill_rect(Vec2::new(ww * 0.5 - 40.0, wh - 6.0), Vec2::new(ww * 0.5 + 40.0, wh), Steel);
+            w.fill_rect(Vec2::new(ww * 0.5 - 40.0, wh - 13.0), Vec2::new(ww * 0.5 + 40.0, wh - 7.0), Steel);
+            w.fill_rect(Vec2::new(ww * 0.5 - 35.0, 10.0), Vec2::new(ww * 0.5 + 35.0, 70.0), Stone);
+        }
+        "steelpull" => {
+            // A steel bar whose two halves are flung apart (`PULL` u/s each): it should stretch,
+            // neck and tear, with jagged ends.
+            w.fill_rect(Vec2::new(ww * 0.5 - 40.0, wh - 60.0), Vec2::new(ww * 0.5 + 40.0, wh - 54.0), Steel);
+            let pull: f32 = std::env::var("PULL").ok().and_then(|v| v.parse().ok()).unwrap_or(60.0);
+            for i in 0..w.len() {
+                let x = (w.pos[i].x - ww * 0.5) / 40.0;
+                w.vel[i] = Vec2::new(pull * x, -40.0);
+            }
+        }
+        "steelblast" => {
+            // A steel plate on two stone blocks with a TNT charge under its middle (lit at frame
+            // 20): it should bulge up, and tear open if the blast is big enough (`TNT` wide).
+            let tnt: f32 = std::env::var("TNT").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+            w.fill_rect(Vec2::new(ww * 0.5 - 60.0, wh - 20.0), Vec2::new(ww * 0.5 - 45.0, wh), Stone);
+            w.fill_rect(Vec2::new(ww * 0.5 + 45.0, wh - 20.0), Vec2::new(ww * 0.5 + 60.0, wh), Stone);
+            w.fill_rect(Vec2::new(ww * 0.5 - 58.0, wh - 24.5), Vec2::new(ww * 0.5 + 58.0, wh - 20.5), Steel);
+            w.fill_rect(Vec2::new(ww * 0.5 - tnt * 0.5, wh - 20.0), Vec2::new(ww * 0.5 + tnt * 0.5, wh - 20.0 + tnt), Tnt);
+        }
+        "metals" => {
+            // Iron, copper, tin and bronze blocks dropped side by side: each should dent its own
+            // amount (tin and copper most).
+            for (k, m) in [Iron, Copper, Tin, Bronze].into_iter().enumerate() {
+                let x = ww * (0.2 + 0.2 * k as f32);
+                w.fill_rect(Vec2::new(x - 12.0, 20.0), Vec2::new(x + 12.0, 44.0), m);
+            }
+        }
+        "alloy" => {
+            // Molten copper poured on molten tin (they should make bronze), and molten iron on
+            // coal (steel), in stone troughs; then left to set.
+            w.fill_rect(Vec2::new(ww * 0.1, wh - 10.0), Vec2::new(ww * 0.9, wh), Stone);
+            w.fill_rect(Vec2::new(ww * 0.48, wh - 40.0), Vec2::new(ww * 0.52, wh - 10.0), Stone);
+            w.fill_rect(Vec2::new(ww * 0.2, wh - 16.0), Vec2::new(ww * 0.4, wh - 10.0), MoltenTin);
+            w.fill_rect(Vec2::new(ww * 0.25, wh - 40.0), Vec2::new(ww * 0.35, wh - 25.0), MoltenCopper);
+            w.fill_rect(Vec2::new(ww * 0.6, wh - 14.0), Vec2::new(ww * 0.8, wh - 10.0), Coal);
+            w.fill_rect(Vec2::new(ww * 0.62, wh - 40.0), Vec2::new(ww * 0.78, wh - 25.0), MoltenIron);
+        }
+        "rust" => {
+            // An iron bar half in water: the wet half should rust (`RUST_SECONDS` 30: run it
+            // long), the dry half stay iron.
+            w.fill_rect(Vec2::new(ww * 0.5, wh - 30.0), Vec2::new(ww * 0.9, wh), Water);
+            w.fill_rect(Vec2::new(ww * 0.2, wh - 4.0), Vec2::new(ww * 0.8, wh), Iron);
+        }
+        "cast" => {
+            // Molten steel poured into a stone mould: it should set into one solid steel bar.
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 20.0), Vec2::new(ww * 0.7, wh), Stone);
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 40.0), Vec2::new(ww * 0.33, wh - 20.0), Stone);
+            w.fill_rect(Vec2::new(ww * 0.67, wh - 40.0), Vec2::new(ww * 0.7, wh - 20.0), Stone);
+            w.fill_rect(Vec2::new(ww * 0.36, wh - 60.0), Vec2::new(ww * 0.64, wh - 52.0), MoltenSteel);
+        }
+        "metalboil" => {
+            // A pool of molten copper on a stone slab, heated past boiling: its vapour should
+            // rise off, cool and rain back as copper.
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 10.0), Vec2::new(ww * 0.7, wh), Stone);
+            w.fill_rect(Vec2::new(ww * 0.4, wh - 16.0), Vec2::new(ww * 0.6, wh - 10.0), MoltenCopper);
+            for i in 0..w.len() {
+                if w.mat[i] == MoltenCopper {
+                    w.temp[i] = 3200.0;
+                }
+            }
+        }
+        "steelweld" => {
+            // Two steel blocks thrown hard at each other through the air: they should weld.
+            w.fill_rect(Vec2::new(ww * 0.5 - 50.0, wh - 100.0), Vec2::new(ww * 0.5 - 20.0, wh - 80.0), Steel);
+            w.fill_rect(Vec2::new(ww * 0.5 + 20.0, wh - 100.0), Vec2::new(ww * 0.5 + 50.0, wh - 80.0), Steel);
+            for i in 0..w.len() {
+                w.vel[i].x = if w.pos[i].x < ww * 0.5 { 120.0 } else { -120.0 };
+            }
+        }
         "steel" => w.fill_rect(Vec2::new(ww * 0.5 - 15.0, wh - 60.0), Vec2::new(ww * 0.5 + 15.0, wh - 30.0), Steel),
         "discs" => {
             // A stone disc resting on the floor, another dropped onto it.
@@ -153,6 +240,240 @@ pub fn gpu_check(args: &[String]) {
         }
         "lavacool" => {
             w.fill_rect(Vec2::new(ww * 0.4, wh - 20.0), Vec2::new(ww * 0.6, wh), Lava);
+        }
+        "brickwall" => {
+            // A brick wall (laid with mortar) and a stone ball thrown at it: it should break
+            // along the joints into whole bricks.
+            use crate::brush::{Area, Shape};
+            w.fill_rect(Vec2::new(200.0, wh - 90.0), Vec2::new(220.0, wh), Brick);
+            ball_from = w.len();
+            w.spawn_in(&Area::Brush { c: Vec2::new(120.0, wh - 60.0), r: 15.0, shape: Shape::Circle }, Stone);
+            for i in ball_from..w.len() {
+                w.vel[i] = Vec2::new(250.0, -40.0);
+            }
+        }
+        "co2pool" => {
+            // A cloud of carbon dioxide up in the air: it should sink and pool on the floor.
+            w.fill_rect(Vec2::new(ww * 0.4, 30.0), Vec2::new(ww * 0.6, 60.0), CarbonDioxide);
+        }
+        "hydrogen" => {
+            // A cloud of hydrogen near the floor: it should rise fast; lit (frame 60), burn into
+            // steam all at once.
+            w.fill_rect(Vec2::new(ww * 0.4, wh - 40.0), Vec2::new(ww * 0.6, wh - 10.0), Hydrogen);
+        }
+        "oxyfire" | "co2fire" => {
+            // A block of wood lit at a corner (frame 20); with oxygen round it, it should burn
+            // much faster than "woodfire"; with carbon dioxide poured over it (frame 150), go out.
+            w.fill_rect(Vec2::new(ww * 0.4, wh - 20.0), Vec2::new(ww * 0.6, wh), Wood);
+            if what == "oxyfire" {
+                w.fill_rect(Vec2::new(ww * 0.35, wh - 40.0), Vec2::new(ww * 0.65, wh - 21.0), Oxygen);
+            }
+        }
+        "dryice" => {
+            // A block of dry ice on the floor: it should turn to carbon dioxide that spreads
+            // along the floor.
+            w.fill_rect(Vec2::new(ww * 0.45, wh - 16.0), Vec2::new(ww * 0.55, wh), DryIce);
+        }
+        "cryo" => {
+            // Pools of liquid oxygen and liquid hydrogen, and blocks of solid oxygen and
+            // hydrogen: they should melt and boil away into the air.
+            w.fill_rect(Vec2::new(ww * 0.1, wh - 6.0), Vec2::new(ww * 0.3, wh), LiquidOxygen);
+            w.fill_rect(Vec2::new(ww * 0.35, wh - 6.0), Vec2::new(ww * 0.55, wh), LiquidHydrogen);
+            w.fill_rect(Vec2::new(ww * 0.6, wh - 10.0), Vec2::new(ww * 0.7, wh), SolidOxygen);
+            w.fill_rect(Vec2::new(ww * 0.8, wh - 10.0), Vec2::new(ww * 0.9, wh), SolidHydrogen);
+        }
+        "woodfire" | "coalfire" => {
+            // A block of wood (or coal) lit at one corner (frame 20): it should catch, burn
+            // from its surface inwards, and leave a little ash.
+            let m = if what == "woodfire" { Wood } else { Coal };
+            w.fill_rect(Vec2::new(ww * 0.4, wh - 20.0), Vec2::new(ww * 0.6, wh), m);
+        }
+        "oilfire" => {
+            // An oil slick on water, lit at one end (frame 20): the flames should run across it.
+            w.fill_rect(Vec2::new(0.0, wh - 30.0), Vec2::new(ww, wh), Water);
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 36.0), Vec2::new(ww * 0.7, wh - 31.0), Oil);
+        }
+        "powder" => {
+            // A gunpowder trail with a sand heap on its far end, lit at the near end (frame
+            // 20): it should fizz along and throw the sand.
+            use crate::brush::{Area, Shape};
+            w.fill_rect(Vec2::new(ww * 0.2, wh - 3.0), Vec2::new(ww * 0.8, wh), Gunpowder);
+            w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.75, wh), r: 14.0, shape: Shape::Circle }, Sand);
+        }
+        "powderpile" => {
+            // A ball of gunpowder buried in a sand heap, lit in its middle (frame 20): it
+            // should throw the sand.
+            use crate::brush::{Area, Shape};
+            w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.5, wh), r: 24.0, shape: Shape::Circle }, Sand);
+            let sand: Vec<usize> = (0..w.len()).filter(|&i| w.pos[i].distance(Vec2::new(ww * 0.5, wh - 8.0)) < 6.0).collect();
+            for i in sand {
+                w.mat[i] = Gunpowder;
+            }
+        }
+        "tnt" => {
+            // Two TNT charges on a stone floor, a sand heap between: one lit (frame 20), the
+            // other should be set off by its blast, the floor crack and the sand fly.
+            use crate::brush::{Area, Shape};
+            w.fill_rect(Vec2::new(ww * 0.1, wh - 16.0), Vec2::new(ww * 0.9, wh), Stone);
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 26.0), Vec2::new(ww * 0.3 + 10.0, wh - 16.0), Tnt);
+            w.fill_rect(Vec2::new(ww * 0.6, wh - 26.0), Vec2::new(ww * 0.6 + 10.0, wh - 16.0), Tnt);
+            w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.45, wh - 16.0), r: 12.0, shape: Shape::Circle }, Sand);
+        }
+        "coalsmash" => {
+            // A coal ball dropped hard on stone: it should break into lumps and coal dust.
+            use crate::brush::{Area, Shape};
+            w.fill_rect(Vec2::new(ww * 0.2, wh - 16.0), Vec2::new(ww * 0.8, wh), Stone);
+            ball_from = w.len();
+            w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.5, 40.0), r: 15.0, shape: Shape::Circle }, Coal);
+            for i in ball_from..w.len() {
+                w.vel[i] = Vec2::new(0.0, 250.0);
+            }
+        }
+        "rope" => {
+            // A rope tied to a wall post, laid out sideways: it should swing down and hang.
+            w.fill_rect(Vec2::new(ww * 0.3 - 4.0, 20.0), Vec2::new(ww * 0.3, 28.0), Wall);
+            w.fill_rect(Vec2::new(ww * 0.3 + 0.5, 23.5), Vec2::new(ww * 0.3 + 60.0, 24.5), String);
+        }
+        "ropeweight" => {
+            // A rope hanging from a wall post with a stone block tied on its end: it should
+            // hold the block up (and swing it, pushed sideways at frame 60).
+            w.fill_rect(Vec2::new(ww * 0.5 - 4.0, 16.0), Vec2::new(ww * 0.5 + 4.0, 20.0), Wall);
+            // (One bit wide: a rope two wide ties into a zigzag, its top bit tied twice over
+            // before the wall. The block first: a rope ties to what is there when it is made.)
+            w.fill_rect(Vec2::new(ww * 0.5 - 6.0, 60.5), Vec2::new(ww * 0.5 + 6.0, 72.0), Stone);
+            let first = w.len();
+            for k in 0..40 {
+                w.add(Vec2::new(ww * 0.5, 20.6 + k as f32), String, Vec2::ZERO);
+            }
+            w.link_new(first);
+        }
+        "cloth" => {
+            // A sheet of fabric dropped onto a stone block: it should drape over it.
+            w.fill_rect(Vec2::new(ww * 0.5 - 10.0, wh - 30.0), Vec2::new(ww * 0.5 + 10.0, wh), Stone);
+            let thick = std::env::var("CLOTH_THICK").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(2.0);
+            w.fill_rect(Vec2::new(ww * 0.5 - 40.0, wh - 70.0), Vec2::new(ww * 0.5 + 40.0, wh - 70.0 + thick), Fabric);
+        }
+        "rubberball" => {
+            // A rubber ball dropped onto a stone floor: it should squash and bounce.
+            use crate::brush::{Area, Shape};
+            w.fill_rect(Vec2::new(ww * 0.2, wh - 16.0), Vec2::new(ww * 0.8, wh), Stone);
+            ball_from = w.len();
+            w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.5, 60.0), r: 10.0, shape: Shape::Circle }, Rubber);
+        }
+        "circuit" | "lonewire" | "fuse" => {
+            // A battery on a stone slab with a steel wire arched over it from one end to the
+            // other: current should run round and heat the wire ("circuit"); with the wire only
+            // touching one end, it should be live but stay cool ("lonewire"); with gunpowder on
+            // the wire, the hot wire should light it ("fuse").
+            w.fill_rect(Vec2::new(ww * 0.2, wh - 10.0), Vec2::new(ww * 0.8, wh), Stone);
+            let (x0, x1, y) = (ww * 0.5 - 6.0, ww * 0.5 + 6.0, wh - 10.5);
+            w.fill_rect(Vec2::new(x0, y - 4.0), Vec2::new(x1, y), Battery);
+            // (Up from just past the right end, over, and down to just past the left end.)
+            let top = y - 10.0;
+            let mut pts = Vec::new();
+            let mut p = Vec2::new(x1 + 0.6, y - 0.5);
+            while p.y > top {
+                pts.push(p);
+                p.y -= 1.0;
+            }
+            while p.x > x0 - 0.6 {
+                pts.push(p);
+                p.x -= 1.0;
+            }
+            while p.y <= y - 0.5 {
+                pts.push(p);
+                p.y += 1.0;
+            }
+            if what == "lonewire" {
+                // (Instead, a wire lying on the slab from the right end only.)
+                pts = (0..30).map(|k| Vec2::new(x1 + 0.6 + k as f32, y - 0.5)).collect();
+            }
+            let first = w.len();
+            for q in pts {
+                w.add(q, Steel, Vec2::ZERO);
+            }
+            w.link_new(first);
+            if what == "fuse" {
+                w.fill_rect(Vec2::new(ww * 0.5 - 3.0, top - 3.0), Vec2::new(ww * 0.5 + 3.0, top - 1.0), Gunpowder);
+            }
+        }
+        "electrolysis" => {
+            // A battery standing in a pool of water: the water should carry current and fizz
+            // into hydrogen and oxygen.
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 20.0), Vec2::new(ww * 0.7, wh), Water);
+            w.fill_rect(Vec2::new(ww * 0.5 - 2.0, wh - 30.0), Vec2::new(ww * 0.5 + 2.0, wh - 8.0), Battery);
+        }
+        "lightning" => {
+            // A thin steel pole on a stone block, struck by lightning (frame 30): the current
+            // should rush down it to the ground and heat it.
+            w.fill_rect(Vec2::new(ww * 0.4, wh - 10.0), Vec2::new(ww * 0.6, wh), Stone);
+            w.fill_rect(Vec2::new(ww * 0.5 - 1.0, wh - 50.0), Vec2::new(ww * 0.5 + 1.0, wh - 10.5), Steel);
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 6.0), Vec2::new(ww * 0.4, wh), Water);
+        }
+        "laserwood" => {
+            // A laser on a wall shining straight at a wood block: it should burn into it.
+            w.fill_rect(Vec2::new(10.0, wh - 60.0), Vec2::new(14.0, wh), Wall);
+            w.paint_dir = Vec2::X;
+            let first = w.len();
+            w.fill_rect(Vec2::new(14.5, wh - 52.0), Vec2::new(18.0, wh - 50.0), Laser);
+            w.aim_lasers(first);
+            w.fill_rect(Vec2::new(ww * 0.5, wh - 80.0), Vec2::new(ww * 0.6, wh), Wood);
+        }
+        "laser" => {
+            // A laser on a wall shining right through a glass prism onto a wood block: the beam
+            // should fan into colours in the glass, and the wood heat up where it lands.
+            w.fill_rect(Vec2::new(10.0, wh - 60.0), Vec2::new(14.0, wh), Wall);
+            w.paint_dir = Vec2::X;
+            let first = w.len();
+            w.fill_rect(Vec2::new(14.5, wh - 52.0), Vec2::new(18.0, wh - 50.0), Laser);
+            w.aim_lasers(first);
+            // (A prism: a triangle of glass, point up, on a stone base.)
+            w.fill_rect(Vec2::new(ww * 0.35, wh - 10.0), Vec2::new(ww * 0.65, wh), Stone);
+            for k in 0..60 {
+                let row = wh - 11.0 - k as f32 * 0.866;
+                let half = 30.0 - k as f32 * 0.5;
+                if half <= 0.5 {
+                    break;
+                }
+                w.fill_rect(Vec2::new(ww * 0.5 - half, row - 0.4), Vec2::new(ww * 0.5 + half, row + 0.4), Glass);
+            }
+            // (Where the colours come down, past the prism.)
+            w.fill_rect(Vec2::new(ww * 0.68, wh - 24.0), Vec2::new(ww * 0.76, wh), Wood);
+        }
+        "goo" => {
+            // A lump of melted rubber on a stone floor: it should slump and spread slowly in one
+            // sticky mass, and set into rubber as it cools.
+            w.fill_rect(Vec2::new(ww * 0.2, wh - 10.0), Vec2::new(ww * 0.8, wh), Stone);
+            w.fill_rect(Vec2::new(ww * 0.45, wh - 40.0), Vec2::new(ww * 0.55, wh - 11.0), MoltenRubber);
+        }
+        "rubberhot" => {
+            // A rubber block on a lava pool: it should soften, slump into melted rubber, and
+            // (taken off the heat) set again.
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 10.0), Vec2::new(ww * 0.7, wh), Lava);
+            w.fill_rect(Vec2::new(ww * 0.45, wh - 30.0), Vec2::new(ww * 0.55, wh - 11.0), Rubber);
+        }
+        "oilwater" => {
+            // Oil poured onto water: it should float in a layer on top.
+            w.fill_rect(Vec2::new(0.0, wh - 40.0), Vec2::new(ww, wh), Water);
+            w.fill_rect(Vec2::new(ww * 0.4, wh - 90.0), Vec2::new(ww * 0.6, wh - 60.0), Oil);
+        }
+        "waxlava" => {
+            // Wax and ceramic blocks by lava: the wax should melt (and boil off, the vapour
+            // condensing back), the ceramic stay.
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 14.0), Vec2::new(ww * 0.7, wh), Lava);
+            w.fill_rect(Vec2::new(ww * 0.35, wh - 30.0), Vec2::new(ww * 0.45, wh - 15.0), Wax);
+            w.fill_rect(Vec2::new(ww * 0.55, wh - 30.0), Vec2::new(ww * 0.65, wh - 15.0), Ceramic);
+        }
+        "frozenoil" => {
+            // A block of frozen oil in room air: it should warm, melt and spread out as oil.
+            w.fill_rect(Vec2::new(ww * 0.45, wh - 20.0), Vec2::new(ww * 0.55, wh), FrozenOil);
+        }
+        "clonevoid" => {
+            // A water clone above a void: water should pour out and be eaten.
+            w.makes = crate::machines::bit(Water);
+            w.eats = crate::machines::ALL;
+            w.fill_rect(Vec2::new(ww * 0.5 - 3.0, 30.0), Vec2::new(ww * 0.5 + 3.0, 36.0), Clone);
+            w.fill_rect(Vec2::new(ww * 0.4, wh - 4.0), Vec2::new(ww * 0.6, wh), Void);
         }
         "calmpool" => {
             // A still pool and a sand pile in still air: nothing should stir.
@@ -290,6 +611,154 @@ pub fn gpu_check(args: &[String]) {
         w.params.liquid_separation_speed = v;
     }
     for f in 10..frames {
+        if f == 90 && what == "rope" && std::env::var("ROPE_FIRE").is_ok() {
+            // Set the rope's middle alight.
+            let mid = (0..w.len()).filter(|&i| w.mat[i] == String).nth(30);
+            if let Some(i) = mid {
+                w.temp[i] = 600.0;
+            }
+        }
+        if (f == 20 && matches!(what, "woodfire" | "coalfire" | "oilfire" | "powder" | "powderpile" | "tnt" | "steelblast" | "oxyfire" | "co2fire")) || (f == 30 && what == "hydrogen") {
+            // Light it: the fuel near the spot, past its lighting point.
+            let at = match what {
+                "oilfire" => Vec2::new(ww * 0.3, wh - 34.0),
+                "powder" => Vec2::new(ww * 0.2, wh - 2.0),
+                "tnt" => Vec2::new(ww * 0.3, wh - 21.0),
+                "steelblast" => Vec2::new(ww * 0.5, wh - 4.0),
+                "powderpile" => Vec2::new(ww * 0.5, wh - 8.0),
+                "hydrogen" => Vec2::new(ww * 0.5, wh - 30.0),
+                _ => Vec2::new(ww * 0.4, wh - 20.0),
+            };
+            for i in 0..w.len() {
+                if let Some(b) = w.mat[i].props().burn {
+                    if w.pos[i].distance(at) < 4.0 {
+                        w.temp[i] = w.temp[i].max(b.ignite + 300.0);
+                    }
+                }
+            }
+            // (Hydrogen is in the air, not particles: a spark of fire there.)
+            if what == "hydrogen" {
+                w.add(at, Fire, Vec2::ZERO);
+                let i = w.len() - 1;
+                w.temp[i] = 1500.0;
+            }
+        }
+        if let Some((px, py)) = std::env::var("PEAK_NEAR").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.parse::<f32>().unwrap_or(0.0), b.parse::<f32>().unwrap_or(0.0)))) {
+            // The highest pressure within 8 cells of (x, y), each frame.
+            let g = &w.gas;
+            let mut peak = 0.0f32;
+            for k in 0..g.len() {
+                if g.centre(k).distance(Vec2::new(px, py)) < 8.0 {
+                    peak = peak.max(g.b[k][3]);
+                }
+            }
+            let shove = (0..w.len()).map(|i| w.air_push(i, 1.0 / 60.0).length()).fold(0.0f32, f32::max);
+            let fastest = (0..w.len()).filter(|&i| w.mat[i] == Sand).map(|i| w.vel[i].length()).fold(0.0f32, f32::max);
+            let felt = (0..w.gas.len()).map(|k| w.gas.felt[k]).fold(0.0f32, f32::max);
+            let near: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == Sand && w.pos[i].distance(Vec2::new(px, py)) < 12.0).collect();
+            let mean = near.iter().map(|&i| w.vel[i].length()).sum::<f32>() / near.len().max(1) as f32;
+            let up = near.iter().map(|&i| -w.vel[i].y).sum::<f32>() / near.len().max(1) as f32;
+            let settled = (0..w.len()).filter(|&i| w.mat[i] == Sand && w.still[i] > 0).count();
+            println!("peak f{f}: {peak:.0}  felt {felt:.0}  strongest push {shove:.0}  fastest sand {fastest:.0}  near: {} mean speed {mean:.0} up {up:.0}  settling sand {settled}", near.len());
+        }
+        if std::env::var("FUEL_ROW").is_ok() && f % 60 == 0 {
+            // The fuel's temperature along its top (every 4 units), and whether the air above
+            // each is open and on fire.
+            let top = (0..w.len()).filter(|&i| w.mat[i].props().burn.is_some()).map(|i| w.pos[i].y).fold(f32::MAX, f32::min);
+            let mut row = Vec::new();
+            for x in (0..(ww as usize)).step_by(4) {
+                let near: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i].props().burn.is_some() && w.pos[i].y < top + 2.5 && (w.pos[i].x - x as f32).abs() < 2.0).collect();
+                if near.is_empty() {
+                    continue;
+                }
+                let t = near.iter().map(|&i| w.temp[i]).sum::<f32>() / near.len() as f32;
+                let k = w.gas.cell(Vec2::new(x as f32 + 0.5, top - 1.5)).unwrap_or(0);
+                row.push(format!("{x}:{t:.0}{}{:.1}", if w.gas.solid[k][0] > 0.5 { "#" } else { "/" }, w.gas.a[k][2]));
+            }
+            println!("row f{f}: {}", row.join(" "));
+        }
+        if f == 30 && std::env::var("KICK_ALL").is_ok() {
+            for i in 0..w.len() {
+                if w.mat[i] == Sand {
+                    w.vel[i] = Vec2::new(0.0, -std::env::var("KICK_ALL").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(200.0));
+                }
+            }
+        }
+        if what == "ropeweight" && f == 60 {
+            for i in 0..w.len() {
+                if w.mat[i] == Stone {
+                    w.vel[i].x += 60.0;
+                }
+            }
+        }
+        if matches!(what, "rope" | "ropeweight" | "cloth" | "rubberball" | "rubberhot" | "goo") && f % if what == "rubberball" { 3 } else { 15 } == 0 {
+            // The links: how many are left, how stretched they are, and where each material is.
+            let (mut most, mut mean, mut nl) = (0.0f32, 0.0f32, 0usize);
+            for l in &w.links {
+                let r = w.pos[l.a as usize].distance(w.pos[l.b as usize]) / l.rest.max(1e-6);
+                most = most.max(r);
+                mean += r;
+                nl += 1;
+            }
+            let mut parts = Vec::new();
+            for m in [String, Fabric, Rubber, MoltenRubber, Stone] {
+                let these: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == m).collect();
+                if these.is_empty() || (m == Stone && what == "rubberball") {
+                    continue;
+                }
+                let (mut lo, mut hi, mut x0, mut x1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+                for &i in &these {
+                    lo = lo.min(w.pos[i].y);
+                    hi = hi.max(w.pos[i].y);
+                    x0 = x0.min(w.pos[i].x);
+                    x1 = x1.max(w.pos[i].x);
+                }
+                let t = these.iter().map(|&i| w.temp[i]).sum::<f32>() / these.len() as f32;
+                let v = these.iter().map(|&i| w.vel[i].length()).fold(0.0f32, f32::max);
+                parts.push(format!("{} {}: y {lo:.0}..{hi:.0} x {x0:.0}..{x1:.0} {t:.0}C fastest {v:.0}", m.name(), these.len()));
+            }
+            println!("f{f:4} links {nl} (of {links0}) stretch mean {:.3} most {most:.2} | {}", mean / nl.max(1) as f32, parts.join(" | "));
+        }
+        if what == "lightning" && f == 30 {
+            w.lightning(Vec2::new(ww * 0.5, wh - 50.0));
+        }
+        if matches!(what, "circuit" | "lonewire" | "fuse" | "electrolysis" | "lightning" | "laser" | "laserwood") && f % 15 == 0 {
+            // The electricity and light: conductors' heat, what carries current, arcs, beams.
+            let steel: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i].conducts() && w.mat[i] != Water).collect();
+            let hot = steel.iter().map(|&i| w.temp[i]).fold(0.0f32, f32::max);
+            let mean = steel.iter().map(|&i| w.temp[i]).sum::<f32>() / steel.len().max(1) as f32;
+            let volts: Vec<f32> = w.potential.values().copied().collect();
+            let (vlo, vhi) = (volts.iter().copied().fold(0.0f32, f32::min), volts.iter().copied().fold(0.0f32, f32::max));
+            let mut counts: Vec<(Material, usize)> = Vec::new();
+            for &m in &w.mat {
+                match counts.iter_mut().find(|c| c.0 == m) {
+                    Some(c) => c.1 += 1,
+                    None => counts.push((m, 1)),
+                }
+            }
+            let names: Vec<std::string::String> = counts.iter().map(|(m, c)| format!("{} {c}", m.name())).collect();
+            let (h2, o2): (f32, f32) = (w.gas.d.iter().map(|d| d[1]).sum(), w.gas.d.iter().map(|d| d[0]).sum());
+            let colours = {
+                let mut c: Vec<i32> = w.rays.iter().map(|r| (r.wave * 100.0) as i32).collect();
+                c.sort();
+                c.dedup();
+                c.len()
+            };
+            if std::env::var("RAYS").is_ok() {
+                for r in &w.rays {
+                    println!("    ray {:.1},{:.1} -> {:.1},{:.1} wave {:.2} power {:.2}", r.a.x, r.a.y, r.b.x, r.b.y, r.wave, r.power);
+                }
+            }
+            let wood_hot = (0..w.len()).filter(|&i| w.mat[i] == Wood).map(|i| w.temp[i]).fold(0.0f32, f32::max);
+            let burning = (0..w.len()).filter(|&i| w.mat[i].props().burn.is_some_and(|b| w.temp[i] >= b.ignite)).count();
+            println!(
+                "f{f:4} conductors hottest {hot:.0}C mean {mean:.0}C | glowing {} volts {vlo:.1}..{vhi:.1} arcs {} | rays {} colours {colours} wood hottest {wood_hot:.0}C burning {burning} | H2 {h2:.1} O2 {o2:.1} | {}",
+                w.current.len(), w.arcs.len(), w.rays.len(), names.join(", ")
+            );
+        }
+        if what == "co2fire" && f == 150 {
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 70.0), Vec2::new(ww * 0.7, wh - 25.0), CarbonDioxide);
+        }
         if what == "blast" && f == 30 {
             w.blast(Vec2::new(ww * 0.5 - 40.0, wh - 10.0), 10.0, 40000.0);
         }
@@ -337,7 +806,7 @@ pub fn gpu_check(args: &[String]) {
                 at(50.0, wh - 20.0), at(if what == "sealedboil" { ww * 0.5 } else { 230.0 }, wh - 30.0), w.count(Water), w.bonds.len()
             );
         }
-        if matches!(what, "boil" | "steamcloud" | "fire" | "lavacool" | "icemelt" | "iceair" | "plasmawater") && f % 15 == 0 {
+        if matches!(what, "boil" | "steamcloud" | "fire" | "lavacool" | "icemelt" | "iceair" | "plasmawater" | "oilwater" | "waxlava" | "frozenoil" | "clonevoid" | "brickwall" | "woodfire" | "coalfire" | "oilfire" | "powder" | "powderpile" | "tnt" | "coalsmash" | "co2pool" | "hydrogen" | "oxyfire" | "co2fire" | "dryice" | "cryo" | "rubberhot") && f % 15 == 0 {
             // What there is of each material, and in the air.
             let mut counts: Vec<(Material, usize)> = Vec::new();
             for &m in &w.mat {
@@ -367,9 +836,41 @@ pub fn gpu_check(args: &[String]) {
                 hottest = hottest.max(g.b[k][0]);
             }
             let hot = w.temp.iter().copied().fold(f32::MIN, f32::max);
+            let burning = (0..w.len()).filter(|&i| w.mat[i].props().burn.is_some_and(|b| w.temp[i] >= b.ignite)).count();
+            let peak = g.b.iter().map(|b| b[3]).fold(0.0f32, f32::max);
             let names: Vec<std::string::String> = counts.iter().map(|(m, c)| format!("{} {c}", m.name())).collect();
+            // Oxygen, hydrogen, carbon dioxide in the air: how much, and how high on average.
+            let (mut dsum, mut dh) = ([0.0f32; 3], [0.0f32; 3]);
+            for k in 0..g.len() {
+                let up = w.height - (k / g.nx) as f32 - 0.5;
+                for c in 0..3 {
+                    dsum[c] += g.d[k][c];
+                    dh[c] += g.d[k][c] * up;
+                }
+            }
+            // What the burning particles have in the open air beside them (oxygen, CO2).
+            let (mut fo, mut fc, mut fnum) = (0.0f32, 0.0f32, 0usize);
+            for i in 0..w.len() {
+                if !w.mat[i].props().burn.is_some_and(|b| w.temp[i] >= b.ignite) {
+                    continue;
+                }
+                let Some(k) = g.cell(w.pos[i]) else { continue };
+                for j in g.open_beside(k) {
+                    fo += g.d[j][0];
+                    fc += g.d[j][2];
+                    fnum += 1;
+                }
+            }
+            let gases = format!(
+                " | at the fire O2 {:.2} CO2 {:.2}",
+                fo / fnum.max(1) as f32,
+                fc / fnum.max(1) as f32
+            ) + &format!(
+                " | O2 {:.1} at {:.0}, H2 {:.1} at {:.0}, CO2 {:.1} at {:.0}",
+                dsum[0], dh[0] / dsum[0].max(1e-3), dsum[1], dh[1] / dsum[1].max(1e-3), dsum[2], dh[2] / dsum[2].max(1e-3)
+            );
             println!(
-                "frame {f:4}  {}  | air: steam {:.1} smoke {:.1} fire {:.1} plasma {:.1} rockvap {:.1} glassvap {:.1}, in filled cells {buried:.1}, steam's height {:.0}, plasma's top {plasma_top:.0}, fastest {fast:.0}/s, hottest {hottest:.0}C | hottest bit {hot:.0}C",
+                "frame {f:4}  {}  | air: steam {:.1} smoke {:.1} fire {:.1} plasma {:.1} rockvap {:.1} glassvap {:.1}, in filled cells {buried:.1}, steam's height {:.0}, plasma's top {plasma_top:.0}, fastest {fast:.0}/s, hottest {hottest:.0}C | hottest bit {hot:.0}C, burning {burning}, peak pressure {peak:.0}{gases}",
                 names.join(", "), air[0], air[1], air[2], air[3], air[4], air[5], steam_h / air[0].max(1e-3)
             );
         }
@@ -567,6 +1068,29 @@ pub fn gpu_check(args: &[String]) {
     if bonds0 > 0 {
         println!("    bonds {bonds0} -> {}", w.bonds.len());
     }
+    // Metals: how many of each.
+    if matches!(what, "metals" | "alloy" | "rust" | "cast" | "metalboil") {
+        let vap: f32 = w.gas.e.iter().map(|e| e[2]).sum();
+        println!("    copper vapour in the air: {vap:.1}");
+        let mut counts = std::collections::BTreeMap::new();
+        for i in 0..w.len() {
+            if w.mat[i].props().link.is_some_and(|l| l.plastic.is_some()) || matches!(w.mat[i], MoltenIron | MoltenSteel | MoltenCopper | MoltenTin | MoltenBronze | Rust | Coal | CopperVapour) {
+                *counts.entry(format!("{:?}", w.mat[i])).or_insert(0) += 1;
+            }
+        }
+        let hot = (0..w.len()).filter(|&i| w.mat[i].props().link.is_some()).map(|i| w.temp[i]).fold(0.0f32, f32::max);
+        println!("    metals: {counts:?}; links {}; hottest solid metal {hot:.0}", w.links.len());
+        let pieces = w.metal_pieces();
+        let mut sizes: std::collections::HashMap<u32, usize> = Default::default();
+        for i in 0..w.len() {
+            if w.mat[i].props().link.is_some_and(|l| l.plastic.is_some()) {
+                *sizes.entry(pieces[i]).or_insert(0) += 1;
+            }
+        }
+        let mut sizes: Vec<usize> = sizes.into_values().collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        println!("    metal pieces: {} (biggest {:?})", sizes.len(), &sizes[..sizes.len().min(6)]);
+    }
     // Metal: where it ended up, its shape, how fast it's still moving, links torn.
     let steel: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == Steel).collect();
     if !steel.is_empty() {
@@ -580,6 +1104,9 @@ pub fn gpu_check(args: &[String]) {
         let spread = near.iter().sum::<f32>() / near.len().max(1) as f32;
         let loose = near.iter().filter(|&&d| d > 1.15).count();
         println!("    steel neighbours: mean {spread:.3} apart, {loose} of {} over 1.15", near.len());
+        // How far the middle of its underside sits below its ends' (a beam's sag).
+        let low = |x: f32| steel.iter().filter(|&&i| (w.pos[i].x - x).abs() < 4.0).map(|&i| w.pos[i].y).fold(0.0f32, f32::max);
+        println!("    steel sag: middle {:.1} below the ends", low(mx) - 0.5 * (low(x0 + 4.0) + low(x1 - 4.0)));
         println!("    steel: centre x {mx:.1} (world middle {:.1}), mean velocity ({:.2}, {:.2}), {:.0} wide x {:.0} tall, links {links0} -> {}", ww * 0.5, mv.x, mv.y, x1 - x0, y1 - y0, w.links.len());
     }
     if !wave_lo.is_empty() {
@@ -1180,7 +1707,7 @@ pub fn write_png(w: &World, path: &Path, scale: usize) {
                     continue;
                 }
                 let k = cy * g.nx + cx;
-                let (a, b) = (g.a[k], g.b[k]);
+                let (a, b, d) = (g.a[k], g.b[k], g.d[k]);
                 let o = (y * iw + x) * 3;
                 let mut c = [img[o] as f32, img[o + 1] as f32, img[o + 2] as f32];
                 let mut over = |col: [f32; 3], amount: f32| {
@@ -1189,6 +1716,9 @@ pub fn write_png(w: &World, path: &Path, scale: usize) {
                         c[q] += (col[q] - c[q]) * t;
                     }
                 };
+                over([140.0, 190.0, 255.0], d[0] * 0.3);
+                over([240.0, 235.0, 255.0], d[1] * 0.2);
+                over([215.0, 220.0, 225.0], d[2] * 0.5);
                 over([60.0, 60.0, 64.0], a[1]);
                 over([230.0, 235.0, 240.0], a[0]);
                 over([255.0, 120.0, 30.0], b[1] + b[2]);

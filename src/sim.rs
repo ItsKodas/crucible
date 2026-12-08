@@ -1266,7 +1266,7 @@ pub struct Snapshot {
     links: Vec<crate::soft::Link>,
     ids: Vec<u32>,
     kits: std::collections::HashMap<u32, crate::machines::Setting>,
-    beams: std::collections::HashMap<u32, Vec2>,
+    pub(crate) beams: std::collections::HashMap<u32, Vec2>,
     pins: std::collections::HashMap<u32, Vec2>,
     torn: std::collections::HashSet<u32>,
     plasma_of: std::collections::HashMap<u32, Material>,
@@ -1672,6 +1672,12 @@ pub struct World {
     pub(crate) plasma_of: std::collections::HashMap<u32, Material>,
     /// Conductors carrying current, by particle id (see electric.rs).
     pub(crate) sparks: std::collections::HashMap<u32, crate::electric::Spark>,
+    /// The GPU engine's electricity (see power.rs): each charged conductor's voltage, and how
+    /// brightly each conductor carrying current glows this frame (0 to 1), by particle id.
+    pub(crate) potential: std::collections::HashMap<u32, f32>,
+    pub current: std::collections::HashMap<u32, f32>,
+    /// The GPU engine's laser beams this frame (see beam.rs), for drawing.
+    pub rays: Vec<crate::beam::Ray>,
     /// Arcs jumped this frame, and lightning bolts still showing (for drawing).
     pub arcs: Vec<crate::electric::Arc>,
     pub bolts: Vec<crate::electric::Bolt>,
@@ -1886,6 +1892,9 @@ impl World {
             torn: Default::default(),
             plasma_of: Default::default(),
             sparks: Default::default(),
+            potential: Default::default(),
+            current: Default::default(),
+            rays: Vec::new(),
             arcs: Vec::new(),
             bolts: Vec::new(),
             photons: Vec::new(),
@@ -1975,6 +1984,9 @@ impl World {
         self.links.clear();
         self.rebase.clear();
         self.sparks.clear();
+        self.potential.clear();
+        self.current.clear();
+        self.rays.clear();
         self.arcs.clear();
         self.bolts.clear();
         self.photons.clear();
@@ -2035,6 +2047,9 @@ impl World {
         self.plasma_of.clone_from(&s.plasma_of);
         self.wave = s.wave;
         self.sparks.clear();
+        self.potential.clear();
+        self.current.clear();
+        self.rays.clear();
         self.arcs.clear();
         self.bolts.clear();
         self.next_id = self.next_id.max(s.ids.iter().copied().max().map_or(0, |m| m + 1));
@@ -2299,6 +2314,25 @@ impl World {
         }
         if self.bonds.len() < bonds_before {
             self.keep_momentum(dt, raw, v0, &old, &old_bonds);
+            // Coal smashed: the crumbs knocked off a piece are coal dust.
+            let mut crumbs = false;
+            for i in 0..self.len() {
+                if self.mat[i] != Material::Coal || !self.bodies.is_loose(i, Material::Coal) {
+                    continue;
+                }
+                let was = match old.0.get(i) {
+                    Some(&b) if b != u32::MAX => { let (s, e) = old.1[b as usize]; e - s }
+                    _ => 0,
+                };
+                if was >= crate::rigid::MIN_SOLID {
+                    self.mat[i] = Material::CoalDust;
+                    crumbs = true;
+                }
+            }
+            if crumbs {
+                self.drop_stale_bonds();
+                self.bodies_dirty = true;
+            }
         }
         if trace {
             self.trace_frame += 1;
@@ -2385,6 +2419,10 @@ impl World {
     /// on the CPU (the air stands in for the CPU's cooling to the room).
     pub(crate) fn gpu_heat(&mut self, dt: f32) {
         self.gas_out(dt);
+        self.gpu_burn(dt);
+        // (Iron rusting in water, molten metals mixing into alloys.)
+        self.progress.resize(self.len(), 0.0);
+        self.react(dt);
         let ambient = self.params.ambient;
         if !self.temp.iter().any(|&t| (t - ambient).abs() > 0.5) {
             return;
@@ -2397,6 +2435,19 @@ impl World {
         self.conduct_heat(dt);
         self.params.air_cooling = air;
         self.change_phases();
+    }
+
+    /// After each GPU frame: clone and void blocks at work (heat or not).
+    pub(crate) fn gpu_machines(&mut self, dt: f32) {
+        self.clone_and_void(dt);
+        // Electricity and light.
+        self.ensure_grid();
+        if self.neighbor_count.len() != self.len() {
+            self.refresh_neighbors();
+        }
+        self.gpu_power(dt);
+        self.move_light(dt);
+        self.gpu_beams(dt);
     }
 
     /// The liquid's rest density and its constraint-gradient sum (see `lattice_density`).

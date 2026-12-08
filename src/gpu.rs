@@ -30,6 +30,26 @@ const CPU_SUBSTEPS: f32 = 12.0;
 /// a substep) so a stone dropped on stone lands dead instead of springing back up; 3 already
 /// bounces a big ball. `GPU_SOLID_SEP` to try other speeds.
 const SEPARATION_SHARE: f32 = 0.05;
+/// Rubber: how many of the link rounds a substep its links are solved in (fewer: softer and
+/// bouncier, a squash springs back over more substeps), and how fast its own links may fling
+/// it apart (units/s past how fast it was going that way: caps its bounce).
+const SPRING_ROUNDS: f32 = 10.0;
+const SPRING_SEP: f32 = 400.0;
+/// Metal: rounds of fitting its clusters each solver pass (more: stiffer, a long beam sags
+/// less), and how far (diameters) past its length a link's ends must be pulled apart for it to
+/// tear at once.
+const METAL_ROUNDS: u32 = 2;
+const METAL_GAP_WIDE: f32 = 1.5;
+/// Metal bits of one piece neighbours again (within 2 diameters) and this close (diameters) in
+/// its rest shape tie together; bits of two pieces this close (`WELD_REACH`) weld, if they
+/// slammed together faster than `WELD_SPEED` (units/s), or are both `FORGE` of the way to
+/// melting (white-hot).
+const JOIN_REACH: f32 = 1.5;
+const WELD_REACH: f32 = 1.1;
+const WELD_SPEED: f32 = 100.0;
+const FORGE: f32 = 0.75;
+/// Pieces bigger than this don't move when a link tied to them pulls (as in gpu.wgsl).
+const PIECE_MOVE_MAX: u32 = 256;
 /// How fast pushing water apart may launch it (units/s, past what it already had that way).
 /// The CPU allows 3, but here several passes a substep push it, and water landing on sand
 /// stayed restless (at 10 too, and it hardly helped waves once viscosity was down); much
@@ -56,7 +76,14 @@ pub fn active() -> bool {
 /// see gas.rs; the rest as particles).
 pub fn on_gpu(m: Material) -> bool {
     use Material::*;
-    matches!(m, Water | Ice | Steam | Sand | Glass | MoltenGlass | GlassVapour | Stone | Lava | RockVapour | Gravel | Steel | Fire | Smoke | Plasma | Wall | Pump | Vacuum)
+    matches!(m, Water | Ice | Steam | Sand | Glass | MoltenGlass | GlassVapour | Stone | Lava | RockVapour | Gravel | Steel | Fire | Smoke | Plasma | Wall | Pump | Vacuum
+        | Brick | Mortar | Ceramic | MoltenCeramic | CeramicVapour | Wax | MoltenWax | WaxVapour | Oil | FrozenOil | OilVapour | Clone | Void
+        | Wood | Coal | CoalDust | Ash | Gunpowder | Tnt
+        | Oxygen | LiquidOxygen | SolidOxygen | Hydrogen | LiquidHydrogen | SolidHydrogen | CarbonDioxide | DryIce
+        | String | Fabric | Rubber | MoltenRubber
+        | Battery | Lamp | Laser | Photon
+        | Iron | MoltenIron | MoltenSteel | Copper | MoltenCopper | Tin | MoltenTin | Bronze | MoltenBronze | Rust
+        | IronVapour | SteelVapour | CopperVapour | TinVapour | BronzeVapour)
 }
 
 /// The GPU engine is (or is about to be) running: the UI offers only what it can do.
@@ -111,7 +138,8 @@ struct Params {
     wave_from: f32,
     wave_to: f32,
     subs: u32,
-    _pad: [f32; 2],
+    sep_spring: f32,
+    metal_from: u32,
 }
 
 #[repr(C)]
@@ -127,7 +155,11 @@ struct Mat {
     link_k: f32,
     give: f32,
     sleep: f32,
-    _pad: [f32; 2],
+    /// Putty (melted rubber): the share of a link's stretch or squash it gives way to each
+    /// substep (see `Linkage::creep`).
+    creep: f32,
+    /// Springy links (rubber): solved in only this many of the link rounds a substep (0: all).
+    spring_rounds: f32,
 }
 
 #[repr(C)]
@@ -136,13 +168,24 @@ struct GLink {
     a: u32,
     b: u32,
     rest: f32,
-    made: f32,
+    /// How hard it pulls back (its stiffness, softened by heat); below zero: a rope's or
+    /// cloth's, which only pulls (slack, it doesn't push).
+    k: f32,
 }
 
-/// The particle buffers, for up to `cap` particles and `link_cap` links.
+/// Metal's clusters: where each bit's entries start (and the end), and the entries: the metal
+/// bits it is tied to.
+struct Clusters {
+    off: Vec<u32>,
+    ent: Vec<u32>,
+}
+
+/// The particle buffers, for up to `cap` particles, `link_cap` links and `ent_cap` metal
+/// cluster entries.
 struct Buffers {
     cap: usize,
     link_cap: usize,
+    ent_cap: usize,
     pos: wgpu::Buffer,
     vel: wgpu::Buffer,
     mat: wgpu::Buffer,
@@ -154,6 +197,8 @@ struct Buffers {
     ranges: wgpu::Buffer,
     rest: wgpu::Buffer,
     pvisc: wgpu::Buffer,
+    moff: wgpu::Buffer,
+    ment: wgpu::Buffer,
     read: wgpu::Buffer,
     group: wgpu::BindGroup,
 }
@@ -169,12 +214,10 @@ pub struct Gpu {
     items: wgpu::Buffer,
     grid: (u32, u32),
     bufs: Option<Buffers>,
-    /// Metal's link count and the particle count last frame: when either changes (a tear, a
-    /// join, metal painted or erased), metal pieces take their rest shape afresh from where
-    /// they are.
-    metal_seen: (usize, usize),
     /// The air.
     gas: GasGpu,
+    /// Which metal piece each metal bit (by id) was in last frame (see `place_metal`).
+    metal_last: std::collections::HashMap<u32, u32>,
 }
 
 impl Gpu {
@@ -250,24 +293,29 @@ impl Gpu {
         entries.push(entry(16, wgpu::BufferBindingType::Storage { read_only: false }));
         // (Each particle's viscosity this frame: lava's depends on its heat.)
         entries.push(entry(17, wgpu::BufferBindingType::Storage { read_only: true }));
+        // (Metal's clusters: where each bit's start, the entries (their shapes written back as
+        // metal dents), and each cluster's fit.)
+        entries.extend((18..=19).map(|b| entry(b, wgpu::BufferBindingType::Storage { read_only: true })));
+        entries.push(entry(20, wgpu::BufferBindingType::Storage { read_only: false }));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gpu"), source: wgpu::ShaderSource::Wgsl(include_str!("gpu.wgsl").into()) });
         if std::env::var("GPU_TIME").is_ok() { eprintln!("  module: {:.2} s", started.elapsed().as_secs_f32()); }
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], ..Default::default() });
+        let knobs = metal_knobs();
         // (Compiled side by side: one after another, the GPU's compiler took many seconds.)
-        let names = ["clear", "predict", "bin", "lambda", "solve", "apply", "finish", "viscosity", "commit", "touch", "touch_solids", "links_all", "shapes", "shapes_record", "rigid_vel"];
+        let names = ["clear", "predict", "bin", "lambda", "solve", "apply", "finish", "viscosity", "commit", "touch", "touch_solids", "links_all", "shapes", "shapes_record", "rigid_vel", "metal_fit", "metal_goal", "metal_shape", "metal_shape_take"];
         let passes: Vec<(&'static str, wgpu::ComputePipeline)> = std::thread::scope(|scope| {
             let jobs: Vec<_> = names
                 .into_iter()
                 .map(|name| {
-                    let (device, pl, module, cache) = (&device, &pl, &module, cache.as_ref());
+                    let (device, pl, module, cache, knobs) = (&device, &pl, &module, cache.as_ref(), &knobs);
                     scope.spawn(move || {
                         let p = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                             label: Some(name),
                             layout: Some(pl),
                             module,
                             entry_point: Some(name),
-                            compilation_options: Default::default(),
+                            compilation_options: wgpu::PipelineCompilationOptions { constants: knobs, ..Default::default() },
                             cache,
                         });
                         (name, p)
@@ -289,7 +337,7 @@ impl Gpu {
         }
         eprintln!("GPU engine ({:?}) ready in {:.2} s", info.backend, started.elapsed().as_secs_f32());
         let (cells, items) = (buffer(16, wgpu::BufferUsages::STORAGE), buffer(16, wgpu::BufferUsages::STORAGE));
-        let mut gpu = Self { device, queue, layout, passes, params, mats, cells, items, grid: (0, 0), bufs: None, metal_seen: (usize::MAX, 0), gas };
+        let mut gpu = Self { device, queue, layout, passes, params, mats, cells, items, grid: (0, 0), bufs: None, gas, metal_last: Default::default() };
         gpu.set_size(width, height);
         Some(gpu)
     }
@@ -310,13 +358,15 @@ impl Gpu {
         self.bufs = None;
     }
 
-    /// Room on the GPU for `n` particles and `nl` links (grown by half again when it runs out).
-    fn room(&mut self, n: usize, nl: usize) {
-        if self.bufs.as_ref().is_some_and(|b| b.cap >= n && b.link_cap >= nl) {
+    /// Room on the GPU for `n` particles, `nl` links and `ne` metal cluster entries (grown by
+    /// half again when it runs out).
+    fn room(&mut self, n: usize, nl: usize, ne: usize) {
+        if self.bufs.as_ref().is_some_and(|b| b.cap >= n && b.link_cap >= nl && b.ent_cap >= ne) {
             return;
         }
         let cap = (n + n / 2).max(4096).max(self.bufs.as_ref().map_or(0, |b| b.cap));
         let link_cap = (nl + nl / 2).max(1024).max(self.bufs.as_ref().map_or(0, |b| b.link_cap));
+        let ent_cap = (ne + ne / 2).max(4096).max(self.bufs.as_ref().map_or(0, |b| b.ent_cap));
         let d = &self.device;
         let mk = |size: usize, usage: wgpu::BufferUsages| d.create_buffer(&wgpu::BufferDescriptor { label: None, size: size as u64, usage, mapped_at_creation: false });
         let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
@@ -334,7 +384,11 @@ impl Gpu {
         let ranges = mk(cap * 8, rw);
         let rest = mk(cap * 8, rw);
         let pvisc = mk(cap * 4, rw);
-        // (Read back: positions and velocities, the links, settling counts and outside pushes.)
+        let moff = mk((cap + 1) * 4, rw);
+        let ment = mk(ent_cap * 4, rw);
+        let mfit = mk(cap * 32, rw);
+        // (Read back: positions and velocities, the links, settling counts, outside pushes and
+        // the rest shapes: metal's dents.)
         let read = mk(cap * (8 + 8 + 4 + 8 + 8) + link_cap * 16, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
@@ -361,9 +415,12 @@ impl Gpu {
                 e(15, &ranges),
                 e(16, &rest),
                 e(17, &pvisc),
+                e(18, &moff),
+                e(19, &ment),
+                e(20, &mfit),
             ],
         });
-        self.bufs = Some(Buffers { cap, link_cap, pos, vel, mat, links, push, adj, still, members, ranges, rest, pvisc, read, group });
+        self.bufs = Some(Buffers { cap, link_cap, ent_cap, pos, vel, mat, links, push, adj, still, members, ranges, rest, pvisc, moff, ment, read, group });
     }
 
     /// One frame of `dt` seconds: up to the GPU, the substeps, and back.
@@ -384,6 +441,7 @@ impl Gpu {
         let substeps = std::env::var("GPU_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(SUBSTEPS);
         let contact_passes = std::env::var("GPU_CONTACT").ok().and_then(|v| v.parse().ok()).unwrap_or(CONTACT_PASSES);
         let iterations = std::env::var("GPU_ITER").ok().and_then(|v| v.parse().ok()).unwrap_or(ITERATIONS);
+        let metal_rounds = std::env::var("METAL_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(METAL_ROUNDS);
         let h = dt / substeps as f32;
         // The wave paddle: where it is as the frame starts and where it will be as it ends.
         let (wave_from, wave_to) = match world.wave.as_mut() {
@@ -434,7 +492,8 @@ impl Gpu {
             wave_from,
             wave_to,
             subs: substeps,
-            _pad: [0.0; 2],
+            sep_spring: std::env::var("RUBBER_SEP").ok().and_then(|v| v.parse().ok()).unwrap_or(SPRING_SEP),
+            metal_from: 0,
         };
         // Viscosity is eased in per substep: the same blend over a frame as the CPU's.
         let mats: Vec<Mat> = Material::ALL
@@ -454,58 +513,48 @@ impl Gpu {
                 let (mu_s, mu_k) = if m.is_bondable() { pr.loose_mu } else { (pr.mu_static, pr.mu_kinetic) };
                 let c = (crate::sim::water_viscosity(m) * world.params.viscosity_scale * VISCOSITY_SHARE).clamp(0.0, 1.0);
                 let visc = 1.0 - (1.0 - c).powf(CPU_SUBSTEPS / substeps as f32);
-                let (link_k, give) = match pr.link {
-                    Some(l) => (l.stiffness, l.plastic.map_or(f32::INFINITY, |p| p.yield_strain)),
-                    None => (0.0, f32::INFINITY),
+                let spring_rounds = match pr.link {
+                    Some(l) if l.plastic.is_none() && l.weave == crate::soft::Weave::Solid => std::env::var("RUBBER_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(SPRING_ROUNDS),
+                    _ => 0.0,
                 };
-                Mat { inv_mass: pr.inv_mass, gravity_scale: pr.gravity_scale, mu_s, mu_k, kind, visc, tension: pr.tension, link_k, give, sleep: if pr.link.is_some_and(|l| l.plastic.is_some()) { pr.loose_sleep } else { pr.sleep_speed } * world.params.sleep_scale, _pad: [0.0; 2] }
+                let (link_k, give, creep) = match pr.link {
+                    Some(l) => (l.stiffness, l.plastic.map_or(f32::INFINITY, |p| p.yield_strain), l.creep),
+                    None => (0.0, f32::INFINITY, 0.0),
+                };
+                // (String, fabric and rubber never settle: a link pulling a settled bit was
+                // undone every substep, and a draped rope hung stiff from it.)
+                let sleep = match pr.link {
+                    Some(l) if l.plastic.is_some() => pr.loose_sleep,
+                    Some(_) => 0.0,
+                    None => pr.sleep_speed,
+                };
+                Mat { inv_mass: pr.inv_mass, gravity_scale: pr.gravity_scale, mu_s, mu_k, kind, visc, tension: pr.tension, link_k, give, sleep: sleep * world.params.sleep_scale, creep, spring_rounds, }
             })
             .collect();
         let ids: Vec<u32> = world.mat.iter().map(|&m| m as u32).collect();
-        // Metal's links, and each particle's links (packed: where its run starts, then the
-        // runs).
+        // String's, fabric's and rubber's links (and theirs to what they are tied to). Each
+        // one's pull: its material's stiffness, softened by heat (rubber), below zero for a
+        // rope's or cloth's (it only pulls). (Metal's are its clusters: below.)
         let metal = |m: Material| m.props().link.is_some_and(|l| l.plastic.is_some());
-        let mut which = Vec::new();
+        let mut which: Vec<usize> = Vec::new();
         let mut glinks = Vec::new();
         for (k, l) in world.links.iter().enumerate() {
-            if l.rest >= 0.0 && (l.a as usize) < n && (l.b as usize) < n && metal(world.mat[l.a as usize]) && on_gpu(world.mat[l.a as usize]) {
-                which.push(k);
-                glinks.push(GLink { a: l.a, b: l.b, rest: l.rest, made: l.made });
+            let (a, b) = (l.a as usize, l.b as usize);
+            if l.rest < 0.0 || a >= n || b >= n || !on_gpu(world.mat[a]) || !on_gpu(world.mat[b]) {
+                continue;
             }
-        }
-        // Group the links so no two in a group share a particle (greedily: each takes the
-        // first group neither end is in yet), then sort them group by group.
-        let mut used = vec![0u64; n];
-        let mut color = Vec::with_capacity(glinks.len());
-        for l in &glinks {
-            let taken = used[l.a as usize] | used[l.b as usize];
-            let c = (!taken).trailing_zeros().min(63);
-            used[l.a as usize] |= 1 << c;
-            used[l.b as usize] |= 1 << c;
-            color.push(c);
-        }
-        let colors = color.iter().copied().max().map_or(0, |c| c + 1) as usize;
-        let mut order: Vec<usize> = (0..glinks.len()).collect();
-        order.sort_by_key(|&k| color[k]);
-        let glinks: Vec<GLink> = order.iter().map(|&k| glinks[k]).collect();
-        let which: Vec<usize> = order.iter().map(|&k| which[k]).collect();
-        let mut color_start = vec![0u32; colors + 1];
-        for &c in &color {
-            color_start[c as usize + 1] += 1;
-        }
-        for c in 0..colors {
-            color_start[c + 1] += color_start[c];
+            let (ma, mb) = (world.mat[a], world.mat[b]);
+            if metal(ma) && metal(mb) {
+                continue;
+            }
+            let Some(kind) = ma.props().link.or(mb.props().link) else { continue };
+            let warm = crate::soft::link_warmth(kind, ma, world.temp[a]).min(crate::soft::link_warmth(kind, mb, world.temp[b]));
+            let pull = kind.stiffness * warm;
+            which.push(k);
+            glinks.push(GLink { a: l.a, b: l.b, rest: l.rest, k: if kind.weave == crate::soft::Weave::Solid { pull } else { -pull } });
         }
         let nl = glinks.len();
-        // How many links each particle has (for settling: linked solids don't).
-        let mut adj_start = vec![0u32; n + 1];
-        for l in &glinks {
-            adj_start[l.a as usize + 1] += 1;
-            adj_start[l.b as usize + 1] += 1;
-        }
-        for i in 0..n {
-            adj_start[i + 1] += adj_start[i];
-        }
+        let clusters = metal_clusters(world, n);
         // Rigid pieces (big enough to be solid; smaller bits are loose rubble, moving as
         // grains): their members, and each particle's piece packed above its material.
         let mut ids = ids;
@@ -527,80 +576,90 @@ impl Gpu {
             }
             ranges.push([start, members.len() as u32]);
         }
-        let nstone = ranges.len();
-        world.rest.resize(n, Vec2::ZERO);
-        // Metal pieces (particles joined by links) are shape-matched like stone: rigid, but a
-        // bit pushed out of shape past the metal's yield takes the dent (its rest position
-        // follows; see `fit_shape`), and links drawn out past its ductility tear (`tear`).
-        // (Solved as a web of links on the GPU, the links and the contacts fought: metal
-        // drifted, spun and shredded.)
-        {
-            let piece = world.metal_pieces();
-            let fresh = self.metal_seen != (nl, n);
-            self.metal_seen = (nl, n);
-            let mut groups: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
-            for i in 0..n {
-                if adj_start[i + 1] > adj_start[i] {
-                    groups.entry(piece[i]).or_default().push(i as u32);
-                }
+        let nbodies = ranges.len();
+        // Metal's pieces (bits tied together by metal links), after them: fitted on their own
+        // (see gpu.wgsl), and not one rigid piece (they bend, and push themselves apart).
+        let mut seen = vec![false; n];
+        for i in 0..n {
+            if seen[i] || clusters.off[i] == clusters.off[i + 1] {
+                continue;
             }
-            let mut groups: Vec<Vec<u32>> = groups.into_values().filter(|g| g.len() as u32 >= crate::rigid::MIN_SOLID).collect();
-            groups.sort_by_key(|g| g[0]);
-            // Metal can't be crushed into less room: bits of a piece whose rest positions have
-            // been dented closer than a width are pushed apart again in the rest shape, so a
-            // squashed part spreads out sideways (a bulge) instead of packing into itself.
-            if !fresh && world.neighbor_count.len() == n && world.neighbors.len() >= n * crate::sim::MAX_NEIGHBORS {
-                let mut piece_of = vec![u32::MAX; n];
-                for (k, g) in groups.iter().enumerate() {
-                    for &i in g {
-                        piece_of[i as usize] = k as u32;
+            let start = members.len();
+            seen[i] = true;
+            members.push(i as u32);
+            let mut k = start;
+            while k < members.len() {
+                let j = members[k] as usize;
+                for &o in &clusters.ent[clusters.off[j] as usize..clusters.off[j + 1] as usize] {
+                    if !seen[o as usize] {
+                        seen[o as usize] = true;
+                        members.push(o);
                     }
                 }
-                let room = 0.97 * crate::sim::DIAMETER;
-                for _ in 0..4 {
-                    for i in 0..n {
-                        if piece_of[i] == u32::MAX {
-                            continue;
-                        }
-                        let m = crate::sim::MAX_NEIGHBORS;
-                        for k in 0..world.neighbor_count[i] as usize {
-                            let j = world.neighbors[i * m + k] as usize;
-                            if j <= i || j >= n || piece_of[j] != piece_of[i] {
-                                continue;
-                            }
-                            let d = world.rest[j] - world.rest[i];
-                            let l = d.length();
-                            if l < room && l > 1e-6 {
-                                let f = d / l * ((room - l) * 0.5);
-                                world.rest[i] -= f;
-                                world.rest[j] += f;
-                            }
-                        }
-                    }
-                }
+                k += 1;
             }
-            for g in groups {
-                let start = members.len() as u32;
-                for &i in &g {
-                    ids[i as usize] = (ids[i as usize] & 255) | ((ranges.len() as u32 + 1) << 8);
-                    members.push(i);
-                    if fresh {
-                        world.rest[i as usize] = world.pos[i as usize];
-                    }
-                }
-                ranges.push([start, members.len() as u32]);
+            ranges.push([start as u32, members.len() as u32]);
+        }
+        let nmetal = ranges.len() - nbodies;
+        place_metal(world, &mut self.metal_last, &members, &ranges[nbodies..]);
+        let mut piece = vec![u32::MAX; n];
+        for (k, r) in ranges[nbodies..].iter().enumerate() {
+            for &i in &members[r[0] as usize..r[1] as usize] {
+                piece[i as usize] = k as u32;
             }
         }
-        let nbodies = ranges.len();
-        let params = Params { nlinks: nl as u32, colors: colors as u32, nbodies: nbodies as u32, ..params };
-        self.room(n, nl);
+        // Group the links so no two in a group share a particle, or a piece (a link tied to a
+        // piece moves all of it), greedily: each takes the first group neither end is in yet;
+        // then sort them group by group.
+        // (Pieces too big to be moved by a link, `PIECE_MOVE_MAX` in gpu.wgsl, hold like walls.)
+        let slot = |i: u32| {
+            let body = ids[i as usize] >> 8;
+            let small = body > 0 && {
+                let [s, e] = ranges[body as usize - 1];
+                e - s <= PIECE_MOVE_MAX
+            };
+            if small { n + body as usize - 1 } else { i as usize }
+        };
+        let mut used = vec![0u64; n + nbodies];
+        let mut color = Vec::with_capacity(nl);
+        for l in &glinks {
+            let (sa, sb) = (slot(l.a), slot(l.b));
+            let taken = used[sa] | used[sb];
+            let c = (!taken).trailing_zeros().min(63);
+            used[sa] |= 1 << c;
+            used[sb] |= 1 << c;
+            color.push(c);
+        }
+        let colors = color.iter().copied().max().map_or(0, |c| c + 1) as usize;
+        let mut order: Vec<usize> = (0..nl).collect();
+        order.sort_by_key(|&k| color[k]);
+        let glinks: Vec<GLink> = order.iter().map(|&k| glinks[k]).collect();
+        which = order.iter().map(|&k| which[k]).collect();
+        let mut color_start = vec![0u32; colors + 1];
+        for &c in &color {
+            color_start[c as usize + 1] += 1;
+        }
+        for c in 0..colors {
+            color_start[c + 1] += color_start[c];
+        }
+        // (Only rubber's links: they're solved in only the first few rounds, so no more.)
+        let springy = |m: Material| mats[m as usize].spring_rounds;
+        let rounds = glinks.iter().map(|l| springy(world.mat[l.a as usize]).max(springy(world.mat[l.b as usize]))).fold(0.0f32, |a, r| if a < 0.0 || r == 0.0 { -1.0 } else { a.max(r) });
+        let link_passes = if rounds > 0.0 { (rounds as u32).min(params.link_passes) } else { params.link_passes };
+        let params = Params { nlinks: nl as u32, colors: colors as u32, nbodies: nbodies as u32, metal_from: nbodies as u32, link_passes, ..params };
+        let ne = clusters.ent.len();
+        self.room(n, nl, ne);
         let b = self.bufs.as_ref().unwrap();
+        if ne > 0 {
+            self.queue.write_buffer(&b.moff, 0, bytemuck::cast_slice(&clusters.off));
+            self.queue.write_buffer(&b.ment, 0, bytemuck::cast_slice(&clusters.ent));
+        }
         if nl > 0 {
             self.queue.write_buffer(&b.links, 0, bytemuck::cast_slice(&glinks));
             self.queue.write_buffer(&b.adj, 0, bytemuck::cast_slice(&color_start));
         }
         self.queue.write_buffer(&b.mat, 0, bytemuck::cast_slice(&ids));
-        if nbodies > 0 {
+        if !ranges.is_empty() {
             self.queue.write_buffer(&b.members, 0, bytemuck::cast_slice(&members));
             self.queue.write_buffer(&b.ranges, 0, bytemuck::cast_slice(&ranges));
             self.queue.write_buffer(&b.rest, 0, bytemuck::cast_slice(&world.rest));
@@ -618,6 +677,10 @@ impl Gpu {
         let pvisc: Vec<f32> = (0..n)
             .map(|i| {
                 let m = world.mat[i];
+                // (For metal: how much of its strength it keeps at its heat.)
+                if m.props().link.is_some_and(|l| l.plastic.is_some()) {
+                    return crate::soft::metal_strength(m, world.temp[i]);
+                }
                 if !m.is_fluid() {
                     return 0.0;
                 }
@@ -656,6 +719,16 @@ impl Gpu {
                     if nbodies > 0 {
                         run(if it == 0 { "shapes_record" } else { "shapes" }, nbodies as u32);
                     }
+                    // Metal: its pieces (the first pass of a substep, with all of what hit or pulled at
+                    // it still there, takes the dents), then its
+                    // clusters.
+                    if nmetal > 0 {
+                        run(if it == 0 { "metal_shape_take" } else { "metal_shape" }, nmetal as u32);
+                        for _ in 0..metal_rounds {
+                            run("metal_fit", np);
+                            run("metal_goal", np);
+                        }
+                    }
                 }
                 // (Only with solid pieces about: what they squeeze, and the passes cost a
                 // couple of milliseconds a frame.)
@@ -689,7 +762,8 @@ impl Gpu {
         enc.copy_buffer_to_buffer(&b.still, 0, &b.read, bytes * 2 + link_bytes, still_bytes);
         enc.copy_buffer_to_buffer(&b.push, 0, &b.read, bytes * 2 + link_bytes + still_bytes, bytes);
         // (And the rest shapes: metal's dents.)
-        if nbodies > 0 {
+        let rest_bytes = if nmetal > 0 { bytes } else { 0 };
+        if nmetal > 0 {
             enc.copy_buffer_to_buffer(&b.rest, 0, &b.read, bytes * 3 + link_bytes + still_bytes, bytes);
         }
         let enc_ms = t_enc.elapsed().as_secs_f32() * 1000.0;
@@ -697,7 +771,7 @@ impl Gpu {
         self.queue.submit([enc.finish()]);
 
         // Back: positions, velocities, and how long each link now is at rest.
-        let slice = b.read.slice(..bytes * 4 + link_bytes + still_bytes);
+        let slice = b.read.slice(..bytes * 3 + link_bytes + still_bytes + rest_bytes);
         let push: Vec<Vec2>;
         slice.map_async(wgpu::MapMode::Read, |_| {});
         if gas_on {
@@ -721,7 +795,7 @@ impl Gpu {
             }
             let at = (bytes * 2 + link_bytes + still_bytes) as usize;
             push = data[at..at + bytes as usize].chunks_exact(8).map(|c| Vec2::new(f32::from_le_bytes(c[0..4].try_into().unwrap()), f32::from_le_bytes(c[4..8].try_into().unwrap()))).collect();
-            if nbodies > nstone {
+            if nmetal > 0 {
                 let rest: &[Vec2] = bytemuck::cast_slice(&data[at + bytes as usize..at + 2 * bytes as usize]);
                 world.rest.copy_from_slice(&rest[..n]);
             }
@@ -730,13 +804,17 @@ impl Gpu {
         if gas_on {
             self.gas.read(world);
         }
-        tear(world, &which, &adj_start);
+        tear(world, &which, &clusters);
         world.gpu_end(t.elapsed().as_secs_f32() * 1000.0);
-        if nstone > 0 {
+        if nmetal > 0 {
+            metal_join(world, &clusters, &piece, &members, &ranges[nbodies..], &v0);
+        }
+        if nbodies > 0 {
             world.gpu_crack(dt, h, &push, &v0);
         }
         // Heat: the air's side, between touching particles, and states changing.
         world.gpu_heat(dt);
+        world.gpu_machines(dt);
     }
 
     /// A frame with no particles, only air.
@@ -752,45 +830,242 @@ impl Gpu {
     }
 }
 
-/// What the CPU decides once a frame: metal links drawn out past their metal's ductility, or
-/// pulled plainly apart, tear (a link drawn out only tears if neither end is left with no
-/// links: a neck parts, no grain is stripped bare).
-fn tear(world: &mut World, which: &[usize], adj_start: &[u32]) {
-    let links_at = |i: usize| adj_start[i + 1] - adj_start[i];
+/// Metal's knobs in gpu.wgsl, each from its environment variable if set (see there for what
+/// each does).
+fn metal_knobs() -> Vec<(&'static str, f64)> {
+    [("METAL_HOLD", 0.5), ("METAL_PULL", 1.0), ("METAL_YIELD", 0.5), ("METAL_FLOW", 1.0)]
+        .into_iter()
+        .map(|(k, v)| (k, std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(v)))
+        .collect()
+}
+
+/// Metal's clusters for this frame (see gpu.wgsl): for each metal bit, the metal bits it is
+/// tied to.
+fn metal_clusters(world: &mut World, n: usize) -> Clusters {
+    let metal = |m: Material| m.props().link.is_some_and(|l| l.plastic.is_some()) && on_gpu(m);
+    let mut off = vec![0u32; n + 1];
+    let ties: Vec<(u32, u32)> = world
+        .links
+        .iter()
+        .filter(|l| l.rest >= 0.0 && (l.a as usize) < n && (l.b as usize) < n && metal(world.mat[l.a as usize]) && metal(world.mat[l.b as usize]))
+        .map(|l| (l.a, l.b))
+        .collect();
+    for &(a, b) in &ties {
+        off[a as usize + 1] += 1;
+        off[b as usize + 1] += 1;
+    }
+    for i in 0..n {
+        off[i + 1] += off[i];
+    }
+    let mut fill = off.clone();
+    let mut ent = vec![0u32; off[n] as usize];
+    for &(a, b) in &ties {
+        ent[fill[a as usize] as usize] = b;
+        ent[fill[b as usize] as usize] = a;
+        fill[a as usize] += 1;
+        fill[b as usize] += 1;
+    }
+    world.rest.resize(n, Vec2::ZERO);
+    Clusters { off, ent }
+}
+
+/// A set of metal bits' fit: its middle now and in the rest shape, and how far it has turned.
+fn fit_bits(w: &World, set: &[u32]) -> (Vec2, Vec2, f32) {
+    let k = set.len() as f32;
+    let c = set.iter().map(|&i| w.pos[i as usize]).sum::<Vec2>() / k;
+    let rc = set.iter().map(|&i| w.rest[i as usize]).sum::<Vec2>() / k;
+    let (mut a, mut b) = (0.0f32, 0.0f32);
+    for &i in set {
+        let (p, q) = (w.pos[i as usize] - c, w.rest[i as usize] - rc);
+        a += p.x * q.x + p.y * q.y;
+        b += p.y * q.x - p.x * q.y;
+    }
+    (c, rc, b.atan2(a))
+}
+
+/// Turn the rest places of `set` into the rest frame of a piece fitted as `to` (they keep
+/// where they are now, as `set`'s own fit has them).
+fn into_frame(w: &mut World, set: &[u32], to: (Vec2, Vec2, f32)) {
+    let (cb, rcb, tb) = fit_bits(w, set);
+    let (ca, rca, ta) = to;
+    let (turn_b, back_a) = (Vec2::from_angle(tb), Vec2::from_angle(-ta));
+    for &k in set {
+        let k = k as usize;
+        w.rest[k] = rca + back_a.rotate(cb + turn_b.rotate(w.rest[k] - rcb) - ca);
+    }
+}
+
+/// Each metal piece's rest shape kept in one frame, once a frame: bits new to metal (painted,
+/// or molten metal just set) take where they are, put into their piece's frame; and a piece
+/// that is two or more of last frame's (joined by metal setting between them) has the rest of
+/// them turned into the frame of its biggest.
+fn place_metal(world: &mut World, last: &mut std::collections::HashMap<u32, u32>, members: &[u32], ranges: &[[u32; 2]]) {
+    let n = world.len();
+    world.rest.resize(n, Vec2::ZERO);
+    let known = world.ids.len() == n;
+    let mut next = std::collections::HashMap::with_capacity(last.len());
+    for (k, r) in ranges.iter().enumerate() {
+        let set = &members[r[0] as usize..r[1] as usize];
+        let mut groups: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+        let mut fresh = Vec::new();
+        for &i in set {
+            match known.then(|| last.get(&world.ids[i as usize])).flatten() {
+                Some(&p) => groups.entry(p).or_default().push(i),
+                None => fresh.push(i),
+            }
+        }
+        let mut groups: Vec<Vec<u32>> = groups.into_values().collect();
+        groups.sort_by_key(|g| std::cmp::Reverse(g.len()));
+        if let Some(main) = groups.first() {
+            let to = fit_bits(world, main);
+            for g in &groups[1..] {
+                into_frame(world, g, to);
+            }
+            let (ca, rca, ta) = to;
+            let back = Vec2::from_angle(-ta);
+            for &i in &fresh {
+                world.rest[i as usize] = rca + back.rotate(world.pos[i as usize] - ca);
+            }
+        } else {
+            for &i in &fresh {
+                world.rest[i as usize] = world.pos[i as usize];
+            }
+        }
+        if known {
+            next.extend(set.iter().map(|&i| (world.ids[i as usize], k as u32)));
+        }
+    }
+    *last = next;
+}
+
+/// Metal joining up, once a frame (with the neighbour lists fresh): bits of one piece that have
+/// come to touch (it flowed: squashed, bent, drawn out) tie together, at how far apart they sit
+/// in its rest shape; and two pieces of metal (any two metals) weld into one where they slammed
+/// together faster than `WELD_SPEED`, or touch with both white-hot (`FORGE` of the way to
+/// melting): the one's rest shape is turned into the other's frame, and they're tied there.
+fn metal_join(world: &mut World, clusters: &Clusters, piece: &[u32], members: &[u32], ranges: &[[u32; 2]], v0: &[Vec2]) {
+    let n = world.len().min(piece.len());
+    if world.neighbor_count.len() < n {
+        return;
+    }
+    let weld_speed = std::env::var("WELD_SPEED").ok().and_then(|v| v.parse().ok()).unwrap_or(WELD_SPEED);
+    let hot = |w: &World, i: usize| w.mat[i].props().melt.is_some_and(|p| w.temp[i] >= 20.0 + FORGE * (p.at - 20.0));
+    // (Pieces welded this frame: each piece's root, and each root's bits.)
+    let mut root: Vec<usize> = (0..ranges.len()).collect();
+    let mut bits: Vec<Vec<u32>> = ranges.iter().map(|r| members[r[0] as usize..r[1] as usize].to_vec()).collect();
+    fn find(root: &mut [usize], mut p: usize) -> usize {
+        while root[p] != p {
+            root[p] = root[root[p]];
+            p = root[p];
+        }
+        p
+    }
+    let tied = |i: usize, j: usize| clusters.ent[clusters.off[i] as usize..clusters.off[i + 1] as usize].contains(&(j as u32));
+    let mut new = Vec::new();
+    let (mut joined, mut welded, mut fastest) = (0, 0, 0.0f32);
+    for i in 0..n {
+        if piece[i] == u32::MAX {
+            continue;
+        }
+        // (A copy: welding below changes the world.)
+        let count = world.neighbor_count[i] as usize;
+        let mut near = [0u32; crate::sim::MAX_NEIGHBORS];
+        near[..count].copy_from_slice(&world.neighbors[i * crate::sim::MAX_NEIGHBORS..i * crate::sim::MAX_NEIGHBORS + count]);
+        for &j in &near[..count] {
+            let j = j as usize;
+            if j <= i || j >= n || piece[j] == u32::MAX || tied(i, j) {
+                continue;
+            }
+            let gap = world.pos[j] - world.pos[i];
+            let d = gap.length();
+            if d < 1e-4 {
+                continue;
+            }
+            let (ri, rj) = (find(&mut root, piece[i] as usize), find(&mut root, piece[j] as usize));
+            if ri != rj {
+                if d > WELD_REACH * crate::sim::DIAMETER {
+                    continue;
+                }
+                let closing = (v0.get(i).copied().unwrap_or(Vec2::ZERO) - v0.get(j).copied().unwrap_or(Vec2::ZERO)).dot(gap / d);
+                fastest = fastest.max(closing);
+                if closing < weld_speed && !(hot(world, i) && hot(world, j)) {
+                    continue;
+                }
+                // Weld: the smaller piece's rest shape into the bigger's frame.
+                let (keep, take) = if bits[ri].len() >= bits[rj].len() { (ri, rj) } else { (rj, ri) };
+                let to = fit_bits(world, &bits[keep]);
+                into_frame(world, &bits[take], to);
+                let moved = std::mem::take(&mut bits[take]);
+                bits[keep].extend(moved);
+                root[take] = keep;
+                welded += 1;
+            } else if world.rest[i].distance(world.rest[j]) > JOIN_REACH * crate::sim::DIAMETER {
+                // (Out of reach in its rest shape: torn, it stays torn.)
+                continue;
+            } else {
+                joined += 1;
+            }
+            let rest = world.rest[i].distance(world.rest[j]).max(0.5 * crate::sim::DIAMETER);
+            new.push(crate::soft::Link::new(i as u32, j as u32, rest));
+        }
+    }
+    if std::env::var("STEEL_DEBUG").is_ok() && (joined > 0 || welded > 0 || fastest > 0.0) {
+        eprintln!("join: {joined} rejoined, {welded} welds; pieces met at up to {fastest:.0} u/s");
+    }
+    world.links.extend(new);
+}
+
+/// What the CPU decides once a frame: string's, fabric's and rubber's links snap stretched
+/// past their limit; metal's tear drawn out past their metal's ductility (their cluster shapes
+/// stretched that far: a neck pulled thin), only if neither end is left with no links (no
+/// grain is stripped bare), or pulled plainly apart.
+fn tear(world: &mut World, which: &[usize], clusters: &Clusters) {
     let mut torn = false;
-    let debug = std::env::var("STEEL_DEBUG").is_ok();
-    let (mut n_wide, mut n_drawn, mut n_all, mut r_sum, mut r_max, mut r_min) = (0, 0, 0, 0.0f32, 0.0f32, f32::MAX);
     for &k in which {
         let l = world.links[k];
         let (a, b) = (l.a as usize, l.b as usize);
-        let Some(plastic) = world.mat[a].props().link.and_then(|k| k.plastic) else { continue };
+        let Some(kind) = world.mat[a].props().link.or(world.mat[b].props().link) else { continue };
+        if l.rest > 0.0 && world.pos[a].distance(world.pos[b]) > l.rest * kind.snaps_at {
+            world.links[k].rest = -1.0;
+            world.snapped(a, b);
+            torn = true;
+        }
+    }
+    let links_at = |i: usize| clusters.off[i + 1] - clusters.off[i];
+    let debug = std::env::var("STEEL_DEBUG").is_ok();
+    let (mut n_wide, mut n_drawn, mut n_all, mut r_sum, mut r_max) = (0, 0, 0, 0.0f32, 0.0f32);
+    let metal = |m: Material| m.props().link.and_then(|k| k.plastic);
+    for k in 0..world.links.len() {
+        let l = world.links[k];
+        let (a, b) = (l.a as usize, l.b as usize);
+        if l.rest < 0.0 || links_at(a) == 0 || links_at(b) == 0 {
+            continue;
+        }
+        let (Some(plastic), Some(_)) = (metal(world.mat[a]), metal(world.mat[b])) else { continue };
         let len = world.pos[a].distance(world.pos[b]);
-        // (Drawn out: a dent's stretch shows in how far apart its ends now are.)
-        let drawn = l.rest.max(len) / l.made - 1.0 > plastic.ductility;
-        let wide = len > l.rest + 2.0 * crate::sim::DIAMETER;
+        let rest = world.rest[a].distance(world.rest[b]);
+        world.links[k].rest = rest;
+        let drawn = rest / l.made - 1.0 > plastic.ductility;
+        let wide = len > rest + METAL_GAP_WIDE * crate::sim::DIAMETER;
         if wide || (drawn && links_at(a) > 1 && links_at(b) > 1) {
             world.links[k].rest = -1.0;
+            world.snapped(a, b);
             torn = true;
-            if debug {
-                if wide { n_wide += 1 } else { n_drawn += 1 }
-            }
+            if wide { n_wide += 1 } else { n_drawn += 1 }
         }
-        if debug && l.rest >= 0.0 {
-            let r = l.rest / l.made;
-            r_sum += r;
-            r_max = r_max.max(r);
-            r_min = r_min.min(r);
+        if debug {
+            r_sum += rest / l.made;
+            r_max = r_max.max(rest / l.made);
             n_all += 1;
         }
     }
     if debug {
-        eprintln!("tear: wide {n_wide} drawn {n_drawn}; rest/made mean {:.3} min {r_min:.3} max {r_max:.3} over {n_all}", r_sum / n_all.max(1) as f32);
+        eprintln!("tear: wide {n_wide} drawn {n_drawn}; rest/made mean {:.3} max {r_max:.3} over {n_all}", r_sum / n_all.max(1) as f32);
     }
     if torn {
         world.links.retain(|l| l.rest >= 0.0);
     }
 }
-
 
 // --- The air (gases, fire, plasma: see gas.rs and gas.wgsl) ---
 
@@ -828,7 +1103,15 @@ struct GasParams {
     edge_fade: f32,
     edge: f32,
     _p1: [f32; 2],
+    fix_c: [f32; 4],
+    fix_d: [f32; 4],
+    lift_d: [f32; 4],
+    fix_e: [f32; 4],
+    lift_e: [f32; 4],
 }
+
+/// Bytes read back per air cell: flow, then the five fields of amounts.
+const READ_BYTES: usize = 8 + 16 * 5;
 
 /// The air's grid on the GPU, for a world of `size` cells.
 struct GasBufs {
@@ -843,6 +1126,15 @@ struct GasBufs {
     srca: wgpu::Buffer,
     srcb: wgpu::Buffer,
     srcv: wgpu::Buffer,
+    gc: wgpu::Buffer,
+    gc2: wgpu::Buffer,
+    srcc: wgpu::Buffer,
+    gd: wgpu::Buffer,
+    gd2: wgpu::Buffer,
+    srcd: wgpu::Buffer,
+    ge: wgpu::Buffer,
+    ge2: wgpu::Buffer,
+    srce: wgpu::Buffer,
     read: wgpu::Buffer,
     group: wgpu::BindGroup,
 }
@@ -869,7 +1161,12 @@ impl GasGpu {
         let mut entries = vec![entry(0, wgpu::BufferBindingType::Uniform)];
         entries.extend((1..=6).map(|b| entry(b, rw)));
         entries.extend((7..=10).map(|b| entry(b, ro)));
-        entries.extend((11..=14).map(|b| entry(b, rw)));
+        entries.extend((11..=16).map(|b| entry(b, rw)));
+        entries.push(entry(17, ro));
+        entries.extend((18..=19).map(|b| entry(b, rw)));
+        entries.push(entry(20, ro));
+        entries.extend((21..=22).map(|b| entry(b, rw)));
+        entries.push(entry(23, ro));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("gas"), entries: &entries });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gas"), source: wgpu::ShaderSource::Wgsl(include_str!("gas.wgsl").into()) });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], ..Default::default() });
@@ -904,7 +1201,10 @@ impl GasGpu {
         let (ga, ga2, gb, gb2) = (mk(n * 16), mk(n * 16), mk(n * 16), mk(n * 16));
         let (solid, srca, srcb, srcv) = (mk(n * 16), mk(n * 16), mk(n * 16), mk(n * 16));
         let (curl, div, pa, pb) = (mk(n * 4), mk(n * 4), mk(n * 4), mk(n * 4));
-        let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (n * 40).max(16) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let (gc, gc2, srcc) = (mk(n * 16), mk(n * 16), mk(n * 16));
+        let (gd, gd2, srcd) = (mk(n * 16), mk(n * 16), mk(n * 16));
+        let (ge, ge2, srce) = (mk(n * 16), mk(n * 16), mk(n * 16));
+        let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (n * READ_BYTES).max(16) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
         }
@@ -927,9 +1227,18 @@ impl GasGpu {
                 e(12, &div),
                 e(13, &pa),
                 e(14, &pb),
+                e(15, &gc),
+                e(16, &gc2),
+                e(17, &srcc),
+                e(18, &gd),
+                e(19, &gd2),
+                e(20, &srcd),
+                e(21, &ge),
+                e(22, &ge2),
+                e(23, &srce),
             ],
         });
-        self.bufs = Some(GasBufs { size: (nx, ny), vel, vel2, ga, ga2, gb, gb2, solid, srca, srcb, srcv, read, group });
+        self.bufs = Some(GasBufs { size: (nx, ny), vel, vel2, ga, ga2, gb, gb2, solid, srca, srcb, srcv, gc, gc2, srcc, gd, gd2, srcd, ge, ge2, srce, read, group });
         self.fresh = true;
     }
 
@@ -968,6 +1277,11 @@ impl GasGpu {
             max_speed: AIR_MAX_SPEED,
             fix_a: [g.fix[0], 1.0, 1.0, 1.0],
             fix_b: [1.0, g.fix[1], g.fix[2], 1.0],
+            fix_c: [g.fix[3], g.fix[4], g.fix[5], g.fix[9]],
+            fix_d: [g.fix[6], g.fix[7], g.fix[8], 1.0],
+            lift_d: [OXYGEN_LIFT, HYDROGEN_LIFT, CO2_LIFT, 0.0],
+            fix_e: [g.fix[10], g.fix[11], g.fix[12], g.fix[13]],
+            lift_e: [crate::gas::METAL_VAPOUR_LIFT; 4],
             lift: STEAM_LIFT,
             lapse: LAPSE,
             sound: SOUND_SPEED,
@@ -982,6 +1296,9 @@ impl GasGpu {
         queue.write_buffer(&b.srca, 0, bytemuck::cast_slice(&g.src_a));
         queue.write_buffer(&b.srcb, 0, bytemuck::cast_slice(&g.src_b));
         queue.write_buffer(&b.srcv, 0, bytemuck::cast_slice(&g.src_v));
+        queue.write_buffer(&b.srcc, 0, bytemuck::cast_slice(&g.src_c));
+        queue.write_buffer(&b.srcd, 0, bytemuck::cast_slice(&g.src_d));
+        queue.write_buffer(&b.srce, 0, bytemuck::cast_slice(&g.src_e));
         world.gas.sent();
         self.fresh = false;
     }
@@ -1003,6 +1320,9 @@ impl GasGpu {
         enc.copy_buffer_to_buffer(&b.vel2, 0, &b.vel, 0, (n * 8) as u64);
         enc.copy_buffer_to_buffer(&b.ga2, 0, &b.ga, 0, (n * 16) as u64);
         enc.copy_buffer_to_buffer(&b.gb2, 0, &b.gb, 0, (n * 16) as u64);
+        enc.copy_buffer_to_buffer(&b.gc2, 0, &b.gc, 0, (n * 16) as u64);
+        enc.copy_buffer_to_buffer(&b.gd2, 0, &b.gd, 0, (n * 16) as u64);
+        enc.copy_buffer_to_buffer(&b.ge2, 0, &b.ge, 0, (n * 16) as u64);
         {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             cp.set_bind_group(0, &b.group, &[]);
@@ -1020,13 +1340,16 @@ impl GasGpu {
         enc.copy_buffer_to_buffer(&b.vel, 0, &b.read, 0, (n * 8) as u64);
         enc.copy_buffer_to_buffer(&b.ga, 0, &b.read, (n * 8) as u64, (n * 16) as u64);
         enc.copy_buffer_to_buffer(&b.gb, 0, &b.read, (n * 24) as u64, (n * 16) as u64);
+        enc.copy_buffer_to_buffer(&b.gc, 0, &b.read, (n * 40) as u64, (n * 16) as u64);
+        enc.copy_buffer_to_buffer(&b.gd, 0, &b.read, (n * 56) as u64, (n * 16) as u64);
+        enc.copy_buffer_to_buffer(&b.ge, 0, &b.read, (n * 72) as u64, (n * 16) as u64);
     }
 
     /// Ask for the read-back (wait for the device before `read`).
     fn map(&self) {
         let b = self.bufs.as_ref().unwrap();
         let n = b.size.0 * b.size.1;
-        b.read.slice(..(n * 40) as u64).map_async(wgpu::MapMode::Read, |_| {});
+        b.read.slice(..(n * READ_BYTES) as u64).map_async(wgpu::MapMode::Read, |_| {});
     }
 
     /// The air's fields, back into the world.
@@ -1034,12 +1357,15 @@ impl GasGpu {
         let b = self.bufs.as_ref().unwrap();
         let n = b.size.0 * b.size.1;
         {
-            let data = b.read.slice(..(n * 40) as u64).get_mapped_range().expect("air read back");
+            let data = b.read.slice(..(n * READ_BYTES) as u64).get_mapped_range().expect("air read back");
             let g = &mut world.gas;
             if g.len() == n {
                 g.v.copy_from_slice(bytemuck::cast_slice(&data[..n * 8]));
                 g.a.copy_from_slice(bytemuck::cast_slice(&data[n * 8..n * 24]));
                 g.b.copy_from_slice(bytemuck::cast_slice(&data[n * 24..n * 40]));
+                g.c.copy_from_slice(bytemuck::cast_slice(&data[n * 40..n * 56]));
+                g.d.copy_from_slice(bytemuck::cast_slice(&data[n * 56..n * 72]));
+                g.e.copy_from_slice(bytemuck::cast_slice(&data[n * 72..n * 88]));
             }
         }
         b.read.unmap();

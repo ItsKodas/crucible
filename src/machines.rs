@@ -137,7 +137,11 @@ impl World {
             if kit == 0 || self.rand() >= (flow * dt).min(1.0) {
                 continue;
             }
-            let list = materials(kit);
+            // (Only what the engine running can do.)
+            let list: Vec<Material> = materials(kit).into_iter().filter(|&m| crate::gpu::usable(m)).collect();
+            if list.is_empty() {
+                continue;
+            }
             let m = list[((self.rand() * list.len() as f32) as usize).min(list.len() - 1)];
             if !movable(m) {
                 continue;

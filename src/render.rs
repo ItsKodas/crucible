@@ -799,6 +799,25 @@ void main() {
 }
 "#;
 
+/// Oxygen, hydrogen and carbon dioxide in the air (GPU engine; red, green, blue = how much of
+/// each). Oxygen and hydrogen are clear in life, so here only a faint tint shows where they
+/// are: oxygen pale blue, hydrogen a pale shimmer; carbon dioxide a low white haze (it is cold
+/// off dry ice, and fogs).
+const AIR_TINT_FRAG: &str = r#"
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    if (f.r + f.g + f.b < 0.01) discard;
+    vec2 wp = world_pos();
+    float puff = vnoise(wp * 0.14 + vec2(0.0, time * 0.2)) * 0.6 + vnoise(wp * 0.33 - vec2(time * 0.12, 0.0)) * 0.4;
+    float ao = smoothstep(0.02, 0.8, f.r) * 0.22;
+    float ah = smoothstep(0.02, 0.8, f.g) * 0.12 * (0.6 + 0.8 * puff);
+    float ac = smoothstep(0.02, 0.7, f.b) * (0.25 + 0.3 * puff);
+    float a = max(max(ao, ah), ac);
+    vec3 col = (vec3(0.55, 0.75, 1.0) * ao + vec3(0.95, 0.92, 1.0) * ah + vec3(0.86, 0.88, 0.90) * ac) / max(ao + ah + ac, 0.001);
+    gl_FragColor = vec4(col, a);
+}
+"#;
+
 const AIR_SMOKE_FRAG: &str = r#"
 void main() {
     float s = texture2D(Texture, uv).g;
@@ -912,6 +931,7 @@ pub struct Renderer {
     air_smoke_mat: Shader,
     /// The GPU engine's air: steam and vapours (see `draw_gas`).
     gas_mat: Shader,
+    air_tint_mat: Shader,
     smoke_mat: Shader,
     steam_mat: Shader,
     glow_mat: Shader,
@@ -935,7 +955,7 @@ pub struct Renderer {
     /// The air field uploaded as a texture each frame (red flame, green smoke, blue heat).
     air_tex: Option<(Texture2D, Image)>,
     /// The GPU engine's air as two pictures: fire, smoke, heat, plasma; steam and vapours.
-    gas_tex: Option<(Texture2D, Image, Texture2D, Image)>,
+    gas_tex: Option<(Texture2D, Image, Texture2D, Image, Texture2D, Image)>,
     detail: Option<(RenderTarget, u32, u32)>,
     pub style: Style,
     /// The flow view's patches: across, down, each one's velocity (eased over frames), and
@@ -1162,6 +1182,7 @@ impl Renderer {
             light_mat: material(&format!("{COMMON}{LIGHT_FRAG}"), glow_blend, uniforms(), &[]),
             air_smoke_mat: material(&format!("{COMMON}{AIR_SMOKE_FRAG}"), over, uniforms(), &[]),
             gas_mat: material(&format!("{COMMON}{GAS_FRAG}"), over, uniforms(), &[]),
+            air_tint_mat: material(&format!("{COMMON}{AIR_TINT_FRAG}"), over, uniforms(), &[]),
             smoke_mat: material(&format!("{COMMON}{SMOKE_FRAG}"), over, uniforms(), &[]),
             steam_mat: material(&format!("{COMMON}{STEAM_FRAG}"), over, uniforms(), &["Extra"]),
             glow_mat: material(&format!("{COMMON}{GLOW_FRAG}"), glow_blend, uniforms(), &[]),
@@ -1601,7 +1622,7 @@ impl Renderer {
             return;
         }
         let (nx, ny) = (g.nx as u16, g.ny as u16);
-        let stale = !matches!(&self.gas_tex, Some((_, a, _, _)) if a.width == nx && a.height == ny);
+        let stale = !matches!(&self.gas_tex, Some((_, a, _, _, _, _)) if a.width == nx && a.height == ny);
         if stale {
             let make = || {
                 let img = Image::gen_image_color(nx, ny, Color::new(0.0, 0.0, 0.0, 0.0));
@@ -1611,24 +1632,31 @@ impl Renderer {
             };
             let (ta, ia) = make();
             let (tb, ib) = make();
-            self.gas_tex = Some((ta, ia, tb, ib));
+            let (tc, ic) = make();
+            self.gas_tex = Some((ta, ia, tb, ib, tc, ic));
         }
-        let (ta, ia, tb, ib) = self.gas_tex.as_mut().unwrap();
+        let (ta, ia, tb, ib, tc, ic) = self.gas_tex.as_mut().unwrap();
         let to_byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
         let ambient = world.params.ambient;
         for k in 0..g.len() {
             // (Not over the particles: what gas is in their cells is on its way out.)
-            let (a, b) = if g.buried(k) { ([0.0; 4], [ambient, 0.0, 0.0, 0.0]) } else { (g.a[k], g.b[k]) };
+            let (a, b, c, d, e) = if g.buried(k) { ([0.0; 4], [ambient, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]) } else { (g.a[k], g.b[k], g.c[k], g.d[k], g.e[k]) };
+            // (Ceramic and metal vapours glow with the rock vapour; wax and oil vapour are a
+            // pale haze, drawn with the steam.)
+            let metal = c[3] + e.iter().sum::<f32>();
+            let (a, b) = ([a[0] + c[1] + c[2], a[1], a[2], a[3]], [b[0], b[1] + c[0] + metal, b[2], b[3]]);
             // How cloudy its steam is: cooled below boiling it's fine drops (white cloud); hot,
             // clear vapour.
             let cloud = ((100.0 - b[0]) / 30.0).clamp(0.0, 1.0);
             ia.bytes[k * 4..k * 4 + 4].copy_from_slice(&[to_byte(a[2]), to_byte(a[1]), to_byte((b[0] - ambient) / 900.0), to_byte(a[3])]);
             ib.bytes[k * 4..k * 4 + 4].copy_from_slice(&[to_byte(a[0]), to_byte(b[1]), to_byte(b[2]), to_byte(cloud)]);
+            ic.bytes[k * 4..k * 4 + 4].copy_from_slice(&[to_byte(d[0]), to_byte(d[1]), to_byte(d[2]), 0]);
         }
         ta.update(ia);
         tb.update(ib);
+        tc.update(ic);
         let dest = DrawTextureParams { dest_size: Some(vec2(g.nx as f32 * crate::gas::CELL * scale, g.ny as f32 * crate::gas::CELL * scale)), ..Default::default() };
-        for (m, tex) in [(&self.gas_mat, &*tb), (&self.air_smoke_mat, &*ta), (&self.fire_mat, &*ta)] {
+        for (m, tex) in [(&self.air_tint_mat, &*tc), (&self.gas_mat, &*tb), (&self.air_smoke_mat, &*ta), (&self.fire_mat, &*ta)] {
             m.set_uniform("texel", vec2(1.0 / nx as f32, 1.0 / ny as f32));
             m.set_uniform("world", vec2(world.width, world.height));
             m.set_uniform("up", -1.0f32);
@@ -2025,7 +2053,7 @@ impl Renderer {
         // Light: each photon a soft streak along its way, added up into its own field, then
         // blurred into beams (see `LIGHT_FRAG`).
         let lamps = world.mat.contains(&Material::Lamp);
-        if !world.photons.is_empty() || !world.glints.is_empty() || lamps {
+        if !world.photons.is_empty() || !world.glints.is_empty() || lamps || !world.rays.is_empty() {
             let rt_light = ensure_target(&mut self.light_field, fw, fh);
             set_camera(&world_cam(&rt_light));
             clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
@@ -2037,6 +2065,23 @@ impl Renderer {
                 draw_texture_ex(&self.splat, mid.x - len * 0.5, mid.y - width * 0.5, Color::new(r * 0.09, g * 0.09, b * 0.09, 1.0), DrawTextureParams {
                     dest_size: Some(vec2(len, width)),
                     rotation: ph.dir.y.atan2(ph.dir.x),
+                    ..Default::default()
+                });
+            }
+            // Laser beams: a soft band along each run.
+            for r in &world.rays {
+                let [cr, cg, cb] = crate::light::spectrum(r.wave);
+                let d = r.b - r.a;
+                let len = d.length();
+                if len < 1e-3 {
+                    continue;
+                }
+                let k = 0.5 * r.power.sqrt();
+                let width = 2.2 * DIAMETER;
+                let mid = (r.a + r.b) * 0.5;
+                draw_texture_ex(&self.splat, mid.x - (len + width) * 0.5, mid.y - width * 0.5, Color::new(cr * k, cg * k, cb * k, 1.0), DrawTextureParams {
+                    dest_size: Some(vec2(len + width, width)),
+                    rotation: d.y.atan2(d.x),
                     ..Default::default()
                 });
             }
@@ -2162,6 +2207,23 @@ fn draw_current(world: &World, ox: f32, oy: f32, scale: f32) {
             draw_line(p.x, p.y, q.x, q.y, (0.35 * DIAMETER * scale).max(1.5), Color::new(0.95, 0.95, 1.0, fade * flicker));
         }
     }
+    // Laser beams: a thin bright core along each run (their glow is in the light field).
+    for r in &world.rays {
+        let [cr, cg, cb] = crate::light::spectrum(r.wave);
+        let (p, q) = (to_screen(r.a), to_screen(r.b));
+        let k = r.power.sqrt().min(1.0);
+        draw_line(p.x, p.y, q.x, q.y, (0.18 * DIAMETER * scale).max(1.0), Color::new(0.5 + 0.5 * cr, 0.5 + 0.5 * cg, 0.5 + 0.5 * cb, 0.9 * k));
+    }
+    // Conductors carrying current (the GPU engine's electricity, see power.rs).
+    if !world.current.is_empty() {
+        for i in 0..world.len() {
+            let Some(&k) = world.ids.get(i).and_then(|id| world.current.get(id)) else { continue };
+            let p = to_screen(world.pos[i]);
+            draw_circle(p.x, p.y, 1.1 * DIAMETER * scale, Color::new(1.0, 0.7, 0.2, 0.16 * k));
+            draw_circle(p.x, p.y, 0.32 * DIAMETER * scale, Color::new(1.0, 0.95, 0.75, 0.6 * k));
+        }
+    }
+    draw_arcs(world, to_screen, scale);
     if world.sparks.is_empty() {
         return;
     }
@@ -2175,7 +2237,11 @@ fn draw_current(world: &World, ox: f32, oy: f32, scale: f32) {
         draw_circle(p.x, p.y, 1.1 * DIAMETER * scale, Color::new(1.0, 0.7, 0.2, 0.16 * k));
         draw_circle(p.x, p.y, 0.32 * DIAMETER * scale, Color::new(1.0, 0.95, 0.75, 0.6 * k));
     }
-    // Arcs: jagged, from a seed that changes every frame.
+}
+
+/// Arcs (sparks jumping a gap): jagged blue-white lines, from a seed that changes every
+/// frame. Drawn as added light.
+fn draw_arcs(world: &World, to_screen: impl Fn(Vec2) -> macroquad::math::Vec2, scale: f32) {
     let mut seed = (get_time() * 60.0) as u64 | 1;
     let mut rand = move || {
         seed ^= seed << 13;

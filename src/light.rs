@@ -61,7 +61,7 @@ const FACING: f32 = 3.5;
 
 /// What light does in a material.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Optics {
+pub(crate) enum Optics {
     /// Goes straight through (air, gas, flame, the light blocks).
     Pass,
     /// Clear: bends it, with this refractive index at the middle of the spectrum, spread this
@@ -90,7 +90,7 @@ impl Material {
 }
 
 /// Refractive index at colour `wave`.
-fn index(base: f32, spread: f32, wave: f32) -> f32 {
+pub(crate) fn index(base: f32, spread: f32, wave: f32) -> f32 {
     base + spread * (wave.max(0.0) - 0.5)
 }
 
@@ -154,7 +154,7 @@ impl World {
     }
 
     /// The particle nearest `p` within `INSIDE`, if any.
-    fn nearest(&self, p: Vec2) -> Option<usize> {
+    pub(crate) fn nearest(&self, p: Vec2) -> Option<usize> {
         let (n, mut best, mut found) = (self.len(), INSIDE * INSIDE, None);
         self.grid.for_each_near(p, |j| {
             if j < n {
@@ -169,7 +169,7 @@ impl World {
     }
 
     /// The way a surface of `m` near `p` faces (out of it), or zero if it can't be told.
-    fn facing(&self, p: Vec2, m: Material) -> Vec2 {
+    pub(crate) fn facing(&self, p: Vec2, m: Material) -> Vec2 {
         let n = self.len();
         let mut sum = Vec2::ZERO;
         let mut seen: Vec<usize> = Vec::with_capacity(64);
@@ -190,7 +190,7 @@ impl World {
     }
 
     /// What light meets at `p`: how it acts there, and the particle (if any).
-    fn optics_at(&self, p: Vec2) -> (Optics, Option<usize>) {
+    pub(crate) fn optics_at(&self, p: Vec2) -> (Optics, Option<usize>) {
         match self.nearest(p) {
             Some(j) => (self.mat[j].optics(), Some(j)),
             None => (Optics::Pass, None),
@@ -204,7 +204,7 @@ impl World {
             g.age += dt;
             g.age < GLINT_LIFE
         });
-        let has_lights = self.mat.iter().any(|&m| m == Material::Lamp || m == Material::Laser);
+        let has_lights = self.mat.iter().any(|&m| m == Material::Lamp || (m == Material::Laser && !crate::gpu::active()));
         if self.photons.is_empty() && !has_lights {
             return;
         }
@@ -213,6 +213,8 @@ impl World {
         for i in 0..n {
             let (rate, dir) = match self.mat[i] {
                 Material::Lamp => (LAMP_RATE, Vec2::from_angle(self.rand() * std::f32::consts::TAU)),
+                // (On the GPU engine a laser is a beam: see beam.rs.)
+                Material::Laser if crate::gpu::active() => continue,
                 Material::Laser => (LASER_RATE, self.ids.get(i).and_then(|id| self.beams.get(id)).copied().unwrap_or(Vec2::X)),
                 _ => continue,
             };

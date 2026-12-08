@@ -15,16 +15,36 @@ use glam::Vec2;
 /// A cell's width, in world units (a particle's).
 pub const CELL: f32 = 1.0;
 
-/// The gases the air carries: the material, and where its amount is (field `a` or `b`, and
-/// which of its four).
-pub const GASES: [(Material, usize, usize); 6] = [
+/// The gases the air carries: the material, and where its amount is (field `a` to `e`: 0 to 4;
+/// and which of its four).
+pub const GASES: [(Material, usize, usize); 17] = [
     (Material::Steam, 0, 0),
     (Material::Smoke, 0, 1),
     (Material::Fire, 0, 2),
     (Material::Plasma, 0, 3),
     (Material::RockVapour, 1, 1),
     (Material::GlassVapour, 1, 2),
+    (Material::CeramicVapour, 2, 0),
+    (Material::WaxVapour, 2, 1),
+    (Material::OilVapour, 2, 2),
+    (Material::Oxygen, 3, 0),
+    (Material::Hydrogen, 3, 1),
+    (Material::CarbonDioxide, 3, 2),
+    (Material::BronzeVapour, 2, 3),
+    (Material::IronVapour, 4, 0),
+    (Material::SteelVapour, 4, 1),
+    (Material::CopperVapour, 4, 2),
+    (Material::TinVapour, 4, 3),
 ];
+
+/// The gases that condense back (into `GASES`): their totals are kept true (see `Gas::fix`),
+/// in this order (steam; rock, glass; ceramic, wax, oil vapour; oxygen, hydrogen, carbon
+/// dioxide; bronze, iron, steel, copper, tin vapour).
+const CONDENSING: [usize; NC] = [0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+const NC: usize = 14;
+
+/// Every gas amount slot: (field, which of its four).
+const SLOTS: [(usize, usize); 17] = [(0, 0), (0, 1), (0, 2), (0, 3), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2), (3, 0), (3, 1), (3, 2), (2, 3), (4, 0), (4, 1), (4, 2), (4, 3)];
 
 // --- Knobs (the GPU's in gpu.rs pass these on to gas.wgsl) ---
 
@@ -43,6 +63,9 @@ const DROP_BLOCK: usize = 4;
 /// How fast a particle takes on the heat of the air beside it (per second, over its heat
 /// capacity).
 pub const AIR_HEAT: f32 = 0.6;
+/// Flames heat what they lick much faster than hot air alone: this much more (per second, at
+/// full flame, over its heat capacity). Higher: fire spreads faster over what burns.
+pub const FLAME_TOUCH: f32 = 6.0;
 /// How hard moving air pushes the particles it blows past (times each material's air drag).
 pub const WIND: f32 = 1.0;
 /// Air slower than this (units a second) doesn't push.
@@ -65,6 +88,15 @@ pub const BUBBLE_SPEED: f32 = 80.0;
 /// How much of fire's or plasma's heat goes into what puts it out (water poured on it, or
 /// plasma painted under water: the water boils).
 pub const QUENCH_HEAT: f32 = 0.5;
+/// How light oxygen, hydrogen and carbon dioxide make their air, as `STEAM_LIFT` does steam's
+/// (by how much lighter than air each is: hydrogen far lighter, rising fast; carbon dioxide
+/// heavier, sinking and pooling along the floor; oxygen a little heavier).
+pub const OXYGEN_LIFT: f32 = -1.0;
+pub const HYDROGEN_LIFT: f32 = 12.0;
+pub const CO2_LIFT: f32 = -8.0;
+/// Metal vapours' (iron, steel, copper, tin; bronze shares ceramic's field and has no lift):
+/// heavy, they sink.
+pub const METAL_VAPOUR_LIFT: f32 = -6.0;
 /// How much colder the room's air is a unit higher up (deg C): steam rising cools and
 /// condenses into clouds up high. 0: the same everywhere.
 pub const LAPSE: f32 = 0.4;
@@ -109,6 +141,10 @@ pub const BLAST: f32 = 8.0;
 /// Pumps and vacuums: how much air each bit of one pushes in (or takes out) a second, in
 /// cells' worth, slowing as the air beside it nears its pressure.
 pub const PUMP_FLOW: f32 = 20.0;
+/// An explosion buried in what is left of its charge waits up to this many frames for an open
+/// cell within `PENDING_REACH` cells to go off in (its charge burnt away, there usually is).
+const PENDING_FRAMES: u8 = 2;
+const PENDING_REACH: i32 = 3;
 /// Pressure passes a frame (more: the air's flow stays smoother, at a little cost).
 pub const PRESSURE_PASSES: u32 = 40;
 
@@ -119,30 +155,42 @@ pub struct Gas {
     pub v: Vec<Vec2>,
     /// Steam, smoke, fire, plasma.
     pub a: Vec<[f32; 4]>,
-    /// Temperature (deg C), rock vapour, glass vapour, unused.
+    /// Temperature (deg C), rock vapour, glass vapour, pressure.
     pub b: Vec<[f32; 4]>,
+    /// Ceramic vapour, wax vapour, oil vapour, bronze vapour.
+    pub c: Vec<[f32; 4]>,
+    /// Oxygen, hydrogen, carbon dioxide, unused.
+    pub d: Vec<[f32; 4]>,
+    /// Iron, steel, copper, tin vapour.
+    pub e: Vec<[f32; 4]>,
     /// What goes in this frame (see gas.wgsl): amounts; heat, vapours, heat weight; push and
     /// expansion.
     pub src_a: Vec<[f32; 4]>,
     pub src_b: Vec<[f32; 4]>,
     pub src_v: Vec<[f32; 4]>,
+    pub src_c: Vec<[f32; 4]>,
+    pub src_d: Vec<[f32; 4]>,
+    pub src_e: Vec<[f32; 4]>,
     /// The cells the particles fill: whether, their velocity, their temperature.
     pub solid: Vec<[f32; 4]>,
     /// Gas cooled enough to condense, building up over a block of cells (`DROP_BLOCK` across)
     /// until there's a drop's worth.
-    budget: Vec<[f32; 3]>,
+    budget: Vec<[f32; NC]>,
     /// The GPU's fields are to be cleared.
     pub reset: bool,
-    /// Steam, rock vapour and glass vapour: how much there should be in all (what went in less
+    /// The condensing gases (`CONDENSING`): how much there should be in all (what went in less
     /// what condensed), and the scale the GPU puts on each next frame to keep it so.
-    expected: [f32; 3],
-    pub fix: [f32; 3],
+    expected: [f32; NC],
+    pub fix: [f32; NC],
     /// Anything going on (else the GPU skips the air).
     pub active: bool,
     /// How many particles are in each cell (as the frame starts).
     pub count: Vec<u16>,
     /// The pressure the particles feel (see `FELT_TIME`).
     pub felt: Vec<f32>,
+    /// Explosions waiting for room to go off in (see `deposit_pending`): where, the room their
+    /// gas takes up (cells), their fire, and how many frames they have waited.
+    pub pending: Vec<(Vec2, f32, f32, u8)>,
 }
 
 impl Gas {
@@ -155,17 +203,24 @@ impl Gas {
             v: vec![Vec2::ZERO; n],
             a: vec![[0.0; 4]; n],
             b: vec![[crate::sim::AMBIENT_TEMP, 0.0, 0.0, 0.0]; n],
+            c: vec![[0.0; 4]; n],
             src_a: vec![[0.0; 4]; n],
+            src_c: vec![[0.0; 4]; n],
+            src_d: vec![[0.0; 4]; n],
+            src_e: vec![[0.0; 4]; n],
+            d: vec![[0.0; 4]; n],
+            e: vec![[0.0; 4]; n],
             src_b: vec![[0.0; 4]; n],
             src_v: vec![[0.0; 4]; n],
             solid: vec![[0.0; 4]; n],
-            budget: vec![[0.0; 3]; nx.div_ceil(DROP_BLOCK) * ny.div_ceil(DROP_BLOCK)],
+            budget: vec![[0.0; NC]; nx.div_ceil(DROP_BLOCK) * ny.div_ceil(DROP_BLOCK)],
             reset: true,
             active: false,
-            expected: [0.0; 3],
-            fix: [1.0; 3],
+            expected: [0.0; NC],
+            fix: [1.0; NC],
             count: vec![0; n],
             felt: vec![0.0; n],
+            pending: Vec::new(),
         }
     }
 
@@ -176,15 +231,16 @@ impl Gas {
     /// What was to go in has gone up to the GPU: count it, and start afresh.
     pub fn sent(&mut self) {
         if self.reset {
-            self.expected = [0.0; 3];
+            self.expected = [0.0; NC];
         }
         for k in 0..self.len() {
-            self.expected[0] += self.src_a[k][0];
-            self.expected[1] += self.src_b[k][1];
-            self.expected[2] += self.src_b[k][2];
+            for (n, &g) in CONDENSING.iter().enumerate() {
+                let (field, ch) = (GASES[g].1, GASES[g].2);
+                self.expected[n] += self.field_src(field)[k][ch];
+            }
         }
         self.expected = self.expected.map(|e| e.max(0.0));
-        for s in [&mut self.src_a, &mut self.src_b, &mut self.src_v] {
+        for s in [&mut self.src_a, &mut self.src_b, &mut self.src_v, &mut self.src_c, &mut self.src_d, &mut self.src_e] {
             s.iter_mut().for_each(|c| *c = [0.0; 4]);
         }
         self.reset = false;
@@ -195,18 +251,22 @@ impl Gas {
         self.v.iter_mut().for_each(|v| *v = Vec2::ZERO);
         self.a.iter_mut().for_each(|a| *a = [0.0; 4]);
         self.b.iter_mut().for_each(|b| *b = [crate::sim::AMBIENT_TEMP, 0.0, 0.0, 0.0]);
-        for s in [&mut self.src_a, &mut self.src_b, &mut self.src_v] {
+        self.c.iter_mut().for_each(|c| *c = [0.0; 4]);
+        self.d.iter_mut().for_each(|d| *d = [0.0; 4]);
+        self.e.iter_mut().for_each(|e| *e = [0.0; 4]);
+        for s in [&mut self.src_a, &mut self.src_b, &mut self.src_v, &mut self.src_c, &mut self.src_d, &mut self.src_e] {
             s.iter_mut().for_each(|c| *c = [0.0; 4]);
         }
-        self.budget.iter_mut().for_each(|b| *b = [0.0; 3]);
-        self.expected = [0.0; 3];
-        self.fix = [1.0; 3];
+        self.budget.iter_mut().for_each(|b| *b = [0.0; NC]);
+        self.expected = [0.0; NC];
+        self.fix = [1.0; NC];
         self.felt.iter_mut().for_each(|f| *f = 0.0);
+        self.pending.clear();
         self.reset = true;
         self.active = false;
     }
 
-    fn cell(&self, p: Vec2) -> Option<usize> {
+    pub(crate) fn cell(&self, p: Vec2) -> Option<usize> {
         if p.x < 0.0 || p.y < 0.0 {
             return None;
         }
@@ -214,12 +274,12 @@ impl Gas {
         (x < self.nx && y < self.ny).then(|| y * self.nx + x)
     }
 
-    fn centre(&self, k: usize) -> Vec2 {
+    pub(crate) fn centre(&self, k: usize) -> Vec2 {
         Vec2::new((k % self.nx) as f32 + 0.5, (k / self.nx) as f32 + 0.5) * CELL
     }
 
     /// The air cells beside cell `k` (not filled by particles): up to four.
-    fn open_beside(&self, k: usize) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn open_beside(&self, k: usize) -> impl Iterator<Item = usize> + '_ {
         let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32);
         [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().filter_map(move |(dx, dy)| {
             let (a, b) = (x + dx, y + dy);
@@ -296,6 +356,11 @@ impl Gas {
         }
     }
 
+    /// The room (in cells) gas making `pressure` takes up (`pressure` as the Blast tool's).
+    pub(crate) fn room_for(pressure: f32) -> f32 {
+        pressure * BLAST / (SOUND_SPEED * SOUND_SPEED)
+    }
+
     /// A burst of `pressure` in a circle (strongest in the middle): it spreads out as a wave.
     pub fn blast(&mut self, c: Vec2, r: f32, pressure: f32) {
         let add = pressure * BLAST / (SOUND_SPEED * SOUND_SPEED);
@@ -305,6 +370,78 @@ impl Gas {
             self.src_v[k][2] += add * w;
         }
         self.active = true;
+    }
+
+    /// Fire, and gas taking up `room` cells, put into the open cell nearest `p` (within `reach`
+    /// cells; level or up preferred). False if every cell that near is filled.
+    pub(crate) fn deposit(&mut self, p: Vec2, reach: i32, room: f32, fire: f32) -> bool {
+        let Some(k) = self.cell(p) else { return true };
+        let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32);
+        let mut best = (f32::INFINITY, usize::MAX);
+        for dy in -reach..=reach {
+            for dx in -reach..=reach {
+                let (a, b) = (x + dx, y + dy);
+                if a < 0 || b < 0 || a as usize >= self.nx || b as usize >= self.ny {
+                    continue;
+                }
+                let j = b as usize * self.nx + a as usize;
+                if self.solid[j][0] > 0.5 {
+                    continue;
+                }
+                let d = (dx * dx + dy * dy) as f32 + if dy > 0 { 0.5 } else { 0.0 };
+                if d < best.0 {
+                    best = (d, j);
+                }
+            }
+        }
+        if best.1 == usize::MAX {
+            return false;
+        }
+        let j = best.1;
+        self.src_v[j][2] += room;
+        self.src_a[j][2] += fire;
+        self.active = true;
+        true
+    }
+
+    /// Fire, and gas taking up `room` cells, spread over the open cells within `r` of `p`
+    /// (more near the middle); if none is that near, into the nearest open cell within `reach`.
+    pub(crate) fn deposit_around(&mut self, p: Vec2, r: f32, reach: i32, room: f32, fire: f32) -> bool {
+        let mut cells = Vec::new();
+        self.each_in(p, r, |k, w| cells.push((k, w + 0.1)));
+        cells.retain(|&(k, _)| self.solid[k][0] < 0.5);
+        let total: f32 = cells.iter().map(|c| c.1).sum();
+        if total <= 0.0 {
+            return self.deposit(p, reach, room, fire);
+        }
+        for (k, w) in cells {
+            let share = w / total;
+            self.src_v[k][2] += room * share;
+            self.src_a[k][2] += fire * share;
+        }
+        self.active = true;
+        true
+    }
+
+    /// Explosions waiting for room: each goes off in the open cell nearest it, once there is
+    /// one (the charge itself gone, its hollow is open air); one still shut in after
+    /// `PENDING_FRAMES` goes off without (its fire in the open air further off, if any). Those
+    /// that went off are handed back (where, and the room their gas takes up): they also throw
+    /// what is round them (see `World::burst_kick`).
+    fn deposit_pending(&mut self) -> Vec<(Vec2, f32)> {
+        let pending = std::mem::take(&mut self.pending);
+        let mut went = Vec::new();
+        for (p, room, fire, age) in pending {
+            if self.deposit(p, PENDING_REACH, room, fire) {
+                went.push((p, room));
+            } else if age < PENDING_FRAMES {
+                self.pending.push((p, room, fire, age + 1));
+            } else {
+                self.deposit(p, 2 * PENDING_REACH, 0.0, fire);
+                went.push((p, room));
+            }
+        }
+        went
     }
 
     /// The air in a circle pushed towards velocity `v` (strongest in the middle).
@@ -319,9 +456,46 @@ impl Gas {
         self.active = true;
     }
 
+    /// A field of amounts (0: `a`, 1: `b`, 2: `c`, 3: `d`, 4: `e`).
+    pub fn field(&self, field: usize) -> &Vec<[f32; 4]> {
+        match field {
+            0 => &self.a,
+            1 => &self.b,
+            2 => &self.c,
+            3 => &self.d,
+            _ => &self.e,
+        }
+    }
+
+    /// What goes into a field this frame.
+    fn field_src(&self, field: usize) -> &Vec<[f32; 4]> {
+        match field {
+            0 => &self.src_a,
+            1 => &self.src_b,
+            2 => &self.src_c,
+            3 => &self.src_d,
+            _ => &self.src_e,
+        }
+    }
+
+    pub(crate) fn field_src_mut(&mut self, field: usize) -> &mut Vec<[f32; 4]> {
+        match field {
+            0 => &mut self.src_a,
+            1 => &mut self.src_b,
+            2 => &mut self.src_c,
+            3 => &mut self.src_d,
+            _ => &mut self.src_e,
+        }
+    }
+
+    /// How much gas (all kinds) is in cell `k`.
+    pub fn gas_in_cell(&self, k: usize) -> f32 {
+        SLOTS.iter().map(|&(f, ch)| self.field(f)[k][ch]).sum()
+    }
+
     /// How much of every gas there is in all.
     fn total(&self) -> f32 {
-        self.a.iter().map(|a| a[0] + a[1] + a[2] + a[3]).sum::<f32>() + self.b.iter().map(|b| b[1] + b[2]).sum::<f32>()
+        (0..self.len()).map(|k| self.gas_in_cell(k)).sum()
     }
 }
 
@@ -346,11 +520,7 @@ impl World {
             keep[i] = false;
             let Some(k) = g.cell(self.pos[i]) else { continue };
             any_gas = true;
-            if field == 0 {
-                g.src_a[k][ch] += GAS_PER_PARTICLE;
-            } else {
-                g.src_b[k][ch] += GAS_PER_PARTICLE;
-            }
+            g.field_src_mut(field)[k][ch] += GAS_PER_PARTICLE;
             g.src_b[k][0] += self.temp[i] * GAS_PER_PARTICLE;
             g.src_b[k][3] += GAS_PER_PARTICLE;
             let v = self.vel[i];
@@ -427,10 +597,10 @@ impl World {
                 if !g.buried(k) {
                     continue;
                 }
-                let (a, b) = (g.a[k], g.b[k]);
-                let (sa, sb) = (g.src_a[k], g.src_b[k]);
-                let here = a.iter().sum::<f32>() + b[1] + b[2];
-                let fresh = sa.iter().sum::<f32>() + sb[1] + sb[2];
+                let (a, b, cc, dd, ee) = (g.a[k], g.b[k], g.c[k], g.d[k], g.e[k]);
+                let (sa, sb, sc, sd, se) = (g.src_a[k], g.src_b[k], g.src_c[k], g.src_d[k], g.src_e[k]);
+                let here = g.gas_in_cell(k);
+                let fresh = sa.iter().sum::<f32>() + sb[1] + sb[2] + sc.iter().sum::<f32>() + sd.iter().sum::<f32>() + se.iter().sum::<f32>();
                 if here + fresh < 1e-4 {
                     continue;
                 }
@@ -452,11 +622,19 @@ impl World {
                 // (or, at the world's edge, is lost).
                 g.src_a[k] = a.map(|x| -x);
                 g.src_b[k] = [0.0, -b[1], -b[2], 0.0];
+                g.src_c[k] = cc.map(|x| -x);
+                g.src_d[k] = dd.map(|x| -x);
+                g.src_e[k] = ee.map(|x| -x);
                 let expand = std::mem::take(&mut g.src_v[k][2]);
                 if let Some(j) = to {
-                    let moved = a[0] + a[1] + b[1] + b[2];
+                    let moved = a[0] + a[1] + b[1] + b[2] + cc.iter().sum::<f32>() + dd.iter().sum::<f32>() + ee.iter().sum::<f32>();
                     for c in 0..2 {
                         g.src_a[j][c] += a[c] + sa[c];
+                    }
+                    for c in 0..4 {
+                        g.src_c[j][c] += cc[c] + sc[c];
+                        g.src_d[j][c] += dd[c] + sd[c];
+                        g.src_e[j][c] += ee[c] + se[c];
                     }
                     g.src_b[j][0] += sb[0] + b[0] * moved;
                     g.src_b[j][1] += b[1] + sb[1];
@@ -491,9 +669,14 @@ impl World {
                 g.src_v[j][2] += PUMP_FLOW * power * short * dt / open.len() as f32;
             }
         }
+        // Explosions go off where there is room for them now.
+        let went = if g.pending.is_empty() { Vec::new() } else { g.deposit_pending() };
         g.count = count.iter().map(|&c| c.min(u16::MAX as u32) as u16).collect();
         if any_gas || hot || pumps || std::env::var("AIR_ON").is_ok() {
             g.active = true;
+        }
+        if !went.is_empty() {
+            self.burst_kick(&went);
         }
         // What the particles feel of the pressure (`FELT_TIME`, `FELT_MIN`).
         let ease = 1.0 - (-dt / FELT_TIME.max(1e-3)).exp();
@@ -508,6 +691,10 @@ impl World {
             for i in 0..self.pos.len() {
                 let shove = self.air_push(i, dt);
                 self.vel[i] += shove * dt;
+                // (Pushed hard, a settled grain is woken: else the pile holds it still.)
+                if shove.length_squared() * dt * dt > 1.0 {
+                    self.still[i] = 0;
+                }
             }
         }
     }
@@ -553,31 +740,31 @@ impl World {
         // the next frame starts.
         {
             let g = &mut self.gas;
-            let mut actual = [0.0f32; 3];
-            for k in 0..g.len() {
-                actual[0] += g.a[k][0];
-                actual[1] += g.b[k][1];
-                actual[2] += g.b[k][2];
+            let mut actual = [0.0f32; NC];
+            for (n, &gi) in CONDENSING.iter().enumerate() {
+                let (field, ch) = (GASES[gi].1, GASES[gi].2);
+                actual[n] = g.field(field).iter().map(|v| v[ch]).sum();
             }
-            for n in 0..3 {
+            for n in 0..NC {
                 g.fix[n] = if actual[n] > 1e-3 { (g.expected[n] / actual[n]).clamp(0.0, 2.0) } else { 1.0 };
                 g.expected[n] = actual[n] * g.fix[n];
             }
         }
         // Heat and wind: each particle beside open air.
-        let heat = 1.0 - (-AIR_HEAT * dt).exp();
         for i in 0..self.pos.len() {
             let Some(k) = self.gas.cell(self.pos[i]) else { continue };
-            let (mut t, mut v, mut c) = (0.0f32, Vec2::ZERO, 0.0f32);
+            let (mut t, mut v, mut fire, mut c) = (0.0f32, Vec2::ZERO, 0.0f32, 0.0f32);
             for j in self.gas.open_beside(k) {
                 t += self.gas.b[j][0];
                 v += self.gas.v[j];
+                fire += self.gas.a[j][2];
                 c += 1.0;
             }
             if c == 0.0 {
                 continue;
             }
             let (t, v) = (t / c, v / c);
+            let heat = 1.0 - (-(AIR_HEAT + FLAME_TOUCH * (fire / c).min(1.0)) * dt).exp();
             let p = self.mat[i].props();
             let felt = crate::thermal::felt(self.mat[i], self.temp[i]);
             self.temp[i] += (t - felt) * heat / p.heat_capacity.max(0.05);
@@ -593,23 +780,20 @@ impl World {
         let g = &mut self.gas;
         let bx = g.nx.div_ceil(DROP_BLOCK);
         // Per block and gas: the open cell with the most of it (where a drop forms).
-        let mut best = vec![[(0.0f32, usize::MAX); 3]; g.budget.len()];
+        let mut best = vec![[(0.0f32, usize::MAX); NC]; g.budget.len()];
         for k in 0..g.len() {
             let t = g.b[k][0];
             let blk = (k / g.nx / DROP_BLOCK) * bx + (k % g.nx) / DROP_BLOCK;
-            for (n, &(m, field, ch)) in [GASES[0], GASES[4], GASES[5]].iter().enumerate() {
+            for (n, &gi) in CONDENSING.iter().enumerate() {
+                let (m, field, ch) = GASES[gi];
                 let Some(freeze) = m.props().freeze else { continue };
-                let amount = if field == 0 { g.a[k][ch] } else { g.b[k][ch] };
+                let amount = g.field(field)[k][ch];
                 if t >= freeze.at || amount < 1e-3 {
                     continue;
                 }
                 let under = ((freeze.at - t) / CONDENSE_SPAN).clamp(0.0, 1.0);
                 let c = amount * (1.0 - (-CONDENSE_RATE * under * dt).exp());
-                if field == 0 {
-                    g.src_a[k][ch] -= c;
-                } else {
-                    g.src_b[k][ch] -= c;
-                }
+                g.field_src_mut(field)[k][ch] -= c;
                 // (The room it took up goes with it: a sealed box of steam loses its pressure
                 // as it cools.)
                 g.src_v[k][2] -= c / GAS_PER_PARTICLE * BOIL_EXPAND;
@@ -620,7 +804,7 @@ impl World {
             }
         }
         for blk in 0..g.budget.len() {
-            for (n, m) in [GASES[0].0, GASES[4].0, GASES[5].0].into_iter().enumerate() {
+            for (n, m) in CONDENSING.iter().map(|&gi| GASES[gi].0).enumerate() {
                 let (_, k) = best[blk][n];
                 let Some(freeze) = m.props().freeze else { continue };
                 if g.budget[blk][n] >= GAS_PER_PARTICLE && k != usize::MAX {

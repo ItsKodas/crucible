@@ -69,6 +69,13 @@ pub struct Link {
     pub made: f32,
 }
 
+impl Link {
+    /// A new link, at rest `rest` apart.
+    pub fn new(a: u32, b: u32, rest: f32) -> Self {
+        Self { a, b, rest, made: rest }
+    }
+}
+
 /// Metal welds to metal it slams into faster than this (units/s: about what a drop of 35
 /// units reaches), across gaps up to `WELD_REACH` diameters (so the weld has some depth), and
 /// to metal it touches (`WELD_TOUCH`) once both are this share of the way to melting (white
@@ -197,6 +204,17 @@ pub(crate) fn metal_strength(m: Material, temp: f32) -> f32 {
     metal_strength_at(m, temp)
 }
 
+/// How much of its stiffness a link of `kind` keeps with its end of `m` at `temp`: rubber
+/// softens as it warms towards melting; everything else keeps all of it.
+pub(crate) fn link_warmth(kind: Linkage, m: Material, temp: f32) -> f32 {
+    let melt = m.props().melt.map_or(f32::INFINITY, |p| p.at);
+    if kind.weave != Weave::Solid || kind.plastic.is_some() || !melt.is_finite() {
+        return 1.0;
+    }
+    let x = ((temp - SOFT_FROM) / (melt - SOFT_FROM)).clamp(0.0, 1.0);
+    ((1.0 - x) * (1.0 - x)).max(SOFTEST)
+}
+
 fn metal_strength_at(m: Material, temp: f32) -> f32 {
     let melt = m.props().melt.map_or(1500.0, |p| p.at);
     let x = ((temp - 20.0) / (melt - 20.0)).clamp(0.0, 1.0);
@@ -278,7 +296,7 @@ impl World {
                 // (Never shorter than the particles' own width: contacts push them that far
                 // apart at once, which would read as a stretch and snap the link.)
                 let rest = d.length().max(DIAMETER);
-                self.links.push(Link { a: i as u32, b: j as u32, rest, made: rest });
+                self.links.push(Link::new(i as u32, j as u32, rest));
             }
         }
     }
@@ -305,7 +323,7 @@ impl World {
             let count = others.len();
             for step in 0..count {
                 let k = others[if pass % 2 == 0 { step } else { count - 1 - step }];
-                let Link { a, b, rest, made } = self.links[k];
+                let Link { a, b, rest, made, .. } = self.links[k];
                 let (a, b) = (a as usize, b as usize);
                 let (ma, mb) = (self.mat[a], self.mat[b]);
                 let kind = ma.props().link.or(mb.props().link);
@@ -678,7 +696,9 @@ impl World {
             }
             r
         }
-        for l in &self.links {
+        // (Metal to metal only: a rope tied between two pieces doesn't make them one.)
+        let metal = |i: u32| self.mat[i as usize].props().link.is_some_and(|k| k.plastic.is_some());
+        for l in self.links.iter().filter(|l| metal(l.a) && metal(l.b)) {
             let (ra, rb) = (find(&mut parent, l.a), find(&mut parent, l.b));
             if ra != rb {
                 parent[ra as usize] = rb;
@@ -713,7 +733,7 @@ impl World {
                 let d2 = sp.d(self.pos[j] - self.pos[i]).length_squared();
                 if d2 < r2 && kin(i, j) && tied.insert((i.min(j) as u32, i.max(j) as u32)) {
                     let rest = d2.sqrt().max(METAL_SHORTEST * DIAMETER);
-                    new.push(Link { a: i as u32, b: j as u32, rest, made: rest });
+                    new.push(Link::new(i as u32, j as u32, rest));
                 }
             }
         }
@@ -777,7 +797,7 @@ impl World {
             }
             if tied.insert((i.min(j) as u32, i.max(j) as u32)) {
                 let rest = len.max(METAL_SHORTEST * DIAMETER);
-                self.links.push(Link { a: i as u32, b: j as u32, rest, made: rest });
+                self.links.push(Link::new(i as u32, j as u32, rest));
             }
         }
     }
