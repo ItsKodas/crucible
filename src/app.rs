@@ -106,9 +106,24 @@ fn apply_once(world: &mut World, tool: Tool, area: &Area, target: f32, instant: 
             world.spawn_in(area, m);
         }
         // A one-off dose, as a third of a second of the tool held.
-        Tool::Temperature if instant => world.set_temperature_in(area, target),
-        Tool::Temperature => world.temper_in(area, target, 0.33),
-        Tool::Erase => world.erase_in(area),
+        Tool::Temperature if instant => {
+            world.set_temperature_in(area, target);
+            if crate::gpu::active() {
+                world.gas.temper_in(area, target, 0.0, true);
+            }
+        }
+        Tool::Temperature => {
+            world.temper_in(area, target, 0.33);
+            if crate::gpu::active() {
+                world.gas.temper_in(area, target, crate::sim::TEMPERING * 0.33, false);
+            }
+        }
+        Tool::Erase => {
+            world.erase_in(area);
+            if crate::gpu::active() {
+                world.gas.erase_in(area);
+            }
+        }
         Tool::Spark => {
             let volts = world.params.voltage;
             world.spark_in(area, volts);
@@ -366,6 +381,8 @@ pub async fn run() {
     let timings = std::env::args().any(|a| a == "--timings");
     let mut timings_last = 0u64;
     let mut present_ms = Smooth(0.0);
+    // How fast the simulation runs against real time when it can't keep up (1: it keeps up).
+    let mut sim_speed = Smooth(1.0);
     let mut last_stats = world.stats;
     let mut renderer = Renderer::new();
 
@@ -774,9 +791,26 @@ pub async fn run() {
                     Tool::Paint(m) => {
                         world.spawn_in(&here, m);
                     }
-                    Tool::Temperature if c.instant => world.set_temperature_in(&here, c.temperature),
-                    Tool::Temperature => world.temper_in(&here, c.temperature, frame_dt),
-                    Tool::Erase => world.erase_in(&here),
+                    // (On the GPU engine gases are the air's, not particles: the tools work on
+                    // the air under them too.)
+                    Tool::Temperature if c.instant => {
+                        world.set_temperature_in(&here, c.temperature);
+                        if crate::gpu::active() {
+                            world.gas.temper_in(&here, c.temperature, 0.0, true);
+                        }
+                    }
+                    Tool::Temperature => {
+                        world.temper_in(&here, c.temperature, frame_dt);
+                        if crate::gpu::active() {
+                            world.gas.temper_in(&here, c.temperature, crate::sim::TEMPERING * frame_dt, false);
+                        }
+                    }
+                    Tool::Erase => {
+                        world.erase_in(&here);
+                        if crate::gpu::active() {
+                            world.gas.erase_in(&here);
+                        }
+                    }
                     Tool::Spark => {
                         if pressed[k] || c.constant {
                             let volts = world.params.voltage;
@@ -784,7 +818,12 @@ pub async fn run() {
                         }
                     }
                     // Fling particles with the mouse's velocity.
-                    Tool::Fling => world.push_in(&here, mouse_v * 0.8),
+                    Tool::Fling => {
+                        world.push_in(&here, mouse_v * 0.8);
+                        if crate::gpu::active() {
+                            world.gas.push_in(&here, mouse_v * 0.8);
+                        }
+                    }
                     // Blow along the stroke; held still, keep blowing the way it last went.
                     Tool::Wind => {
                         if pressed[k] {
@@ -834,6 +873,10 @@ pub async fn run() {
                             world.drag = Some((world.grab(&here), mouse));
                         } else if let Some(d) = world.drag.as_mut() {
                             d.1 = mouse;
+                        }
+                        // (The air under it, gases and all, goes along with the cursor.)
+                        if crate::gpu::active() {
+                            world.gas.push_in(&here, mouse_v);
                         }
                     }
                 }
@@ -1044,9 +1087,24 @@ pub async fn run() {
                 }
             })
             .unwrap_or_default();
-        // The air pressure under the cursor, when it is off the open air's.
+        // The air under the cursor: its temperature, pressure and what gas is in it (GPU engine).
+        let air = (!over_ui && crate::gpu::active()).then(|| world.gas.cell(mouse)).flatten().map(|k| {
+            let g = &world.gas;
+            let atm = crate::gas::atmospheres(g.b[k][3]);
+            let gas = crate::gas::GASES
+                .iter()
+                .map(|&(m, f, ch)| (m, g.field(f)[k][ch]))
+                .filter(|&(_, a)| a > 0.02)
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(m, _)| format!(", {}", m.name().to_lowercase()))
+                .unwrap_or_default();
+            format!("air {}, {atm:.2} atm{gas}", scene::temperature_text(g.b[k][0]))
+        });
         let pressure = world.air.pressure_at(mouse);
-        let probe = if over_ui || pressure.abs() < 20.0 {
+        let probe = if let Some(air) = air {
+            if probe.is_empty() { air } else { format!("{probe}
+{air}") }
+        } else if over_ui || pressure.abs() < 20.0 {
             probe
         } else if probe.is_empty() {
             format!("air pressure {pressure:+.0}")
@@ -1061,6 +1119,8 @@ pub async fn run() {
             };
             let info = hud::Info {
                 fps: get_fps(),
+                speed: sim_speed.0,
+                cursor: vec2(mx, my),
                 particles: world.len(),
                 probe,
                 world: Rect::new(view.ox, view.oy, world.width * view.scale, world.height * view.scale),
@@ -1265,6 +1325,10 @@ pub async fn run() {
                     accumulator = 0.0;
                     break;
                 }
+            }
+            // (Against the time scale asked for: slow motion picked on purpose isn't "behind".)
+            if frame_dt > 0.0 && c.time_scale > 0.0 {
+                sim_speed.add((steps as f32 * DT / (frame_dt * c.time_scale)).min(1.0));
             }
         }
 

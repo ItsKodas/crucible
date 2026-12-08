@@ -53,6 +53,12 @@ struct Params {
     sep_spring: f32,
     // Metal's pieces: their runs in `ranges`, after the rigid pieces', start here.
     metal_from: u32,
+    // The world's edges: 0 walls, 1 none (what leaves is gone), 2 loop (leave one side, come
+    // back on the other).
+    edges: u32,
+    _e0: u32,
+    _e1: u32,
+    _e2: u32,
 };
 
 // One material: how it moves. kind: 0 off, 1 liquid, 2 solid grains, 3 fixed.
@@ -127,7 +133,42 @@ fn body(i: u32) -> u32 {
     return mat[i] >> 8u;
 }
 
+// In a looped world: the shortest way from one point to another (round the join or not), and
+// a point brought back inside the world.
+fn wrapd(d: vec2f) -> vec2f {
+    if (P.edges != 2u) {
+        return d;
+    }
+    return d - P.world * round(d / P.world);
+}
+
+fn wrap_pos(p: vec2f) -> vec2f {
+    if (P.edges != 2u) {
+        return p;
+    }
+    return p - P.world * floor(p / P.world);
+}
+
+// The grid cell `dx`, `dy` from cell `c` (round the join in a looped world), or -1 past the
+// world's edge.
+fn near_cell(c: vec2i, dx: i32, dy: i32) -> i32 {
+    var n = c + vec2i(dx, dy);
+    let g = vec2i(i32(P.gw), i32(P.gh));
+    if (P.edges == 2u) {
+        n = (n % g + g) % g;
+    } else if (n.x < 0 || n.y < 0 || n.x >= g.x || n.y >= g.y) {
+        return -1;
+    }
+    return n.y * g.x + n.x;
+}
+
 fn cell_of(p: vec2f) -> vec2i {
+    // (Looped, the cells fit the world exactly, each at least `h` across, so the cells either
+    // side of the join are each other's neighbours.)
+    if (P.edges == 2u) {
+        let c = vec2i(floor(wrap_pos(p) / (P.world / vec2f(f32(P.gw), f32(P.gh)))));
+        return clamp(c, vec2i(0, 0), vec2i(i32(P.gw) - 1, i32(P.gh) - 1));
+    }
     let c = vec2i(floor(p / P.h));
     return clamp(c, vec2i(0, 0), vec2i(i32(P.gw) - 1, i32(P.gh) - 1));
 }
@@ -143,6 +184,10 @@ fn wall() -> f32 {
 }
 
 fn keep_in(p: vec2f) -> vec2f {
+    // (No edge, nothing holds it in; looped, it is brought round once a substep, in `finish`.)
+    if (P.edges != 0u) {
+        return p;
+    }
     return clamp(p, vec2f(RADIUS + wall(), RADIUS), P.world - vec2f(RADIUS, RADIUS));
 }
 
@@ -246,11 +291,11 @@ fn lambda(@builtin(global_invocation_id) id: vec3u) {
     var sum_g2 = 0.0;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
-            let nc = c + vec2i(dx, dy);
-            if (nc.x < 0 || nc.y < 0 || nc.x >= i32(P.gw) || nc.y >= i32(P.gh)) {
+            let cn = near_cell(c, dx, dy);
+            if (cn < 0) {
                 continue;
             }
-            let ci = u32(nc.y) * P.gw + u32(nc.x);
+            let ci = u32(cn);
             let count = min(atomicLoad(&cnt[ci]), P.cap);
             for (var k = 0u; k < count; k++) {
                 let j = items[ci * P.cap + k];
@@ -261,7 +306,7 @@ fn lambda(@builtin(global_invocation_id) id: vec3u) {
                 if (mj.kind == 0u) {
                     continue;
                 }
-                let d = p - pred[j];
+                let d = wrapd(p - pred[j]);
                 let r2 = dot(d, d);
                 if (r2 < h2) {
                     rho += poly6(r2);
@@ -302,11 +347,11 @@ fn solve(@builtin(global_invocation_id) id: vec3u) {
     var any_liquid = i_liquid;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
-            let nc = c + vec2i(dx, dy);
-            if (nc.x < 0 || nc.y < 0 || nc.x >= i32(P.gw) || nc.y >= i32(P.gh)) {
+            let cn = near_cell(c, dx, dy);
+            if (cn < 0) {
                 continue;
             }
-            let ci = u32(nc.y) * P.gw + u32(nc.x);
+            let ci = u32(cn);
             let count = min(atomicLoad(&cnt[ci]), P.cap);
             for (var k = 0u; k < count; k++) {
                 let j = items[ci * P.cap + k];
@@ -318,7 +363,7 @@ fn solve(@builtin(global_invocation_id) id: vec3u) {
                 if (mj.kind == 0u || (!i_liquid && mj.kind != 1u)) {
                     continue;
                 }
-                let d = p - pred[j];
+                let d = wrapd(p - pred[j]);
                 let r2 = dot(d, d);
                 if (r2 >= h2 || r2 < 1e-12) {
                     continue;
@@ -379,11 +424,11 @@ fn touch_at(i: u32, solids_only: bool) {
     var wet = false;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
-            let nc = c + vec2i(dx, dy);
-            if (nc.x < 0 || nc.y < 0 || nc.x >= i32(P.gw) || nc.y >= i32(P.gh)) {
+            let cn = near_cell(c, dx, dy);
+            if (cn < 0) {
                 continue;
             }
-            let ci = u32(nc.y) * P.gw + u32(nc.x);
+            let ci = u32(cn);
             let count = min(atomicLoad(&cnt[ci]), P.cap);
             for (var k = 0u; k < count; k++) {
                 let j = items[ci * P.cap + k];
@@ -396,7 +441,7 @@ fn touch_at(i: u32, solids_only: bool) {
                 if (mj.kind == 0u || (i_liquid && j_liquid) || (body(i) != 0u && body(i) == body(j))) {
                     continue;
                 }
-                let d = p - pred[j];
+                let d = wrapd(p - pred[j]);
                 let r2 = dot(d, d);
                 if (j_liquid && r2 < 2.25 * DIAMETER * DIAMETER) {
                     wet = true;
@@ -559,7 +604,8 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
         }
     }
     vel[i] = v;
-    pos[i] = pred[i];
+    pos[i] = wrap_pos(pred[i]);
+    pred[i] = pos[i];
 }
 
 // Liquids: XSPH viscosity (velocity eased towards the neighbours') and surface tension as
@@ -585,18 +631,18 @@ fn viscosity(@builtin(global_invocation_id) id: vec3u) {
     var pull = vec2f(0.0, 0.0);
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
-            let nc = c + vec2i(dx, dy);
-            if (nc.x < 0 || nc.y < 0 || nc.x >= i32(P.gw) || nc.y >= i32(P.gh)) {
+            let cn = near_cell(c, dx, dy);
+            if (cn < 0) {
                 continue;
             }
-            let ci = u32(nc.y) * P.gw + u32(nc.x);
+            let ci = u32(cn);
             let count = min(atomicLoad(&cnt[ci]), P.cap);
             for (var k = 0u; k < count; k++) {
                 let j = items[ci * P.cap + k];
                 if (j == i || (mat[j] & 255u) != mi_id) {
                     continue;
                 }
-                let d = pos[j] - p;
+                let d = wrapd(pos[j] - p);
                 let r2 = dot(d, d);
                 if (r2 >= h2) {
                     continue;
@@ -659,20 +705,22 @@ fn total(t: u32) {
 fn fit_shape(b: u32, t: u32, record: bool) {
     let r = ranges[b];
     let count = f32(r.y - r.x);
+    // (Measured from its first bit: a piece across a looped world's join stays whole.)
+    let anchor = pred[members[r.x]];
     var s = vec4f(0.0, 0.0, 0.0, 0.0);
     for (var k = r.x + t; k < r.y; k += 256u) {
         let i = members[k];
-        s += vec4f(pred[i], rest[i]);
+        s += vec4f(wrapd(pred[i] - anchor), rest[i]);
     }
     sums[t] = s;
     total(t);
-    let c = sums[0].xy / count;
+    let c = anchor + sums[0].xy / count;
     let rc = sums[0].zw / count;
     workgroupBarrier();
     s = vec4f(0.0, 0.0, 0.0, 0.0);
     for (var k = r.x + t; k < r.y; k += 256u) {
         let i = members[k];
-        let p = pred[i] - c;
+        let p = wrapd(pred[i] - c);
         let q = rest[i] - rc;
         s += vec4f(p.x * q.x, p.x * q.y, p.y * q.x, p.y * q.y);
     }
@@ -690,7 +738,7 @@ fn fit_shape(b: u32, t: u32, record: bool) {
         }
         let q = rest[i] - rc;
         let goal = c + vec2f(cs * q.x - sn * q.y, sn * q.x + cs * q.y);
-        pred[i] = goal;
+        pred[i] += wrapd(goal - pred[i]);
     }
 }
 
@@ -711,20 +759,21 @@ fn shapes_record(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_ind
 fn rigid_vel(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
     let r = ranges[wg.x];
     let count = f32(r.y - r.x);
+    let anchor = pos[members[r.x]];
     var s = vec4f(0.0, 0.0, 0.0, 0.0);
     for (var k = r.x + t; k < r.y; k += 256u) {
         let i = members[k];
-        s += vec4f(pos[i], vel[i]);
+        s += vec4f(wrapd(pos[i] - anchor), vel[i]);
     }
     sums[t] = s;
     total(t);
-    let c = sums[0].xy / count;
+    let c = anchor + sums[0].xy / count;
     let v = sums[0].zw / count;
     workgroupBarrier();
     s = vec4f(0.0, 0.0, 0.0, 0.0);
     for (var k = r.x + t; k < r.y; k += 256u) {
         let i = members[k];
-        let q = pos[i] - c;
+        let q = wrapd(pos[i] - c);
         let u = vel[i] - v;
         s += vec4f(q.x * u.y - q.y * u.x, dot(q, q), 0.0, 0.0);
     }
@@ -733,7 +782,7 @@ fn rigid_vel(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) 
     let spin = sums[0].x / max(sums[0].y, 1e-6);
     for (var k = r.x + t; k < r.y; k += 256u) {
         let i = members[k];
-        let q = pos[i] - c;
+        let q = wrapd(pos[i] - c);
         vel[i] = v + vec2f(-q.y, q.x) * spin;
     }
 }
@@ -796,7 +845,7 @@ fn creep_links(t: u32) {
         }
         let c = max(mats[mat[l.a] & 255u].creep, mats[mat[l.b] & 255u].creep);
         if (c > 0.0) {
-            let len = length(pred[l.b] - pred[l.a]);
+            let len = length(wrapd(pred[l.b] - pred[l.a]));
             links[k].rest = max(l.rest + (len - l.rest) * c, 0.9 * DIAMETER);
         }
     }
@@ -828,7 +877,7 @@ fn links_all(@builtin(local_invocation_index) t: u32) {
                 if (wa + wb <= 0.0) {
                     continue;
                 }
-                let d = pred[l.b] - pred[l.a];
+                let d = wrapd(pred[l.b] - pred[l.a]);
                 let len = length(d);
                 if (len < 1e-6 || (l.k < 0.0 && len <= l.rest)) {
                     continue;
@@ -873,20 +922,22 @@ fn turn(v: vec2f, c: f32, s: f32) -> vec2f {
 fn fit_metal(b: u32, t: u32, take: bool) {
     let r = ranges[P.metal_from + b];
     let count = f32(r.y - r.x);
+    // (Measured from its first bit: a piece across a looped world's join stays whole.)
+    let anchor = pred[members[r.x]];
     var s = vec4f(0.0, 0.0, 0.0, 0.0);
     for (var k = r.x + t; k < r.y; k += 256u) {
         let i = members[k];
-        s += vec4f(pred[i], rest[i]);
+        s += vec4f(wrapd(pred[i] - anchor), rest[i]);
     }
     sums[t] = s;
     total(t);
-    let c = sums[0].xy / count;
+    let c = anchor + sums[0].xy / count;
     let rc = sums[0].zw / count;
     workgroupBarrier();
     s = vec4f(0.0, 0.0, 0.0, 0.0);
     for (var k = r.x + t; k < r.y; k += 256u) {
         let i = members[k];
-        let p = pred[i] - c;
+        let p = wrapd(pred[i] - c);
         let q = rest[i] - rc;
         s += vec4f(p.x * q.x, p.x * q.y, p.y * q.x, p.y * q.y);
     }
@@ -899,7 +950,7 @@ fn fit_metal(b: u32, t: u32, take: bool) {
     for (var k = r.x + t; k < r.y; k += 256u) {
         let i = members[k];
         let m = mats[mat[i] & 255u];
-        let d = pred[i] - (c + turn(rest[i] - rc, cs, sn));
+        let d = wrapd(pred[i] - (c + turn(rest[i] - rc, cs, sn)));
         // (The dent shows from the next pass on: pulled now by all of `d`, the piece's bits'
         // pulls still add up to nothing.)
         if (take) {
@@ -936,21 +987,21 @@ fn metal_fit(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let count = f32(s1 - s0 + 1u);
-    var c = pred[i];
+    var c = vec2f(0.0, 0.0);
     var rc = vec2f(0.0, 0.0);
     for (var k = s0; k < s1; k++) {
         let j = ment[k];
-        c += pred[j];
+        c += wrapd(pred[j] - pred[i]);
         rc += rest[j] - rest[i];
     }
-    c /= count;
+    c = pred[i] + c / count;
     rc /= count;
     var p = pred[i] - c;
     var q = -rc;
     var a = vec4f(p.x * q.x, p.x * q.y, p.y * q.x, p.y * q.y);
     for (var k = s0; k < s1; k++) {
         let j = ment[k];
-        p = pred[j] - c;
+        p = wrapd(pred[j] - c);
         q = rest[j] - rest[i] - rc;
         a += vec4f(p.x * q.x, p.x * q.y, p.y * q.x, p.y * q.y);
     }
@@ -977,12 +1028,12 @@ fn metal_goal(@builtin(global_invocation_id) id: vec3u) {
     let p = pred[i];
     var f = mfit[2u * i];
     var r = mfit[2u * i + 1u];
-    var shift = (f.xy + turn(-f.zw, r.x, r.y) - p) / f32(s1 - s0 + 1u);
+    var shift = wrapd(f.xy + turn(-f.zw, r.x, r.y) - p) / f32(s1 - s0 + 1u);
     for (var k = s0; k < s1; k++) {
         let j = ment[k];
         f = mfit[2u * j];
         r = mfit[2u * j + 1u];
-        shift += (f.xy + turn(rest[i] - rest[j] - f.zw, r.x, r.y) - p) / f32(moff[j + 1u] - moff[j] + 1u);
+        shift += wrapd(f.xy + turn(rest[i] - rest[j] - f.zw, r.x, r.y) - p) / f32(moff[j + 1u] - moff[j] + 1u);
     }
     let m = mats[mat[i] & 255u];
     pred[i] += shift * min(METAL_PULL * m.link_k * pvisc[i], 1.0);

@@ -140,6 +140,9 @@ struct Params {
     subs: u32,
     sep_spring: f32,
     metal_from: u32,
+    /// The world's edges (0 walls, 1 none, 2 loop).
+    edges: u32,
+    _e: [u32; 3],
 }
 
 #[repr(C)]
@@ -459,10 +462,19 @@ impl Gpu {
             crate::sim::GravityMode::Off => Vec2::ZERO,
             _ => p.gravity,
         };
+        // (Looped, the grid's cells fit the world exactly, each at least a cell across: see
+        // `cell_of` in gpu.wgsl.)
+        let edges = match p.edges {
+            crate::sim::Edges::Walls => 0,
+            crate::sim::Edges::Void => 1,
+            crate::sim::Edges::Loop => 2,
+        };
+        let (gw, gh) = if edges == 2 { (((world.width / CELL).floor() as u32).clamp(3, self.grid.0), ((world.height / CELL).floor() as u32).clamp(3, self.grid.1)) } else { self.grid };
         let params = Params {
             n: n as u32,
-            gw: self.grid.0,
-            gh: self.grid.1,
+            edges,
+            gw,
+            gh,
             cap: CAP,
             world: [world.width, world.height],
             dt: h,
@@ -494,6 +506,7 @@ impl Gpu {
             subs: substeps,
             sep_spring: std::env::var("RUBBER_SEP").ok().and_then(|v| v.parse().ok()).unwrap_or(SPRING_SEP),
             metal_from: 0,
+            _e: [0; 3],
         };
         // Viscosity is eased in per substep: the same blend over a frame as the CPU's.
         let mats: Vec<Mat> = Material::ALL
@@ -695,7 +708,7 @@ impl Gpu {
         }
         let t_enc = std::time::Instant::now();
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        enc.clear_buffer(&self.cells, (self.grid.0 * self.grid.1) as u64 * 4, Some(4));
+        enc.clear_buffer(&self.cells, (params.gw * params.gh) as u64 * 4, Some(4));
         {
             let groups = |count: u32| count.div_ceil(WG);
             let (np, nc) = (groups(n as u32), groups(self.grid.0 * self.grid.1));
@@ -719,9 +732,8 @@ impl Gpu {
                     if nbodies > 0 {
                         run(if it == 0 { "shapes_record" } else { "shapes" }, nbodies as u32);
                     }
-                    // Metal: its pieces (the first pass of a substep, with all of what hit or pulled at
-                    // it still there, takes the dents), then its
-                    // clusters.
+                    // Metal: its pieces (the first pass of a substep, with all of what hit or
+                    // pulled at it still there, takes the dents), then its clusters.
                     if nmetal > 0 {
                         run(if it == 0 { "metal_shape_take" } else { "metal_shape" }, nmetal as u32);
                         for _ in 0..metal_rounds {
@@ -815,6 +827,7 @@ impl Gpu {
         // Heat: the air's side, between touching particles, and states changing.
         world.gpu_heat(dt);
         world.gpu_machines(dt);
+        world.drop_outside();
     }
 
     /// A frame with no particles, only air.
@@ -871,12 +884,15 @@ fn metal_clusters(world: &mut World, n: usize) -> Clusters {
 
 /// A set of metal bits' fit: its middle now and in the rest shape, and how far it has turned.
 fn fit_bits(w: &World, set: &[u32]) -> (Vec2, Vec2, f32) {
+    let sp = w.space();
     let k = set.len() as f32;
-    let c = set.iter().map(|&i| w.pos[i as usize]).sum::<Vec2>() / k;
+    // (Measured from its first bit: a piece across a looped world's join stays whole.)
+    let anchor = w.pos[set[0] as usize];
+    let c = anchor + set.iter().map(|&i| sp.d(w.pos[i as usize] - anchor)).sum::<Vec2>() / k;
     let rc = set.iter().map(|&i| w.rest[i as usize]).sum::<Vec2>() / k;
     let (mut a, mut b) = (0.0f32, 0.0f32);
     for &i in set {
-        let (p, q) = (w.pos[i as usize] - c, w.rest[i as usize] - rc);
+        let (p, q) = (sp.d(w.pos[i as usize] - c), w.rest[i as usize] - rc);
         a += p.x * q.x + p.y * q.y;
         b += p.y * q.x - p.x * q.y;
     }
@@ -889,9 +905,10 @@ fn into_frame(w: &mut World, set: &[u32], to: (Vec2, Vec2, f32)) {
     let (cb, rcb, tb) = fit_bits(w, set);
     let (ca, rca, ta) = to;
     let (turn_b, back_a) = (Vec2::from_angle(tb), Vec2::from_angle(-ta));
+    let sp = w.space();
     for &k in set {
         let k = k as usize;
-        w.rest[k] = rca + back_a.rotate(cb + turn_b.rotate(w.rest[k] - rcb) - ca);
+        w.rest[k] = rca + back_a.rotate(sp.d(cb + turn_b.rotate(w.rest[k] - rcb) - ca));
     }
 }
 
@@ -923,12 +940,16 @@ fn place_metal(world: &mut World, last: &mut std::collections::HashMap<u32, u32>
             }
             let (ca, rca, ta) = to;
             let back = Vec2::from_angle(-ta);
+            let sp = world.space();
             for &i in &fresh {
-                world.rest[i as usize] = rca + back.rotate(world.pos[i as usize] - ca);
+                world.rest[i as usize] = rca + back.rotate(sp.d(world.pos[i as usize] - ca));
             }
-        } else {
+        } else if let Some(&first) = fresh.first() {
+            // (From its first bit, so one painted across a looped world's join is whole.)
+            let sp = world.space();
+            let anchor = world.pos[first as usize];
             for &i in &fresh {
-                world.rest[i as usize] = world.pos[i as usize];
+                world.rest[i as usize] = anchor + sp.d(world.pos[i as usize] - anchor);
             }
         }
         if known {
@@ -976,7 +997,7 @@ fn metal_join(world: &mut World, clusters: &Clusters, piece: &[u32], members: &[
             if j <= i || j >= n || piece[j] == u32::MAX || tied(i, j) {
                 continue;
             }
-            let gap = world.pos[j] - world.pos[i];
+            let gap = world.space().d(world.pos[j] - world.pos[i]);
             let d = gap.length();
             if d < 1e-4 {
                 continue;
@@ -1020,12 +1041,13 @@ fn metal_join(world: &mut World, clusters: &Clusters, piece: &[u32], members: &[
 /// stretched that far: a neck pulled thin), only if neither end is left with no links (no
 /// grain is stripped bare), or pulled plainly apart.
 fn tear(world: &mut World, which: &[usize], clusters: &Clusters) {
+    let sp = world.space();
     let mut torn = false;
     for &k in which {
         let l = world.links[k];
         let (a, b) = (l.a as usize, l.b as usize);
         let Some(kind) = world.mat[a].props().link.or(world.mat[b].props().link) else { continue };
-        if l.rest > 0.0 && world.pos[a].distance(world.pos[b]) > l.rest * kind.snaps_at {
+        if l.rest > 0.0 && sp.d(world.pos[a] - world.pos[b]).length() > l.rest * kind.snaps_at {
             world.links[k].rest = -1.0;
             world.snapped(a, b);
             torn = true;
@@ -1042,7 +1064,7 @@ fn tear(world: &mut World, which: &[usize], clusters: &Clusters) {
             continue;
         }
         let (Some(plastic), Some(_)) = (metal(world.mat[a]), metal(world.mat[b])) else { continue };
-        let len = world.pos[a].distance(world.pos[b]);
+        let len = sp.d(world.pos[a] - world.pos[b]).length();
         let rest = world.rest[a].distance(world.rest[b]);
         world.links[k].rest = rest;
         let drawn = rest / l.made - 1.0 > plastic.ductility;
@@ -1288,7 +1310,10 @@ impl GasGpu {
             fade: PRESSURE_FADE,
             edge_fade: EDGE_FADE,
             edge: EDGE_CELLS,
-            _p1: [std::env::var("AIR_FOLLOW").ok().and_then(|v| v.parse().ok()).unwrap_or(AIR_FOLLOW), 0.0],
+            _p1: [
+                std::env::var("AIR_FOLLOW").ok().and_then(|v| v.parse().ok()).unwrap_or(AIR_FOLLOW),
+                if p.edges == crate::sim::Edges::Loop { 1.0 } else { 0.0 },
+            ],
         };
         let b = self.bufs.as_ref().unwrap();
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));

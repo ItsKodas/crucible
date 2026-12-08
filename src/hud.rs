@@ -68,7 +68,7 @@ const RAIL_ICONS: [Icon; 8] = [Icon::Powder, Icon::Liquids, Icon::Solid, Icon::F
 pub(super) fn tool_ok(t: Tool) -> bool {
     match t {
         Tool::Paint(m) => crate::gpu::usable(m),
-        Tool::Erase | Tool::Fling | Tool::Drag | Tool::Temperature | Tool::Wind | Tool::Blast => true,
+        Tool::Erase | Tool::Fling | Tool::Drag | Tool::Temperature | Tool::Wind | Tool::Blast | Tool::Spark | Tool::Lightning => true,
         _ => !crate::gpu::active(),
     }
 }
@@ -115,7 +115,9 @@ pub(super) struct Hud {
     pub searching: bool,
     pub query: String,
     /// A name to show by the cursor this frame (hover help).
-    tip: Option<(String, Vec2)>,
+    /// The tooltip: its text, where it goes, and its top if it won't fit there (above what
+    /// it's for, so it doesn't cover it).
+    tip: Option<(String, Vec2, f32)>,
     /// The material grid beside the Build panel, for Clone's Makes or Void's Eats list.
     pub picking: Option<Material>,
     /// The Makes and Eats lists as last drawn (for sizing the panel).
@@ -408,7 +410,12 @@ impl Hud {
     }
 
     fn tip(&mut self, text: impl Into<String>, at: Vec2) {
-        self.tip = Some((text.into(), at));
+        self.tip = Some((text.into(), at, at.y - 30.0));
+    }
+
+    /// A tooltip under the control `r`, or above it when there's no room below.
+    fn tip_under(&mut self, text: impl Into<String>, r: Rect) {
+        self.tip = Some((text.into(), vec2(r.x, r.y + r.h + 4.0), r.y - 26.0));
     }
 }
 
@@ -502,7 +509,7 @@ fn icon_button(ui: &mut Ui, hud: &mut Hud, r: Rect, icon: Icon, name: &str, acti
     let col = if enabled { ui::TEXT } else { Color::new(ui::MUTED.r, ui::MUTED.g, ui::MUTED.b, 0.5) };
     icons::draw(icon, vec2(r.x + r.w * 0.5, r.y + r.h * 0.5), r.h * 0.62, col);
     if ui.over(r) {
-        hud.tip(name, vec2(r.x, r.y + r.h + 4.0));
+        hud.tip_under(name, r);
     }
     clicked
 }
@@ -517,6 +524,11 @@ fn panel(r: Rect) {
 /// What the hover card shows.
 pub(super) struct Info {
     pub fps: i32,
+    /// How fast the simulation keeps up with real time (below 1: its steps cost more than a
+    /// frame, so everything moves in slow motion).
+    pub speed: f32,
+    /// The mouse, on screen (the hover card sits beside it).
+    pub cursor: Vec2,
     pub particles: usize,
     /// What is under the cursor (empty: nothing).
     pub probe: String,
@@ -532,12 +544,24 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     hud.tip = None;
     let (w, h) = (screen_width(), screen_height());
 
-    // The hover card, at the world's top right.
+    // The hover card, beside the cursor (kept on screen).
     if !info.probe.is_empty() {
-        let m = measure_text(&info.probe, None, 16, 1.0);
-        let r = Rect::new(info.world.x + info.world.w - m.width - 26.0, info.world.y + 8.0, m.width + 18.0, 26.0);
+        let lines: Vec<&str> = info.probe.lines().collect();
+        let wide = lines.iter().map(|l| measure_text(l, None, 16, 1.0).width).fold(0.0, f32::max);
+        let (cw, ch) = (wide + 18.0, 8.0 + 20.0 * lines.len() as f32);
+        let mut x = info.cursor.x + 18.0;
+        let mut y = info.cursor.y + 18.0;
+        if x + cw > w - 4.0 {
+            x = info.cursor.x - 18.0 - cw;
+        }
+        if y + ch > h - 4.0 {
+            y = info.cursor.y - 18.0 - ch;
+        }
+        let r = Rect::new(x.max(4.0), y.max(4.0), cw, ch);
         panel(r);
-        draw_text(&info.probe, r.x + 9.0, r.y + 18.0, 16.0, ui::TEXT);
+        for (n, l) in lines.iter().enumerate() {
+            draw_text(l, r.x + 9.0, r.y + 18.0 + 20.0 * n as f32, 16.0, if n == 0 { ui::TEXT } else { ui::MUTED });
+        }
     }
 
     // --- The states key, at the world's top left: the held material among its family's
@@ -1091,8 +1115,14 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     }
     draw_text(&format!("Time {:.2}x", c.time_scale), t.time_label.x, t.time_label.y, 16.0, ui::MUTED);
     ui.slider_log(3, t.time, &mut c.time_scale, 0.05, 2.0);
-    if ui.over(t.time) {
-        hud.tip("How fast time runs (slow motion below 1)", vec2(t.time.x, t.time.y + t.time.h + 4.0));
+    // The wheel over it: 0.01x a notch, for fine settings.
+    let wheel = mouse_wheel().1;
+    if wheel != 0.0 && ui.over(t.time) {
+        c.time_scale = ((c.time_scale + wheel.signum() * 0.01) * 100.0).round().clamp(5.0, 200.0) / 100.0;
+    }
+    // (Not while it's being dragged: you're watching the number.)
+    if ui.over(t.time) && ui.drag != Some(3) {
+        hud.tip_under("How fast time runs (slow motion below 1): drag, or scroll for 0.01 steps", t.time);
     }
     if icon_button(ui, hud, t.undo, Icon::Undo, "Undo  (Ctrl+Z)", false, history.can_undo()) {
         act.undo = true;
@@ -1106,7 +1136,9 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     if icon_button(ui, hud, t.clear, Icon::Clear, "Clear everything  (C)", false, true) {
         act.load_scene = Some(1);
     }
-    let stats = format!("{} fps   {} particles", info.fps, info.particles);
+    // (When the steps can't keep up, everything moves in slow motion: say so.)
+    let behind = if info.speed < 0.9 { format!("   {:.0}% speed", info.speed * 100.0) } else { String::new() };
+    let stats = format!("{} fps   {} particles{behind}", info.fps, info.particles);
     let m = measure_text(&stats, None, 15, 1.0);
     let sx = t.clear.x - m.width - 18.0;
     if sx > brush_end + 12.0 {
@@ -1202,10 +1234,10 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     }
 
     // --- Hover help, over everything ---
-    if let Some((text, at)) = hud.tip.take() {
+    if let Some((text, at, above)) = hud.tip.take() {
         let m = measure_text(&text, None, 15, 1.0);
         let x = at.x.min(w - m.width - 16.0).max(2.0);
-        let y = if at.y + 24.0 > h { at.y - 30.0 } else { at.y };
+        let y = if at.y + 24.0 > h { above } else { at.y };
         draw_rectangle(x, y, m.width + 12.0, 22.0, Color::new(0.0, 0.0, 0.0, 0.88));
         draw_text(&text, x + 6.0, y + 16.0, 15.0, ui::TEXT);
     }

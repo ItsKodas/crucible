@@ -125,6 +125,13 @@ pub const PRESSURE_FADE: f32 = 0.05;
 /// less this much either way. The air's pressure flickers where a surface jiggles; held or
 /// lasting a few frames (a sealed box, a blast) it comes through.
 pub const FELT_TIME: f32 = 0.1;
+
+/// A cell's pressure (relative to the open air's, as in `b[k][3]`) in atmospheres: the air
+/// can be thinned by at most the speed of sound squared (gas.wgsl's floor, no air at all),
+/// so that much is one atmosphere.
+pub fn atmospheres(p: f32) -> f32 {
+    (1.0 + p / (SOUND_SPEED * SOUND_SPEED)).max(0.0)
+}
 pub const FELT_MIN: f32 = 2000.0;
 /// How much the air where particles are moves with them (1: fully, so falling things drag
 /// the air and stir smoke; 0: held still). Particles jiggle, so more stirs up stray pressure.
@@ -147,6 +154,8 @@ const PENDING_FRAMES: u8 = 2;
 const PENDING_REACH: i32 = 3;
 /// Pressure passes a frame (more: the air's flow stays smoother, at a little cost).
 pub const PRESSURE_PASSES: u32 = 40;
+/// How much heat a cell of air holds, beside what goes into it (as in gas.wgsl).
+const AIR_MASS: f32 = 0.25;
 
 pub struct Gas {
     pub nx: usize,
@@ -442,6 +451,64 @@ impl Gas {
             }
         }
         went
+    }
+
+    /// The air's cells inside a brush's `area`, with the brush's strength at each.
+    fn each_in_area(&self, area: &crate::brush::Area, mut f: impl FnMut(usize, f32)) {
+        let (lo, hi) = area.bounds();
+        let (x0, x1) = ((lo.x / CELL).floor().max(0.0) as usize, ((hi.x / CELL).ceil().max(0.0) as usize).min(self.nx));
+        let (y0, y1) = ((lo.y / CELL).floor().max(0.0) as usize, ((hi.y / CELL).ceil().max(0.0) as usize).min(self.ny));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let k = y * self.nx + x;
+                let c = self.centre(k);
+                if area.contains(c) {
+                    f(k, area.strength(c));
+                }
+            }
+        }
+    }
+
+    /// The temperature tool on the air under it: `share` (0..1, at full brush strength) of the
+    /// way to `target` deg C this frame, mixed in as the air takes heat (see gas.wgsl).
+    pub fn temper_in(&mut self, area: &crate::brush::Area, target: f32, rate: f32, instant: bool) {
+        let mut cells = Vec::new();
+        self.each_in_area(area, |k, w| cells.push((k, w)));
+        for (k, w) in cells {
+            let share = if instant { 0.999 } else { 1.0 - (-rate * w).exp() };
+            let weight = AIR_MASS * share / (1.0 - share);
+            self.src_b[k][0] += target * weight;
+            self.src_b[k][3] += weight;
+        }
+        self.active = true;
+    }
+
+    /// The eraser on the air under it: every gas there goes.
+    pub fn erase_in(&mut self, area: &crate::brush::Area) {
+        let mut cells = Vec::new();
+        self.each_in_area(area, |k, _| cells.push(k));
+        for k in cells {
+            for &(f, ch) in &SLOTS {
+                let here = self.field(f)[k][ch];
+                if here > 0.0 {
+                    self.field_src_mut(f)[k][ch] -= here;
+                }
+            }
+        }
+        self.active = true;
+    }
+
+    /// The air under a brush pushed towards velocity `v` (fling, drag), fading to nothing at
+    /// the brush's edge.
+    pub fn push_in(&mut self, area: &crate::brush::Area, v: Vec2) {
+        let mut cells = Vec::new();
+        self.each_in_area(area, |k, w| cells.push((k, w)));
+        for (k, w) in cells {
+            let d = (v - self.v[k]) * ((w - 0.3) / 0.7).max(0.0);
+            self.src_v[k][0] += d.x;
+            self.src_v[k][1] += d.y;
+        }
+        self.active = true;
     }
 
     /// The air in a circle pushed towards velocity `v` (strongest in the middle).

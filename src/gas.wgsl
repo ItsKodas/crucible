@@ -51,7 +51,8 @@ struct GasParams {
     edge: f32,
     // How much the air in a filled cell moves with what fills it (1: fully; 0: held still).
     follow: f32,
-    _p2: f32,
+    // 1: the world loops round (what leaves one side comes in the other), so the air does too.
+    looped: f32,
     fix_c: vec4f,
     fix_d: vec4f,
     // How light each gas in `gd` makes its air (as `lift` for steam; less than 0: heavier,
@@ -99,12 +100,22 @@ struct GasParams {
 // How much air a cell holds, against what's put in it, for mixing temperatures.
 const AIR_MASS: f32 = 0.25;
 
+fn looped() -> bool {
+    return G.looped > 0.5;
+}
+
 fn idx(x: i32, y: i32) -> u32 {
+    if (looped()) {
+        let w = i32(G.gx);
+        let h = i32(G.gy);
+        return u32(((y % h) + h) % h) * G.gx + u32(((x % w) + w) % w);
+    }
     return u32(y) * G.gx + u32(x);
 }
 
+// (In a looped world every cell has neighbours all round: past one edge is the other.)
 fn inside(x: i32, y: i32) -> bool {
-    return x >= 0 && y >= 0 && x < i32(G.gx) && y < i32(G.gy);
+    return looped() || (x >= 0 && y >= 0 && x < i32(G.gx) && y < i32(G.gy));
 }
 
 fn is_solid(x: i32, y: i32) -> bool {
@@ -283,6 +294,9 @@ fn forces(@builtin(global_invocation_id) id: vec3u) {
 
 // Bilinear sample of the fields at a point (in cells, centres at .5).
 fn corner(x: i32, y: i32) -> u32 {
+    if (looped()) {
+        return idx(x, y);
+    }
     return idx(clamp(x, 0, i32(G.gx) - 1), clamp(y, 0, i32(G.gy) - 1));
 }
 
@@ -306,9 +320,12 @@ fn carry(@builtin(global_invocation_id) id: vec3u) {
     let here = vec2f(c) + 0.5;
     let v0 = vel[i] / G.cell;
     let mid = here - v0 * (0.5 * G.dt);
-    let mc = clamp(vec2i(floor(mid - 0.5)), vec2i(0, 0), vec2i(i32(G.gx) - 1, i32(G.gy) - 1));
-    let vm = vel[idx(mc.x, mc.y)] / G.cell;
-    let back = clamp(here - vm * G.dt, vec2f(0.5, 0.5), vec2f(f32(G.gx) - 0.5, f32(G.gy) - 0.5));
+    let mc = vec2i(floor(mid - 0.5));
+    let vm = vel[corner(mc.x, mc.y)] / G.cell;
+    var back = here - vm * G.dt;
+    if (!looped()) {
+        back = clamp(back, vec2f(0.5, 0.5), vec2f(f32(G.gx) - 0.5, f32(G.gy) - 0.5));
+    }
     let q = back - 0.5;
     let x0 = i32(floor(q.x));
     let y0 = i32(floor(q.y));
@@ -369,7 +386,8 @@ fn spread(@builtin(global_invocation_id) id: vec3u) {
     let out = ((r.x - l.x) + (d.y - u.y)) * 0.5 / G.cell;
     let c2 = G.sound * G.sound;
     let from_edge = f32(min(min(c.x, i32(G.gx) - 1 - c.x), min(c.y, i32(G.gy) - 1 - c.y)));
-    let near = clamp(1.0 - from_edge / max(G.edge, 1.0), 0.0, 1.0);
+    // (A looped world has no edge to the air outside.)
+    let near = select(clamp(1.0 - from_edge / max(G.edge, 1.0), 0.0, 1.0), 0.0, looped());
     let held = gb[i].w * exp(-(G.fade + G.edge_fade * near) * G.dt);
     div[i] = held - G.dt * c2 * out + c2 * srcv[i].z;
     // (Starting from it: each pass keeps the total, so none of what came in is lost however

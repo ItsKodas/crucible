@@ -232,6 +232,45 @@ pub fn gpu_check(args: &[String]) {
             w.fill_rect(Vec2::new(ww * 0.3, wh - 14.0), Vec2::new(ww * 0.7, wh), Lava);
             w.fill_rect(Vec2::new(ww * 0.3, wh - 34.0), Vec2::new(ww * 0.7, wh - 15.0), Water);
         }
+        // World edges: `loop` (a steel block and sand across the left/right join, falling
+        // through the floor and back in at the top: nothing lost, the block whole); `void`
+        // (sand with no floor: it falls out of the world and is gone).
+        // A dam break: a column of water let go against the left wall (how far its front runs,
+        // and how fast, says how thick it is).
+        "dam" | "puddle" => {
+            if what == "dam" {
+                w.fill_rect(Vec2::new(0.0, wh - 90.0), Vec2::new(50.0, wh), Water);
+            } else {
+                // A small splash dropped in the middle: it should run out thin across the floor.
+                w.fill_rect(Vec2::new(ww * 0.5 - 10.0, 40.0), Vec2::new(ww * 0.5 + 10.0, 60.0), Water);
+            }
+            if let Some(v) = std::env::var("VISC_SCALE").ok().and_then(|v| v.parse().ok()) {
+                w.params.viscosity_scale = v;
+            }
+        }
+        "loop" | "void" => {
+            w.params.edges = if what == "loop" { crate::sim::Edges::Loop } else { crate::sim::Edges::Void };
+            w.fill_rect(Vec2::new(0.0, wh - 60.0), Vec2::new(12.0, wh - 20.0), Sand);
+            w.fill_rect(Vec2::new(ww - 12.0, wh - 60.0), Vec2::new(ww, wh - 20.0), Sand);
+            if what == "loop" {
+                w.fill_rect(Vec2::new(ww - 15.0, 20.0), Vec2::new(ww, 40.0), Steel);
+                w.fill_rect(Vec2::new(0.0, 20.0), Vec2::new(15.0, 40.0), Steel);
+                for i in 0..w.len() {
+                    if w.mat[i] == Steel {
+                        w.vel[i] = Vec2::new(60.0, 0.0);
+                    }
+                }
+            }
+        }
+        "airtools" => {
+            // A wide steam cloud; at frame 30 the eraser takes its left third, the temperature
+            // tool chills its right third to -40 (it should rain out), and fling pushes the
+            // middle up (see the loop).
+            w.fill_rect(Vec2::new(ww * 0.2, wh - 60.0), Vec2::new(ww * 0.8, wh - 20.0), Steam);
+            for i in 0..w.len() {
+                w.temp[i] = 130.0;
+            }
+        }
         "steamcloud" => {
             w.fill_rect(Vec2::new(ww * 0.4, wh - 40.0), Vec2::new(ww * 0.6, wh - 10.0), Steam);
         }
@@ -611,6 +650,33 @@ pub fn gpu_check(args: &[String]) {
         w.params.liquid_separation_speed = v;
     }
     for f in 10..frames {
+        if (what == "dam" || what == "puddle") && f % 10 == 0 {
+            let front = w.pos.iter().map(|p| p.x).fold(0.0, f32::max);
+            let speed = w.vel.iter().map(|v| v.length()).sum::<f32>() / w.len().max(1) as f32;
+            let top = w.pos.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+            let back = w.pos.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+            println!("    frame {f}: x {back:.0}..{front:.0}, top y {top:.0} (floor {wh}), mean speed {speed:.1}");
+        }
+        if (what == "loop" || what == "void") && f % 20 == 0 {
+            let sp = w.space();
+            let out = w.pos.iter().filter(|p| p.x < 0.0 || p.y < 0.0 || p.x >= ww || p.y >= wh).count();
+            let steel: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == Steel).collect();
+            let spread = steel.first().map_or(0.0, |&a| steel.iter().map(|&j| sp.d(w.pos[j] - w.pos[a]).length()).fold(0.0, f32::max));
+            let low = w.pos.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+            println!("    frame {f}: {} particles ({out} outside), {} steel, steel spread {spread:.1}, highest y {low:.0}", w.len(), steel.len());
+        }
+        if what == "airtools" && (f == 30 || f == 60) {
+            use crate::brush::Area;
+            let steam = |w: &World, x0: f32, x1: f32| -> f32 { (0..w.gas.len()).filter(|&k| { let x = (k % w.gas.nx) as f32 + 0.5; x >= x0 && x < x1 }).map(|k| w.gas.a[k][0]).sum() };
+            let thirds = |w: &World| [steam(w, 0.0, ww / 3.0), steam(w, ww / 3.0, 2.0 * ww / 3.0), steam(w, 2.0 * ww / 3.0, ww)];
+            println!("    frame {f}: steam by thirds {:?}; middle air up-speed {:.1}", thirds(&w).map(|x| x.round()), -(0..w.gas.len()).filter(|&k| ((k % w.gas.nx) as f32 - ww * 0.5).abs() < 5.0 && ((k / w.gas.nx) as f32 - (wh - 40.0)).abs() < 5.0).map(|k| w.gas.v[k].y).sum::<f32>() / 100.0);
+            if f == 30 {
+                let rect = |x0: f32, x1: f32| Area::Rect { a: Vec2::new(x0, wh - 80.0), b: Vec2::new(x1, wh) };
+                w.gas.erase_in(&rect(0.0, ww / 3.0));
+                w.gas.temper_in(&rect(2.0 * ww / 3.0, ww), -40.0, 0.0, true);
+                w.gas.push_in(&Area::circle(Vec2::new(ww * 0.5, wh - 40.0), 8.0), Vec2::new(0.0, -150.0));
+            }
+        }
         if f == 90 && what == "rope" && std::env::var("ROPE_FIRE").is_ok() {
             // Set the rope's middle alight.
             let mid = (0..w.len()).filter(|&i| w.mat[i] == String).nth(30);

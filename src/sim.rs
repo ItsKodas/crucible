@@ -43,7 +43,7 @@ pub const PLASMA_RECOMBINES: f32 = 7_000.0;
 
 /// The temperature tool: how fast it brings what it is held on to its target (a share of the
 /// way a second, from wherever it is: so a star's heat is seconds away, as is absolute zero).
-const TEMPERING: f32 = 2.0;
+pub(crate) const TEMPERING: f32 = 2.0;
 
 /// A temperature tool's target as a place on its gauge (0 at the bottom, 1 at the top): the
 /// lower half from absolute zero to room temperature, the upper half up to `HOTTEST` by powers
@@ -2437,6 +2437,19 @@ impl World {
         self.change_phases();
     }
 
+    /// No walls: what has left the world is gone.
+    pub(crate) fn drop_outside(&mut self) {
+        if self.params.edges != Edges::Void {
+            return;
+        }
+        let (w, h) = (self.width, self.height);
+        let out = |p: Vec2| p.x < -DIAMETER || p.y < -DIAMETER || p.x > w + DIAMETER || p.y > h + DIAMETER;
+        if self.pos.iter().any(|&p| out(p)) {
+            let keep: Vec<bool> = self.pos.iter().map(|&p| !out(p)).collect();
+            self.retain_particles(&keep);
+        }
+    }
+
     /// After each GPU frame: clone and void blocks at work (heat or not).
     pub(crate) fn gpu_machines(&mut self, dt: f32) {
         self.clone_and_void(dt);
@@ -2963,15 +2976,7 @@ impl World {
             self.torn.retain(|id| alive.contains(id));
             self.plasma_of.retain(|id, _| alive.contains(id));
         }
-        // No walls: what has left the world is gone.
-        if self.params.edges == Edges::Void {
-            let (w, h) = (self.width, self.height);
-            let out = |p: Vec2| p.x < -DIAMETER || p.y < -DIAMETER || p.x > w + DIAMETER || p.y > h + DIAMETER;
-            if self.pos.iter().any(|&p| out(p)) {
-                let keep: Vec<bool> = self.pos.iter().map(|&p| !out(p)).collect();
-                self.retain_particles(&keep);
-            }
-        }
+        self.drop_outside();
 
         // Sound travels on to the mic.
         self.update_sound(dt);
