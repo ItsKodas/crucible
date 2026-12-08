@@ -1270,6 +1270,7 @@ pub struct Snapshot {
     pins: std::collections::HashMap<u32, Vec2>,
     torn: std::collections::HashSet<u32>,
     plasma_of: std::collections::HashMap<u32, Material>,
+    wave: Option<WavePaddle>,
     rng: u64,
 }
 
@@ -1558,7 +1559,43 @@ pub const PROFILE: [&str; 34] = [
     "heat: conduct", "heat: phases", "heat: weld+sinter", "heat: burn", "heat: react", "heat: electricity", "heat: light", "heat: air",
 ];
 
+/// A wave maker (the wave tank): the left wall is a paddle that swings out to `base + reach`
+/// and back every `period` seconds, pushing the water ahead of it (the GPU engine only).
+/// `reach`, `period` and `on` are the controls; changing them mid-swing eases the paddle into
+/// its new swing rather than jumping it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WavePaddle {
+    pub base: f32,
+    pub reach: f32,
+    pub period: f32,
+    pub on: bool,
+    /// How far through a swing it is (0..1), and how far it swings now (easing towards
+    /// `reach`, or to nothing while off).
+    pub phase: f32,
+    pub swing: f32,
+}
+
+impl WavePaddle {
+    pub fn new(base: f32, reach: f32, period: f32) -> Self {
+        Self { base, reach, period, on: true, phase: 0.0, swing: 0.0 }
+    }
+
+    /// Where its face is now.
+    pub fn x(&self) -> f32 {
+        self.base + self.swing * 0.5 * (1.0 - (std::f32::consts::TAU * self.phase).cos())
+    }
+
+    /// On `dt` seconds.
+    pub fn advance(&mut self, dt: f32) {
+        self.phase = (self.phase + dt / self.period.max(0.1)).fract();
+        let target = if self.on { self.reach } else { 0.0 };
+        self.swing += (target - self.swing) * (1.0 - (-1.5 * dt).exp());
+    }
+}
+
 pub struct World {
+    /// The wave paddle, if this world has one.
+    pub wave: Option<WavePaddle>,
     pub width: f32,
     pub height: f32,
     pub params: Params,
@@ -1648,6 +1685,9 @@ pub struct World {
     /// What is pinned where (by particle id; see pins.rs), and this step's pins by index.
     pub(crate) pins: std::collections::HashMap<u32, Vec2>,
     pub(crate) pin_at: Vec<Option<Vec2>>,
+    /// `STONE_TRACE`: this frame's snapped bonds by why (see `solve_stress`).
+    pub(crate) trace_why: [usize; 8],
+    pub(crate) trace_frame: u32,
     /// Which way the brush is going (painted light flies this way; lasers shine it).
     pub paint_dir: Vec2,
     /// The lists newly painted clones make and voids eat, and how fast new clones make it
@@ -1806,6 +1846,7 @@ impl World {
     pub fn new(width: f32, height: f32) -> Self {
         let (rest_density, rest_grad_sum) = lattice_density(DIAMETER);
         Self {
+            wave: None,
             width,
             height,
             params: Params::default(),
@@ -1851,6 +1892,8 @@ impl World {
             beams: Default::default(),
             pins: Default::default(),
             pin_at: Vec::new(),
+            trace_why: [0; 8],
+            trace_frame: 0,
             paint_dir: Vec2::X,
             makes: crate::machines::bit(Material::Water),
             eats: crate::machines::ALL,
@@ -1933,6 +1976,7 @@ impl World {
         self.photons.clear();
         self.glints.clear();
         self.pins.clear();
+        self.wave = None;
         self.bodies_dirty = true;
         self.grid_valid = false;
     }
@@ -1957,6 +2001,7 @@ impl World {
             pins: self.pins.clone(),
             torn: self.torn.clone(),
             plasma_of: self.plasma_of.clone(),
+            wave: self.wave,
             rng: self.rng,
         }
     }
@@ -1984,6 +2029,7 @@ impl World {
         self.glints.clear();
         self.torn.clone_from(&s.torn);
         self.plasma_of.clone_from(&s.plasma_of);
+        self.wave = s.wave;
         self.sparks.clear();
         self.arcs.clear();
         self.bolts.clear();
@@ -2215,14 +2261,42 @@ impl World {
                 self.outside[i as usize] = raw[i as usize] * k;
             }
         }
+        self.spread_loads();
         self.smooth_loads(dt, h);
         let fastest = Material::ALL.iter().filter_map(|m| m.props().strength).fold(1.0f32, |a, s| a.max(s.crack_speed));
         let rounds = (self.params.crack_rounds as f32 * fastest).ceil() as u32;
+        // `STONE_TRACE`: each frame, the bonds that snapped and why, and the bits that came
+        // loose (gravel) by how big a piece they came from.
+        let trace = std::env::var("STONE_TRACE").is_ok();
+        let before: Vec<u32> = if trace {
+            self.trace_why = [0; 8];
+            (0..n).map(|i| match self.bodies.body_of.get(i) { Some(&b) if b != u32::MAX => { let (s, e) = self.bodies.ranges[b as usize]; e - s } _ => 0 }).collect()
+        } else {
+            Vec::new()
+        };
+        let mut rounds_run = 0;
         for round in 0..rounds {
             if !self.solve_stress(dt, h, round) {
                 break;
             }
+            rounds_run += 1;
             self.rebuild_bodies();
+        }
+        if trace {
+            self.trace_frame += 1;
+            let mut from = [0usize; 4];
+            for i in 0..n {
+                if before[i] >= crate::rigid::MIN_SOLID && self.bodies.is_loose(i, self.mat[i]) {
+                    from[match before[i] { 0..30 => 0, 30..300 => 1, 300..3000 => 2, _ => 3 }] += 1;
+                }
+            }
+            let w = self.trace_why;
+            if w.iter().sum::<usize>() > 0 || from.iter().sum::<usize>() > 0 {
+                eprintln!(
+                    "frame {:4} rounds {rounds_run}: snapped pulled tip {} face {} new {} | crushed tip {} face {} new {} || came loose from pieces <30: {} 30-300: {} 300-3000: {} 3000+: {}",
+                    self.trace_frame, w[0], w[1], w[2], w[4], w[5], w[6], from[0], from[1], from[2], from[3]
+                );
+            }
         }
     }
 

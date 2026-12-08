@@ -119,9 +119,27 @@ const WATER_FRAG: &str = r#"
 // sand adds nothing.
 float wet(vec4 f) { return f.r + min(f.b, 2.0 * f.r); }
 
+// The water field averaged over a small disc (SMOOTH world units across, about a particle and
+// a half): the surface is cut from this, so it runs smooth instead of showing every particle
+// along it as a bump, and the rim along it has no streaks between particles. (Small enough
+// that a lone drop still shows.)
+const float SMOOTH = 1.2;
+float smooth_wet() {
+    vec2 r = vec2(SMOOTH) / world;
+    float s = wet(texture2D(Texture, uv)) * 4.0;
+    for (int k = 0; k < 8; k++) {
+        float a = float(k) * 0.785398;
+        vec2 o = vec2(cos(a), sin(a));
+        vec2 o2 = vec2(cos(a + 0.392699), sin(a + 0.392699));
+        s += wet(texture2D(Texture, uv + o * r * 0.5)) * 2.0;
+        s += wet(texture2D(Texture, uv + o2 * r));
+    }
+    return s / 28.0;
+}
+
 void main() {
     vec4 f = texture2D(Texture, uv);
-    float w = wet(f);
+    float w = smooth_wet();
     float body = smoothstep(T - 0.04, T + 0.04, w);
     if (body <= 0.001) discard;
 
@@ -151,7 +169,7 @@ void main() {
     col += vec3(0.10, 0.16, 0.20) * shimmer * (1.0 - depth);
 
     // Foam where the water moves fast.
-    float foam = clamp(f.a / max(w, 0.001), 0.0, 1.0);
+    float foam = clamp(f.a / max(wet(f), 0.001), 0.0, 1.0);
     col = mix(col, vec3(0.93, 0.97, 1.0), foam * 0.85);
 
     float alpha = mix(0.6, 0.94, depth);

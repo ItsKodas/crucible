@@ -60,7 +60,7 @@ pub fn gpu_check(args: &[String]) {
     let what = args.get(at + 1).map(|s| s.as_str()).unwrap_or("mix");
     let frames: usize = args.get(at + 2).and_then(|s| s.parse().ok()).unwrap_or(180);
     let out = args.get(at + 3).cloned().unwrap_or_else(|| format!("target/gpu_{what}.png"));
-    let mut w = World::new(WORLD_W, WORLD_H);
+    let mut w = if what == "waves" { World::new(crate::scene::WAVES_SIZE.0 as f32, crate::scene::WAVES_SIZE.1 as f32) } else { World::new(WORLD_W, WORLD_H) };
     crate::gpu::set_active(true);
     let Some(mut gpu) = crate::gpu::Gpu::new(w.width, w.height) else {
         println!("no GPU");
@@ -79,6 +79,18 @@ pub fn gpu_check(args: &[String]) {
             w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.5, wh - 21.0), r: 20.0, shape: Shape::Circle }, Stone);
             w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.5 + 8.0, wh - 90.0), r: 20.0, shape: Shape::Circle }, Stone);
         }
+        "bigdisc" => {
+            // One big stone disc on the floor, another dropped on it: it cracks, and the
+            // rubble piles up against the stone.
+            use crate::brush::{Area, Shape};
+            w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.5, wh - 46.0), r: 45.0, shape: Shape::Circle }, Stone);
+            w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.5 - 10.0, 30.0), r: 22.0, shape: Shape::Circle }, Stone);
+        }
+        "roundrest" => {
+            // One big stone disc just resting on the floor: it should stay whole.
+            use crate::brush::{Area, Shape};
+            w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.5, wh - 46.0), r: 45.0, shape: Shape::Circle }, Stone);
+        }
         "splash" => {
             // A load of water dropped onto a sand pile.
             use crate::brush::{Area, Shape};
@@ -96,6 +108,7 @@ pub fn gpu_check(args: &[String]) {
             w.fill_rect(Vec2::new(ww * 0.3, wh - 110.0), Vec2::new(ww * 0.45, wh - 80.0), Sand);
             w.fill_rect(Vec2::new(ww * 0.55, wh - 110.0), Vec2::new(ww * 0.7, wh - 80.0), Stone);
         }
+        "waves" => crate::scene::waves(&mut w),
         "pool" => {
             // A still pool: how evenly the water's particles lie.
             w.fill_rect(Vec2::new(0.0, wh - 80.0), Vec2::new(ww, wh), Water);
@@ -132,8 +145,52 @@ pub fn gpu_check(args: &[String]) {
     let t = std::time::Instant::now();
     let (mut sand_fast, mut sand_high) = (0.0f32, 0usize);
     let (mut landed, mut rebound) = (false, f32::MAX);
-    for _ in 10..frames {
+    let (mut wave_lo, mut wave_hi): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+    if let Some(v) = std::env::var("WAVE_VISC").ok().and_then(|v| v.parse().ok()) {
+        w.params.viscosity_scale = v;
+    }
+    if let Some(v) = std::env::var("STONE_STRENGTH").ok().and_then(|v| v.parse().ok()) {
+        w.params.strength_scale = v;
+    }
+    if let Some(v) = std::env::var("WAVE_TENSION").ok().and_then(|v| v.parse().ok()) {
+        w.params.surface_tension = v;
+    }
+    if let (Some(p), Some(t)) = (w.wave.as_mut(), std::env::var("WAVE_T").ok().and_then(|v| v.parse().ok())) {
+        p.period = t;
+    }
+    if let (Some(p), Some(r)) = (w.wave.as_mut(), std::env::var("WAVE_R").ok().and_then(|v| v.parse().ok())) {
+        p.reach = r;
+    }
+    if let Some(v) = std::env::var("WAVE_SEP").ok().and_then(|v| v.parse().ok()) {
+        w.params.liquid_separation_speed = v;
+    }
+    for f in 10..frames {
         run(&mut w);
+        if what == "waves" {
+            // The water's surface along the tank (from how much water is over each stretch of
+            // floor or beach), and how far it rises and falls there once the waves are going.
+            let bins = (w.width / 16.0) as usize;
+            let mut count = vec![0usize; bins];
+            for i in 0..w.len() {
+                if w.mat[i] == Water {
+                    count[((w.pos[i].x / 16.0) as usize).min(bins - 1)] += 1;
+                }
+            }
+            if wave_lo.is_empty() {
+                wave_lo = vec![f32::MAX; bins];
+                wave_hi = vec![f32::MIN; bins];
+            }
+            if f >= frames / 2 {
+                for k in 0..bins {
+                    let x = (k as f32 + 0.5) * 16.0;
+                    let floor = crate::scene::beach_height(w.width, x);
+                    let edge = if k == 0 { w.wave.map_or(0.0, |p| p.x()) } else { 0.0 };
+                    let h = floor + count[k] as f32 / (2.0 / 3f32.sqrt()) / (16.0 - edge);
+                    wave_lo[k] = wave_lo[k].min(h);
+                    wave_hi[k] = wave_hi[k].max(h);
+                }
+            }
+        }
         if what == "splash" {
             for i in 0..w.len() {
                 if w.mat[i] == Sand {
@@ -201,6 +258,48 @@ pub fn gpu_check(args: &[String]) {
         let empty = filled.iter().filter(|&&f| !f).count();
         println!("    water holes: {:.1}% of spots inside it empty", 100.0 * empty as f32 / filled.len().max(1) as f32);
     }
+    // Rubble (loose stone and gravel) against solid stone: how close each sits to its
+    // neighbours (a width apart is as the stone is made), and how many it touches.
+    {
+        let loose = |i: usize| w.mat[i] == Gravel || (w.mat[i] == Stone && w.bodies.body_of.get(i).is_none_or(|&b| b == u32::MAX || { let (s, e) = w.bodies.ranges[b as usize]; e - s < crate::rigid::MIN_SOLID }));
+        let mut stats = [(0usize, 0.0f32, 0usize, 0usize); 2];
+        let m = crate::sim::MAX_NEIGHBORS;
+        for i in 0..w.len() {
+            if w.mat[i] != Stone && w.mat[i] != Gravel {
+                continue;
+            }
+            let k = loose(i) as usize;
+            let (mut near, mut close) = (f32::MAX, 0usize);
+            for q in 0..w.neighbor_count.get(i).copied().unwrap_or(0) as usize {
+                let j = w.neighbors[i * m + q] as usize;
+                if w.mat[j] == Stone || w.mat[j] == Gravel {
+                    let d = w.pos[i].distance(w.pos[j]);
+                    near = near.min(d);
+                    if d < 1.05 {
+                        close += 1;
+                    }
+                }
+            }
+            if near < f32::MAX {
+                stats[k].0 += 1;
+                stats[k].1 += near;
+                stats[k].2 += close;
+                stats[k].3 += (near < 0.85) as usize;
+            }
+        }
+        let mut sizes: Vec<u32> = w.bodies.ranges.iter().map(|&(s, e)| e - s).filter(|&n| n >= crate::rigid::MIN_SOLID).collect();
+        sizes.sort_unstable();
+        if !sizes.is_empty() {
+            let small = sizes.iter().filter(|&&n| n < 30).count();
+            println!("    solid pieces: {} (smallest {}, middle {}, largest {}; {small} under 30 bits)", sizes.len(), sizes[0], sizes[sizes.len() / 2], sizes[sizes.len() - 1]);
+        }
+        for (k, name) in [(0, "solid stone"), (1, "rubble")] {
+            let (n, sum, close, tight) = stats[k];
+            if n > 0 {
+                println!("    {name}: {n} bits, nearest neighbour {:.3} apart on average, {:.2} touching each, {:.1}% closer than 0.85", sum / n as f32, close as f32 / n as f32, 100.0 * tight as f32 / n as f32);
+            }
+        }
+    }
     // How squashed the solids are: pairs of touching solid particles closer than 0.8 of a
     // width (in a heap at rest they sit about one width apart).
     {
@@ -267,6 +366,11 @@ pub fn gpu_check(args: &[String]) {
         let loose = near.iter().filter(|&&d| d > 1.15).count();
         println!("    steel neighbours: mean {spread:.3} apart, {loose} of {} over 1.15", near.len());
         println!("    steel: centre x {mx:.1} (world middle {:.1}), mean velocity ({:.2}, {:.2}), {:.0} wide x {:.0} tall, links {links0} -> {}", ww * 0.5, mv.x, mv.y, x1 - x0, y1 - y0, w.links.len());
+    }
+    if !wave_lo.is_empty() {
+        // How high the waves are (trough to crest) every 32 units along the tank.
+        let hs: Vec<std::string::String> = wave_lo.iter().zip(&wave_hi).step_by(2).map(|(l, h)| format!("{:4.1}", h - l)).collect();
+        println!("    wave height along the tank: {}", hs.join(" "));
     }
     write_png(&w, Path::new(&out), 3);
     println!("picture: {out}");

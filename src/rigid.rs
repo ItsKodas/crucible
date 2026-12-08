@@ -33,6 +33,11 @@ use rayon::prelude::*;
 
 /// Bodies with fewer particles than this look like snow rather than solid ice.
 pub const MIN_SOLID: u32 = 6;
+/// How widely an outside push on a piece is spread before its stresses are found (see
+/// `spread_loads`): passes, each moving `LOAD_FLOW` of the difference across every bond. More
+/// passes spread it wider (about the square root of the passes, in widths).
+const LOAD_SPREAD: u32 = 16;
+const LOAD_FLOW: f32 = 0.12;
 
 /// Ice particles closer than this when they freeze (or are painted) get bonded.
 pub const BOND_RANGE: f32 = 1.2 * DIAMETER;
@@ -1017,6 +1022,31 @@ impl World {
     /// Turn this frame's outside pushes into forces (per unit mass; a push of dx in a substep
     /// of length h is an acceleration of dx / h^2, averaged over the frame) and blend them into
     /// each particle's smoothed load. See `Params::load_smoothing`.
+    /// Spread this frame's outside forces (`outside`) through each piece, along its bonds: a
+    /// share of the difference flows across every bond, `LOAD_SPREAD` times over, so a push
+    /// on one bit is carried by a patch of bits around it (a few units across), the total the
+    /// same. A stone resting on a few bits (a round one, or one on rubble) took all its
+    /// weight through them: they crumbled into gravel, and the stone settled onto the next
+    /// few, and so on, littering everything with gravel. Rock spreads a load over a patch.
+    /// (Along bonds, so a load doesn't cross a crack.)
+    pub(crate) fn spread_loads(&mut self) {
+        let passes = std::env::var("STONE_SPREAD").ok().and_then(|v| v.parse().ok()).unwrap_or(LOAD_SPREAD);
+        if passes == 0 || self.bonds.is_empty() || self.outside.len() != self.len() {
+            return;
+        }
+        let mut next = self.outside.clone();
+        for _ in 0..passes {
+            next.copy_from_slice(&self.outside);
+            for b in &self.bonds {
+                let (a, c) = (b.a as usize, b.b as usize);
+                let t = (self.outside[a] - self.outside[c]) * LOAD_FLOW;
+                next[a] -= t;
+                next[c] += t;
+            }
+            std::mem::swap(&mut self.outside, &mut next);
+        }
+    }
+
     pub(crate) fn smooth_loads(&mut self, dt: f32, h: f32) {
         let to_accel = 1.0 / (h * dt);
         let k = (dt / self.params.load_smoothing.max(dt)).min(1.0);
@@ -1064,7 +1094,9 @@ impl World {
         let bonds = SharedSlice::new(&mut self.bonds);
         let guess = SharedSlice::new(&mut self.stress_u);
 
-        let breaks: Vec<u32> = bodies
+        // (Each snapped bond with why: 0 at a crack's tip, 1 along a crack's face, 2 a new
+        // crack; plus 4 if it was crushed rather than pulled apart. For `STONE_TRACE`.)
+        let breaks: Vec<(u32, u8)> = bodies
             .ranges
             .par_iter()
             .zip(bodies.bond_ranges.par_iter())
@@ -1355,7 +1387,9 @@ impl World {
                         }
                         starts -= 1;
                     }
-                    snapped.push(k);
+                    let why = if contacts[a].1 == 1 || contacts[c].1 == 1 { 0 } else if contacts[a].1 > 0 || contacts[c].1 > 0 { 1 } else { 2 };
+                    let crushed = unsafe { bonds.get(k as usize) }.stress < 0.0;
+                    snapped.push((k, why | if crushed { 4 } else { 0 }));
                 }
                 snapped.into_iter()
             })
@@ -1366,8 +1400,15 @@ impl World {
             return false;
         }
         if std::env::var("BOND_DEBUG").is_ok() { eprintln!("stress: {}", breaks.len()); }
+        if std::env::var("STONE_TRACE").is_ok() {
+            let mut why = [0usize; 8];
+            for &(_, w) in &breaks {
+                why[w as usize] += 1;
+            }
+            self.trace_why.iter_mut().zip(why).for_each(|(t, w)| *t += w);
+        }
         let mut gone = vec![false; self.bonds.len()];
-        for k in breaks {
+        for (k, _) in breaks {
             gone[k as usize] = true;
         }
         self.keep_pinned_bonds(&mut gone);

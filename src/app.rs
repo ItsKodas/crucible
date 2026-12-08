@@ -146,27 +146,29 @@ fn draw_mic(p: Vec2, scale: f32, on: bool) {
     }
 }
 
-/// A starting scene: its button label and how to build it.
-type Scene = (&'static str, fn(&mut World));
-const SCENES: [Scene; 18] = [
-    ("Demo", scene::demo),
-    ("Empty", World::clear),
-    ("Smash", scene::ice_smash),
-    ("On snow", scene::ice_on_snow),
-    ("Ice beam", scene::ice_beam),
-    ("Steam", scene::steam_ramp),
-    ("Stone", scene::stone),
-    ("Glass", scene::glass),
-    ("Erosion", scene::erosion),
-    ("Fire", scene::fire),
-    ("Wood", scene::wood),
-    ("Wind", scene::wind),
-    ("Pressure", scene::pressure),
-    ("Workshop", scene::workshop),
-    ("Foundry", scene::foundry),
-    ("Machines", scene::machines),
-    ("Demolition", scene::demolition),
-    ("Harbour", scene::harbour),
+/// A starting scene: its button label, how to build it, and the world size it is built at
+/// (None: laid out for the normal size, and fitted to whatever size the world is).
+type Scene = (&'static str, fn(&mut World), Option<(u32, u32)>);
+pub(crate) const SCENES: [Scene; 19] = [
+    ("Demo", scene::demo, None),
+    ("Empty", World::clear, None),
+    ("Smash", scene::ice_smash, None),
+    ("On snow", scene::ice_on_snow, None),
+    ("Ice beam", scene::ice_beam, None),
+    ("Steam", scene::steam_ramp, None),
+    ("Stone", scene::stone, None),
+    ("Glass", scene::glass, None),
+    ("Erosion", scene::erosion, None),
+    ("Fire", scene::fire, None),
+    ("Wood", scene::wood, None),
+    ("Wind", scene::wind, None),
+    ("Pressure", scene::pressure, None),
+    ("Workshop", scene::workshop, None),
+    ("Foundry", scene::foundry, None),
+    ("Machines", scene::machines, None),
+    ("Demolition", scene::demolition, None),
+    ("Harbour", scene::harbour, None),
+    ("Waves", scene::waves, Some(scene::WAVES_SIZE)),
 ];
 
 /// How finely the world is made: how many particles across the same screen (a share of the
@@ -185,7 +187,7 @@ fn step_world(world: &mut World, gpu: &mut Option<crate::gpu::Gpu>, dt: f32) {
 }
 
 fn build_scene(world: &mut World, k: usize) {
-    if (world.width - WORLD_W).abs() < 0.5 && (world.height - WORLD_H).abs() < 0.5 {
+    if SCENES[k].2.is_some() || ((world.width - WORLD_W).abs() < 0.5 && (world.height - WORLD_H).abs() < 0.5) {
         (SCENES[k].1)(world);
     } else {
         let mut normal = World::new(WORLD_W, WORLD_H);
@@ -197,6 +199,20 @@ fn build_scene(world: &mut World, k: usize) {
     if crate::gpu::active() {
         world.keep_only(crate::gpu::on_gpu);
     }
+}
+
+/// A world size that can be run (particles across and down): 32 to 1280 each way, and at most
+/// about 590 thousand square units (1024 x 576), the GPU engine's grid growing with it.
+fn clamp_world(w: u32, h: u32) -> (u32, u32) {
+    let (mut w, mut h) = (w.clamp(32, 1280), h.clamp(32, 1280));
+    let most = 1024.0 * 576.0;
+    let area = w as f64 * h as f64;
+    if area > most {
+        let f = (most / area).sqrt();
+        w = ((w as f64 * f) as u32).max(32);
+        h = ((h as f64 * f) as u32).max(32);
+    }
+    (w, h)
 }
 
 /// A new, empty world of density `k` (see `DENSITIES`), with the same settings as `old`.
@@ -238,6 +254,9 @@ struct Controls {
     constant: bool,
     /// How finely the world is made (an index into `DENSITIES`).
     density: usize,
+    /// A world size typed in Settings (overrides the density), and the size now.
+    size: Option<(u32, u32)>,
+    size_now: (u32, u32),
 }
 
 /// What the UI asked for this frame, beyond changing `Controls`.
@@ -253,6 +272,8 @@ struct Actions {
     delete_creation: Option<usize>,
     /// From Settings: a new density (see `DENSITIES`).
     density: Option<usize>,
+    /// From Settings: a world this many particles across and down.
+    size: Option<(u32, u32)>,
     /// From Settings: check for an update, open the page to get it from.
     update_check: bool,
     update_open: bool,
@@ -309,6 +330,8 @@ pub async fn run() {
         instant: false,
         constant: false,
         density: 1,
+        size: None,
+        size_now: (0, 0),
     };
     // The sound card, opened the first time a mic is placed (and whether that failed).
     let mut output: Option<crate::audio::Output> = None;
@@ -333,6 +356,7 @@ pub async fn run() {
     let mut pin_click = false;
     // Copy and paste.
     let mut density_change: Option<usize> = None;
+    let mut size_change: Option<(u32, u32)> = None;
     let mut clip_mode = ClipMode::Off;
     let mut clipboard: Option<crate::clip::Clip> = None;
     // Ready-made and saved creations (see creations.rs).
@@ -400,9 +424,16 @@ pub async fn run() {
             Some("demolition") => "Demolition",
             Some("empty") => "Empty",
             Some("harbour") => "Harbour",
+            Some("waves") => "Waves",
             _ => "Demo",
         };
         c.scene = SCENES.iter().position(|s| s.0 == name).unwrap_or(0);
+        if let Some((w, h)) = SCENES[c.scene].2 {
+            let params = world.params.clone();
+            world = World::new(w as f32, h as f32);
+            world.params = params;
+            c.size = Some((w, h));
+        }
         build_scene(&mut world, c.scene);
     }
     // `--density coarse|normal|fine|very-fine`: start with the world that finely made.
@@ -826,10 +857,22 @@ pub async fn run() {
         } else {
             renderer.draw(&world, view.ox, view.oy, view.scale);
         }
+        // The wave paddle: a steel board at the left wall, on an arm back to the wall.
+        if let Some(wave) = world.wave {
+            let s = view.scale;
+            let face = wave.x();
+            let board = 2.0f32.min(face);
+            let (top, h) = (view.oy, world.height * s);
+            draw_rectangle(view.ox, top + h * 0.45, (face - board) * s, 1.2 * s, Color::from_rgba(70, 76, 88, 255));
+            draw_rectangle(view.ox + (face - board) * s, top, board * s, h, Color::from_rgba(120, 128, 142, 255));
+            draw_rectangle(view.ox + (face - 0.4) * s, top, 0.4 * s, h, Color::from_rgba(170, 178, 192, 255));
+        }
         // Pins: a small silver head where each is.
-        // Gravel, and rubble (loose stone, the same thing), as gravel: small hexagonal chips of pale, varied stone in a soft
-        // haze of dust, each with a faint rim, so it reads as loose bits against the solid
-        // rock (drawn as blobs it melted together and into the rock).
+        // Gravel, and rubble (loose stone, the same thing), as broken bits of the same rock:
+        // rough chips of the stone's own colour, each its own shape (five to seven sides, any
+        // way round, varied in size), with dark gaps between them, so a crack full of rubble
+        // reads as broken stone rather than a tiled pattern (drawn as blobs it melted together
+        // and into the rock; as neat pale hexagons it read as a honeycomb).
         {
             let r = crate::sim::RADIUS * view.scale;
             let gravel: Vec<usize> = (0..world.len()).filter(|&i| world.mat[i] == Material::Gravel || (world.mat[i] == Material::Stone && !world.is_solid(i))).collect();
@@ -842,18 +885,15 @@ pub async fn run() {
             }
             for &i in &gravel {
                 let (x, y) = at(i);
-                let (h1, h2, h3) = (hash(i, 1), hash(i, 2), hash(i, 3));
-                let t = 0.56 + 0.14 * h1;
-                let warm = 0.04 * (h2 - 0.5);
-                // A hexagon, points up and down, so packed neighbours meet flat face to flat
-                // face, about 0.9 of the spacing across the flats (a thin gap between them).
-                let sides = 6;
-                let rot = 30.0 + 8.0 * (h2 - 0.5);
-                let size = r * (1.02 + 0.06 * h3);
-                draw_poly(x + r * 0.08, y + r * 0.12, sides, size * 1.04, rot, Color::new(0.0, 0.0, 0.0, 0.22));
-                draw_poly(x, y, sides, size, rot, Color::new(t + warm, t * 0.96, t * 0.88 - warm, 1.0));
-                draw_poly(x - size * 0.25, y - size * 0.28, sides, size * 0.4, rot, Color::new(1.0, 0.98, 0.92, 0.14));
-                draw_poly_lines(x, y, sides, size, rot, (0.08 * view.scale).max(1.0), Color::new(0.22, 0.2, 0.17, 0.35));
+                let (h1, h2, h3, h4) = (hash(i, 1), hash(i, 2), hash(i, 3), hash(i, 4));
+                let [sr, sg, sb] = crate::scene::color(world.mat[i], world.tint[i], 0.0, world.temp[i]);
+                let shade = 0.88 + 0.2 * h1;
+                let sides = 5 + (h2 * 2.99) as u8;
+                let rot = 360.0 * h3;
+                let size = r * (0.9 + 0.3 * h4);
+                draw_poly(x + r * 0.1, y + r * 0.15, sides, size * 1.05, rot, Color::new(0.0, 0.0, 0.0, 0.35));
+                draw_poly(x, y, sides, size, rot, Color::new(sr * shade, sg * shade, sb * shade, 1.0));
+                draw_poly(x - size * 0.22, y - size * 0.26, sides, size * 0.45, rot, Color::new(1.0, 0.98, 0.92, 0.10));
             }
         }
         // Bits of metal torn off on their own: jagged shards, each its own shape, so they read
@@ -1020,7 +1060,7 @@ pub async fn run() {
             };
             hud.creations = library.items.iter().map(|k| (k.name.clone(), k.builtin)).collect();
             hud.has_clip = clipboard.as_ref().is_some_and(|k| !k.is_empty());
-            let act = hud::draw(&mut ui, &mut hud, &mut c, &mut renderer.style, &mut world.params, &history, audio, &info);
+            let act = hud::draw(&mut ui, &mut hud, &mut c, &mut renderer.style, &mut world.params, &mut world.wave, &history, audio, &info);
             step_once |= act.step;
             undo |= act.undo;
             redo |= act.redo;
@@ -1041,6 +1081,9 @@ pub async fn run() {
             if act.density.is_some() {
                 density_change = act.density;
             }
+            if act.size.is_some() {
+                size_change = act.size;
+            }
             if act.update_check {
                 updater.check();
             }
@@ -1054,27 +1097,61 @@ pub async fn run() {
             history.redo(&mut world);
         }
         if let Some(k) = load_scene {
-            history.record(&world);
+            // (Leaving the wave tank for a scene of the normal kind: back to the normal size.)
+            let leaving = SCENES[c.scene].2.is_some() && c.size == SCENES[c.scene].2 && SCENES[k].2.is_none();
             if k != 1 {
                 c.scene = k;
+            }
+            // A scene with a size of its own (the wave tank) gets a new world that size, and
+            // no undo across it.
+            match SCENES[k].2 {
+                Some((w, h)) if c.size_now != (w, h) => {
+                    let mut fresh = World::new(w as f32, h as f32);
+                    fresh.params = world.params.clone();
+                    world = fresh;
+                    if let Some(g) = gpu.as_mut() {
+                        g.set_size(world.width, world.height);
+                    }
+                    c.size = Some((w, h));
+                    history = History::new();
+                }
+                None if leaving => {
+                    world = world_of_density(c.density, &world);
+                    if let Some(g) = gpu.as_mut() {
+                        g.set_size(world.width, world.height);
+                    }
+                    c.size = None;
+                    history = History::new();
+                }
+                _ => history.record(&world),
             }
             build_scene(&mut world, k);
             world.sound.silence();
         }
-        // A new density: a new world that finely made, with the scene built again in it (and
-        // no undo across it: the old world's particles don't fit the new one).
-        if let Some(k) = density_change.take() {
+        // A new density, or a world size typed in: a new, empty world (R builds the scene in
+        // it), and no undo across it: the old world's particles don't fit the new one.
+        let resized = if let Some(k) = density_change.take() {
             c.density = k;
-            world = world_of_density(k, &world);
-            if gpu.is_some() {
-                if let Some(g) = gpu.as_mut() {
-                    g.set_size(world.width, world.height);
-                }
+            c.size = None;
+            Some(world_of_density(k, &world))
+        } else if let Some((w, h)) = size_change.take() {
+            c.size = Some((w, h));
+            let mut fresh = World::new(w as f32, h as f32);
+            fresh.params = world.params.clone();
+            Some(fresh)
+        } else {
+            None
+        };
+        if let Some(fresh) = resized {
+            world = fresh;
+            if let Some(g) = gpu.as_mut() {
+                g.set_size(world.width, world.height);
             }
-            build_scene(&mut world, c.scene);
+            build_scene(&mut world, 1);
             history = History::new();
             world.sound.silence();
         }
+        c.size_now = (world.width.round() as u32, world.height.round() as u32);
 
         // --- Debug stats over the world (F3) ------------------------------------------------
         let s = last_stats;

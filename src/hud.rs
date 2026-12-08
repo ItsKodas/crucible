@@ -127,6 +127,10 @@ pub(super) struct Hud {
     /// Typing a name to save the clipboard as.
     pub naming: bool,
     pub creation_name: String,
+    /// Typing a world size in Settings: which box (0 width, 1 height), and what's in them.
+    size_edit: Option<usize>,
+    size_text: [String; 2],
+    size_apply: bool,
     save_now: bool,
     /// Crucible's mark, drawn once (see brand.rs).
     mark: Option<Texture2D>,
@@ -136,6 +140,8 @@ pub(super) struct Hud {
     gauge_seen: f32,
     /// The Spark tool's settings, while they show (the tool is on a button).
     spark_panel: Option<Rect>,
+    /// The wave machine's controls, while they show (the world has a wave paddle).
+    wave_panel: Option<Rect>,
 }
 
 /// One cell of a Makes or Eats row.
@@ -195,6 +201,9 @@ impl Hud {
             r.push(g);
         }
         if let Some(g) = self.spark_panel {
+            r.push(g);
+        }
+        if let Some(g) = self.wave_panel {
             r.push(g);
         }
         match self.popover {
@@ -290,6 +299,30 @@ impl Hud {
             return true;
         }
         self.naming = false;
+        // Typing a world size: digits, Backspace, Tab to the other box, Enter applies.
+        if self.popover != Popover::Settings {
+            self.size_edit = None;
+        }
+        if let Some(k) = self.size_edit {
+            while let Some(ch) = get_char_pressed() {
+                if ch.is_ascii_digit() && self.size_text[k].len() < 4 {
+                    self.size_text[k].push(ch);
+                }
+            }
+            if is_key_pressed(KeyCode::Backspace) {
+                self.size_text[k].pop();
+            }
+            if is_key_pressed(KeyCode::Tab) {
+                self.size_edit = Some(1 - k);
+            }
+            if is_key_pressed(KeyCode::Escape) {
+                self.size_edit = None;
+            } else if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
+                self.size_apply = true;
+                self.size_edit = None;
+            }
+            return true;
+        }
         if !self.searching {
             while get_char_pressed().is_some() {}
             return false;
@@ -386,7 +419,7 @@ const PANEL_W: f32 = 236.0;
 const MAX_RESULTS: usize = 8;
 /// Settings pop-up width and height, and the scenes pop-up's grid.
 const SETTINGS_W: f32 = 300.0;
-const SETTINGS_H: f32 = 520.0;
+const SETTINGS_H: f32 = 574.0;
 const SCENE_W: f32 = 96.0;
 
 /// Where the top bar's controls sit (shared by drawing and by hit-testing).
@@ -494,7 +527,7 @@ pub(super) struct Info {
 }
 
 /// Draw and handle the whole UI for this frame.
-pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Style, params: &mut Params, history: &History, audio: AudioState, info: &Info) -> Actions {
+pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Style, params: &mut Params, wave: &mut Option<crate::sim::WavePaddle>, history: &History, audio: AudioState, info: &Info) -> Actions {
     let mut act = Actions::default();
     hud.tip = None;
     let (w, h) = (screen_width(), screen_height());
@@ -544,6 +577,27 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         }
     } else {
         hud.key_family = None;
+    }
+
+    // --- The wave machine's controls, at the top of the world (only in a world with one):
+    // on or off, how far the paddle pushes (wave height) and how long a swing takes. ---
+    hud.wave_panel = None;
+    if let Some(p) = wave.as_mut() {
+        let r = Rect::new(info.world.x + info.world.w * 0.5 - 330.0, info.world.y + 8.0, 660.0, 34.0);
+        hud.wave_panel = Some(r);
+        panel(r);
+        let mid = r.y + r.h * 0.5;
+        draw_text("WAVE MACHINE", r.x + 12.0, mid + 5.0, 15.0, ui::MUTED);
+        if ui.button(Rect::new(r.x + 124.0, r.y + 5.0, 56.0, r.h - 10.0), if p.on { "On" } else { "Off" }, p.on) {
+            p.on = !p.on;
+        }
+        draw_text(&format!("Push {:2.0}", p.reach), r.x + 196.0, mid + 5.0, 16.0, ui::TEXT);
+        ui.slider(9, Rect::new(r.x + 266.0, mid - 9.0, 130.0, 18.0), &mut p.reach, 2.0, 40.0);
+        draw_text(&format!("Swing {:.1} s", p.period), r.x + 416.0, mid + 5.0, 16.0, ui::TEXT);
+        ui.slider_log(10, Rect::new(r.x + 512.0, mid - 9.0, 134.0, 18.0), &mut p.period, 0.8, 8.0);
+        if ui.over(r) {
+            hud.tip("Push: how far the paddle moves (taller waves). Swing: seconds per push and back (longer: longer waves)", vec2(r.x, r.y + r.h + 4.0));
+        }
     }
 
     // --- Top bar ---
@@ -1061,11 +1115,11 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
 
     // --- Pop-ups ---
     match hud.popover {
-        Popover::Settings => settings(ui, c, params, audio, &info.update, &mut act),
+        Popover::Settings => settings(ui, hud, c, params, audio, &info.update, &mut act),
         Popover::Scenes => {
             let r = scenes_rect();
             panel(r);
-            for (k, (name, _)) in SCENES.iter().enumerate() {
+            for (k, (name, ..)) in SCENES.iter().enumerate() {
                 let b = Rect::new(r.x + 4.0 + (k % 3) as f32 * (SCENE_W + 4.0), r.y + 4.0 + (k / 3) as f32 * (ROW + 4.0), SCENE_W, ROW);
                 if ui.button(b, name, c.scene == k && k != 1) {
                     act.load_scene = Some(k);
@@ -1159,7 +1213,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
 }
 
 /// The settings pop-up: the world (edges, gravity, pumps, quality), sound and stats.
-fn settings(ui: &mut Ui, c: &mut Controls, params: &mut Params, audio: AudioState, update: &crate::update::State, act: &mut Actions) {
+fn settings(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, params: &mut Params, audio: AudioState, update: &crate::update::State, act: &mut Actions) {
     let r = settings_rect();
     panel(r);
     let (x, w) = (r.x + 12.0, r.w - 24.0);
@@ -1174,12 +1228,50 @@ fn settings(ui: &mut Ui, c: &mut Controls, params: &mut Params, audio: AudioStat
         }
     }
     y += row + 10.0;
-    ui.heading(x, y + 12.0, "DENSITY  (restarts the scene)");
+    ui.heading(x, y + 12.0, "DENSITY  (starts empty)");
     y += 18.0;
     let quarter = (w - 3.0 * gap) / 4.0;
     for (k, (name, _)) in DENSITIES.iter().enumerate() {
-        if ui.button(Rect::new(x + k as f32 * (quarter + gap), y, quarter, row), name, c.density == k) && c.density != k {
+        let on = c.density == k && c.size.is_none();
+        if ui.button(Rect::new(x + k as f32 * (quarter + gap), y, quarter, row), name, on) && !on {
             act.density = Some(k);
+        }
+    }
+    y += row + 10.0;
+    // Any world size, typed in (in particles across and down): the world takes its shape.
+    ui.heading(x, y + 12.0, &format!("WORLD SIZE  (now {} x {} particles)", c.size_now.0, c.size_now.1));
+    y += 18.0;
+    let bw = 90.0;
+    let boxes = [0usize, 1].map(|k| Rect::new(x + k as f32 * (bw + 30.0), y, bw, row));
+    for (k, &b) in boxes.iter().enumerate() {
+        if ui.pressed && ui.over(b) {
+            if hud.size_edit.is_none() {
+                hud.size_text = [c.size_now.0.to_string(), c.size_now.1.to_string()];
+            }
+            hud.size_edit = Some(k);
+        }
+        let typing = hud.size_edit == Some(k);
+        draw_rectangle(b.x, b.y, b.w, b.h, ui::BUTTON);
+        draw_rectangle_lines(b.x, b.y, b.w, b.h, if typing { 2.0 } else { 1.0 }, if typing { ui::ACCENT } else { ui::MUTED });
+        let shown = if hud.size_edit.is_some() { hud.size_text[k].clone() } else { [c.size_now.0, c.size_now.1][k].to_string() };
+        let caret = if typing && (get_time() * 2.0) as i64 % 2 == 0 { "|" } else { "" };
+        draw_text(&format!("{shown}{caret}"), b.x + 8.0, b.y + 18.0, 18.0, ui::TEXT);
+        if k == 0 {
+            draw_text("x", b.x + bw + 11.0, b.y + 18.0, 18.0, ui::MUTED);
+        }
+    }
+    let apply = Rect::new(x + 2.0 * (bw + 30.0), y, w - 2.0 * (bw + 30.0), row);
+    if ui.button(apply, "Apply", false) && hud.size_edit.is_some() {
+        hud.size_apply = true;
+        hud.size_edit = None;
+    } else if ui.pressed && hud.size_edit.is_some() && !ui.over(apply) && !boxes.iter().any(|&b| ui.over(b)) {
+        // (A click anywhere else stops typing without applying.)
+        hud.size_edit = None;
+    }
+    if std::mem::take(&mut hud.size_apply) {
+        let n = |s: &str| s.parse::<u32>().ok();
+        if let (Some(w), Some(h)) = (n(&hud.size_text[0]), n(&hud.size_text[1])) {
+            act.size = Some(clamp_world(w, h));
         }
     }
     y += row + 10.0;

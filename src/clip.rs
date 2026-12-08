@@ -205,12 +205,14 @@ impl World {
 
 impl World {
     /// Remake the whole of `src` in this world, scaled to fit it (this world's size over
-    /// `src`'s): the same shapes and materials made of smaller or larger particles. Each new
+    /// `src`'s; for a different shape, the whole of it fits, side to side in the middle and on
+    /// the floor): the same shapes and materials made of smaller or larger particles. Each new
     /// particle takes after the one of `src` under it (its material, heat, state, a clone's or
     /// void's list), and pieces that were apart in `src` stay apart (two blocks touching don't
     /// fuse into one).
     pub fn resample(&mut self, src: &World) {
-        let f = self.width / src.width;
+        let f = (self.width / src.width).min(self.height / src.height);
+        let offset = Vec2::new((self.width - src.width * f) * 0.5, self.height - src.height * f);
         self.clear();
         self.params = src.params.clone();
         // Which piece each of `src`'s particles is in (joined by bonds or links).
@@ -239,7 +241,7 @@ impl World {
             if !self.in_bounds(q) {
                 continue;
             }
-            let s = q / f;
+            let s = (q - offset) / f;
             let (cx, cy) = cell(s);
             let mut best: Option<(f32, usize)> = None;
             for dy in -1..=1 {

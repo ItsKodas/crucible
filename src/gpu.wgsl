@@ -43,7 +43,13 @@ struct Params {
     // of the speed they hit with they may bounce back with (they soak up a fall, not spring).
     sep_grain: f32,
     grain_bounce: f32,
+    // The wave paddle's face (the left wall) at the frame's start and end, and the substeps
+    // it moves across (0 and 0: no paddle).
+    wave_from: f32,
+    wave_to: f32,
+    subs: u32,
     _pad3: f32,
+    _pad4: f32,
 };
 
 // One material: how it moves. kind: 0 off, 1 liquid, 2 solid grains, 3 fixed.
@@ -109,8 +115,18 @@ fn cell_of(p: vec2f) -> vec2i {
     return clamp(c, vec2i(0, 0), vec2i(i32(P.gw) - 1, i32(P.gh) - 1));
 }
 
+// The left wall: where the wave paddle is this substep (the count of substeps done is kept
+// just past the grid's cell counts; `commit` adds one), or the world's edge.
+fn wall() -> f32 {
+    if (P.wave_from <= 0.0 && P.wave_to <= 0.0) {
+        return 0.0;
+    }
+    let k = f32(atomicLoad(&cnt[P.gw * P.gh]));
+    return mix(P.wave_from, P.wave_to, min((k + 1.0) / f32(max(P.subs, 1u)), 1.0));
+}
+
 fn keep_in(p: vec2f) -> vec2f {
-    return clamp(p, vec2f(RADIUS, RADIUS), P.world - vec2f(RADIUS, RADIUS));
+    return clamp(p, vec2f(RADIUS + wall(), RADIUS), P.world - vec2f(RADIUS, RADIUS));
 }
 
 fn poly6(r2: f32) -> f32 {
@@ -319,13 +335,22 @@ const WET_FRICTION: f32 = 0.4;
 // between solids; each particle's pushes averaged (into `delta`).
 @compute @workgroup_size(256)
 fn touch(@builtin(global_invocation_id) id: vec3u) {
-    let i = id.x;
+    touch_at(id.x, false);
+}
+
+// The extra contact passes (see `CONTACT_PASSES`): solids only, liquids left as they are.
+@compute @workgroup_size(256)
+fn touch_solids(@builtin(global_invocation_id) id: vec3u) {
+    touch_at(id.x, true);
+}
+
+fn touch_at(i: u32, solids_only: bool) {
     if (i >= P.n) {
         return;
     }
     delta[i] = vec2f(0.0, 0.0);
     let mi = mats[mat[i] & 255u];
-    if (mi.kind == 3u || mi.kind == 0u) {
+    if (mi.kind == 3u || mi.kind == 0u || (solids_only && mi.kind == 1u)) {
         return;
     }
     let p = pred[i];
@@ -584,6 +609,9 @@ fn viscosity(@builtin(global_invocation_id) id: vec3u) {
 @compute @workgroup_size(256)
 fn commit(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
+    if (i == 0u) {
+        atomicAdd(&cnt[P.gw * P.gh], 1u);
+    }
     if (i >= P.n) {
         return;
     }

@@ -552,3 +552,37 @@ pub fn color(m: Material, tint: f32, speed: f32, temp: f32) -> [f32; 3] {
         }
     }
 }
+
+/// The wave tank's size (particles across and down): it is built at this size, not fitted.
+pub const WAVES_SIZE: (u32, u32) = (640, 160);
+/// The wave paddle: how far it pushes out (units), and how many seconds one swing out and back
+/// takes. Further: taller waves. Longer: longer, faster waves.
+pub const WAVE_REACH: f32 = 24.0;
+pub const WAVE_PERIOD: f32 = 3.0;
+/// How deep the water is, and the beach: where it starts and how high it reaches at the far wall.
+const WAVE_DEPTH: f32 = 40.0;
+const BEACH_FROM: f32 = 240.0;
+const BEACH_TOP: f32 = 60.0;
+
+/// How high the wave tank's beach is at `x` (above the floor), in a tank `width` long.
+pub fn beach_height(width: f32, x: f32) -> f32 {
+    ((x - BEACH_FROM) / (width - BEACH_FROM)).clamp(0.0, 1.0) * BEACH_TOP
+}
+
+/// A long, low wave tank: a paddle on the left (see `WavePaddle`) makes waves that run down the
+/// tank and break on a sand beach at the far end.
+pub fn waves(w: &mut World) {
+    w.clear();
+    let (width, floor) = (w.width, w.height);
+    let base = 3.0;
+    w.wave = Some(crate::sim::WavePaddle::new(base, WAVE_REACH, WAVE_PERIOD));
+    let sea = floor - WAVE_DEPTH;
+    let beach = |x: f32| floor - beach_height(width, x);
+    for p in World::lattice_points_pub(Vec2::new(base, sea.min(floor - BEACH_TOP)), Vec2::new(width, floor)) {
+        if p.y >= beach(p.x) {
+            w.add(p, Material::Sand, Vec2::ZERO);
+        } else if p.y >= sea {
+            w.add(p, Material::Water, Vec2::ZERO);
+        }
+    }
+}

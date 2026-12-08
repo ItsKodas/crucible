@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Substeps a frame, and solver passes each substep.
 const SUBSTEPS: u32 = 8;
 const ITERATIONS: u32 = 4;
+/// Extra passes over the solids' contacts alone each substep, after those, while there are
+/// solid pieces: a heavy stone resting on loose rubble squeezed it (bits pressed closer than a
+/// width) with only the solver's four.
+const CONTACT_PASSES: u32 = 4;
 /// Passes over metal's links each substep: metal is stiff, and a long beam needs its
 /// corrections carried right along it.
 const LINK_ITERATIONS: u32 = 30;
@@ -26,9 +30,13 @@ const CPU_SUBSTEPS: f32 = 12.0;
 const SEPARATION_SHARE: f32 = 0.15;
 /// How fast pushing water apart may launch it (units/s, past what it already had that way).
 /// The CPU allows 3, but here several passes a substep push it, and water landing on sand
-/// stayed restless; much lower (0.5) and water couldn't get out of the way of sand sinking
-/// through it.
+/// stayed restless (at 10 too, and it hardly helped waves once viscosity was down); much
+/// lower (0.5) and water couldn't get out of the way of sand sinking through it, and it soaks
+/// the energy out of waves.
 const LIQUID_SEPARATION: f32 = 3.0;
+/// The share of each liquid's viscosity the GPU engine uses: it runs viscosity every substep,
+/// and the full amount damped waves out within a second or two.
+const VISCOSITY_SHARE: f32 = 0.3;
 /// Loose grains: how fast pushing them apart may launch them (units/s), and the share of the
 /// speed they hit with that they may bounce back with.
 const GRAIN_SEPARATION: f32 = 0.5;
@@ -94,7 +102,12 @@ struct Params {
     crack_speed: f32,
     sep_grain: f32,
     grain_bounce: f32,
-    _pad: f32,
+    // The wave paddle's face (the left wall) at the frame's start and end, and the substeps
+    // it moves across (0 and 0: no paddle).
+    wave_from: f32,
+    wave_to: f32,
+    subs: u32,
+    _pad: [f32; 2],
 }
 
 #[repr(C)]
@@ -233,7 +246,7 @@ impl Gpu {
         if std::env::var("GPU_TIME").is_ok() { eprintln!("  module: {:.2} s", started.elapsed().as_secs_f32()); }
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], ..Default::default() });
         // (Compiled side by side: one after another, the GPU's compiler took many seconds.)
-        let names = ["clear", "predict", "bin", "lambda", "solve", "apply", "finish", "viscosity", "commit", "touch", "links_all", "shapes", "shapes_record", "rigid_vel"];
+        let names = ["clear", "predict", "bin", "lambda", "solve", "apply", "finish", "viscosity", "commit", "touch", "touch_solids", "links_all", "shapes", "shapes_record", "rigid_vel"];
         let passes: Vec<(&'static str, wgpu::ComputePipeline)> = std::thread::scope(|scope| {
             let jobs: Vec<_> = names
                 .into_iter()
@@ -277,8 +290,10 @@ impl Gpu {
         if (gw, gh) == self.grid {
             return;
         }
-        let mk = |size: u64| self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
-        self.cells = mk((gw * gh) as u64 * 4);
+        let mk = |size: u64| self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        // (One more past the grid's counts: how many substeps of this frame are done, for the
+        // wave paddle.)
+        self.cells = mk((gw * gh + 1) as u64 * 4);
         self.items = mk((gw * gh * CAP) as u64 * 4);
         self.grid = (gw, gh);
         // (The particle buffers' binding names the grid's: made again on the next step.)
@@ -349,8 +364,18 @@ impl Gpu {
         }
         // (`GPU_SUB` / `GPU_ITER`: other substeps and passes, for tuning.)
         let substeps = std::env::var("GPU_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(SUBSTEPS);
+        let contact_passes = std::env::var("GPU_CONTACT").ok().and_then(|v| v.parse().ok()).unwrap_or(CONTACT_PASSES);
         let iterations = std::env::var("GPU_ITER").ok().and_then(|v| v.parse().ok()).unwrap_or(ITERATIONS);
         let h = dt / substeps as f32;
+        // The wave paddle: where it is as the frame starts and where it will be as it ends.
+        let (wave_from, wave_to) = match world.wave.as_mut() {
+            Some(w) => {
+                let a = w.x();
+                w.advance(dt);
+                (a, w.x())
+            }
+            None => (0.0, 0.0),
+        };
         let p = &world.params;
         let (rho0, grad_sum) = world.gpu_rest();
         let r = CELL;
@@ -388,7 +413,10 @@ impl Gpu {
             crack_speed: 0.0,
             sep_grain: GRAIN_SEPARATION,
             grain_bounce: GRAIN_BOUNCE,
-            _pad: 0.0,
+            wave_from,
+            wave_to,
+            subs: substeps,
+            _pad: [0.0; 2],
         };
         // Viscosity is eased in per substep: the same blend over a frame as the CPU's.
         let mats: Vec<Mat> = Material::ALL
@@ -405,7 +433,7 @@ impl Gpu {
                     2
                 };
                 let (mu_s, mu_k) = if m.is_bondable() { pr.loose_mu } else { (pr.mu_static, pr.mu_kinetic) };
-                let c = (crate::sim::water_viscosity(m) * world.params.viscosity_scale).clamp(0.0, 1.0);
+                let c = (crate::sim::water_viscosity(m) * world.params.viscosity_scale * VISCOSITY_SHARE).clamp(0.0, 1.0);
                 let visc = 1.0 - (1.0 - c).powf(CPU_SUBSTEPS / substeps as f32);
                 let (link_k, give) = match pr.link {
                     Some(l) => (l.stiffness, l.plastic.map_or(f32::INFINITY, |p| p.yield_strain)),
@@ -570,6 +598,7 @@ impl Gpu {
 
         let t_enc = std::time::Instant::now();
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.clear_buffer(&self.cells, (self.grid.0 * self.grid.1) as u64 * 4, Some(4));
         {
             let groups = |count: u32| count.div_ceil(WG);
             let (np, nc) = (groups(n as u32), groups(self.grid.0 * self.grid.1));
@@ -593,6 +622,13 @@ impl Gpu {
                     if nbodies > 0 {
                         run(if it == 0 { "shapes_record" } else { "shapes" }, nbodies as u32);
                     }
+                }
+                // (Only with solid pieces about: what they squeeze, and the passes cost a
+                // couple of milliseconds a frame.)
+                for _ in 0..if nbodies > 0 { contact_passes } else { 0 } {
+                    run("touch_solids", np);
+                    run("apply", np);
+                    run("shapes", nbodies as u32);
                 }
                 if nl > 0 {
                     run("links_all", 1);
