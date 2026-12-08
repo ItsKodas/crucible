@@ -56,9 +56,9 @@ const TOOLS: [(Tool, &str, &str, Icon); 9] = [
     (Tool::Lightning, "Lightning", "L", Icon::Lightning),
 ];
 
-/// The views, in key order (1..6).
-pub(super) const VIEWS: [(Style, &str); 6] =
-    [(Style::Smooth, "Look"), (Style::Squares, "Grid"), (Style::Heat, "Heat"), (Style::Stress, "Stress"), (Style::Air, "Air"), (Style::Sound, "Sound")];
+/// The views, in key order (1..7).
+pub(super) const VIEWS: [(Style, &str); 7] =
+    [(Style::Smooth, "Shaders"), (Style::Squares, "Pixel"), (Style::Heat, "Heat"), (Style::Stress, "Stress"), (Style::Air, "Air"), (Style::Sound, "Sound"), (Style::Flow, "Flow")];
 
 /// The right rail's icons: the material categories.
 const RAIL_ICONS: [Icon; 8] = [Icon::Powder, Icon::Liquids, Icon::Solid, Icon::Fire, Icon::Gas, Icon::Electricity, Icon::Radiation, Icon::Special];
@@ -68,7 +68,7 @@ const RAIL_ICONS: [Icon; 8] = [Icon::Powder, Icon::Liquids, Icon::Solid, Icon::F
 pub(super) fn tool_ok(t: Tool) -> bool {
     match t {
         Tool::Paint(m) => crate::gpu::usable(m),
-        Tool::Erase | Tool::Fling | Tool::Drag => true,
+        Tool::Erase | Tool::Fling | Tool::Drag | Tool::Temperature | Tool::Wind | Tool::Blast => true,
         _ => !crate::gpu::active(),
     }
 }
@@ -425,7 +425,7 @@ const SCENE_W: f32 = 96.0;
 /// Where the top bar's controls sit (shared by drawing and by hit-testing).
 struct TopLayout {
     search: Rect,
-    views: [Rect; 6],
+    views: [Rect; VIEWS.len()],
     gear: Rect,
     scenes: Rect,
     creations: Rect,
@@ -448,7 +448,7 @@ fn top_layout() -> TopLayout {
     let gear = b(w - 8.0 - 34.0, 34.0);
     let scenes = b(gear.x - 6.0 - 88.0, 88.0);
     let creations = b(scenes.x - 6.0 - 106.0, 106.0);
-    let (left, right) = (8.0 + 6.0 * (vw + 3.0) + 16.0, creations.x - 16.0);
+    let (left, right) = (8.0 + VIEWS.len() as f32 * (vw + 3.0) + 16.0, creations.x - 16.0);
     let sw = (right - left).min(280.0).max(120.0);
     let search = b((w * 0.5 - sw * 0.5).clamp(left, (right - sw).max(left)), sw);
     TopLayout { search, views, gear, scenes, creations, window }

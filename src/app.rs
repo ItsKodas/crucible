@@ -389,6 +389,9 @@ pub async fn run() {
     if args.iter().any(|a| a == "--sound-view") {
         renderer.style = Style::Sound;
     }
+    if args.iter().any(|a| a == "--flow") {
+        renderer.style = Style::Flow;
+    }
     // World options: `--loop` / `--void` edges, `--radial` / `--floating` gravity.
     for (flag, set) in [
         ("--loop", (Some(Edges::Loop), None)),
@@ -579,8 +582,8 @@ pub async fn run() {
         let mut undo = ctrl && !shift_held && is_key_pressed(KeyCode::Z);
         let mut redo = ctrl && (is_key_pressed(KeyCode::Y) || (shift_held && is_key_pressed(KeyCode::Z)));
         let hit = |k: KeyCode| !ctrl && !typing && is_key_pressed(k);
-        // 1-6: the views (as in Powder Toy).
-        let number_keys = [KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5, KeyCode::Key6];
+        // 1-7: the views (as in Powder Toy).
+        let number_keys = [KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5, KeyCode::Key6, KeyCode::Key7];
         for (k, key) in number_keys.iter().enumerate() {
             if hit(*key) {
                 renderer.style = hud::VIEWS[k].0;
@@ -791,7 +794,11 @@ pub async fn run() {
                             wind_dir = mouse_v.clamp_length(60.0, 250.0);
                         }
                         if wind_dir != SimVec::ZERO {
-                            world.air.blow(mouse, c.brush.max(3.0), wind_dir);
+                            if crate::gpu::active() {
+                                world.gas.blow(mouse, c.brush.max(3.0), wind_dir);
+                            } else {
+                                world.air.blow(mouse, c.brush.max(3.0), wind_dir);
+                            }
                         }
                     }
                     Tool::Lightning => {
@@ -850,6 +857,7 @@ pub async fn run() {
         // In slow motion steps come less often than frames: draw everything where it is
         // between the last step's start and end.
         let between = if c.time_scale < 0.999 && !c.paused && shot.is_none() { world.between_steps(accumulator / DT) } else { None };
+        renderer.flow_pace = if c.paused { 0.0 } else { c.time_scale };
         if let Some(mut p) = between {
             std::mem::swap(&mut world.pos, &mut p);
             renderer.draw(&world, view.ox, view.oy, view.scale);

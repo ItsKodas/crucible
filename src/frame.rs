@@ -75,7 +75,18 @@ mod win {
         pub fn IsZoomed(h: Hwnd) -> i32;
         pub fn GetSystemMetrics(index: i32) -> i32;
         pub fn PostMessageA(h: Hwnd, msg: u32, w: usize, l: isize) -> i32;
+        pub fn GetWindowRect(h: Hwnd, r: *mut Rect) -> i32;
+        pub fn MonitorFromWindow(h: Hwnd, flags: u32) -> isize;
+        pub fn GetMonitorInfoA(monitor: isize, info: *mut MonitorInfo) -> i32;
     }
+    #[repr(C)]
+    pub struct MonitorInfo {
+        pub size: u32,
+        pub monitor: Rect,
+        pub work: Rect,
+        pub flags: u32,
+    }
+    pub const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
     pub const GWLP_WNDPROC: i32 = -4;
     pub const GWL_STYLE: i32 = -16;
     pub const WS_THICKFRAME: isize = 0x0004_0000;
@@ -201,6 +212,26 @@ pub fn install() {
         OLD_PROC.store(old, Ordering::Relaxed);
         ACTIVE.store(true, Ordering::Relaxed);
         SetWindowPos(h, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        centre(h);
+    }
+}
+
+/// Put the window in the middle of the screen it opened on (the main one if it's on none),
+/// clear of the taskbar; a window bigger than the screen goes to its top left.
+#[cfg(windows)]
+unsafe fn centre(h: win::Hwnd) {
+    use win::*;
+    let mut r = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut info = MonitorInfo { size: std::mem::size_of::<MonitorInfo>() as u32, monitor: r, work: r, flags: 0 };
+    unsafe {
+        if GetWindowRect(h, &mut r) == 0 || GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY), &mut info) == 0 {
+            return;
+        }
+        let (w, ht) = (r.right - r.left, r.bottom - r.top);
+        let a = info.work;
+        let x = a.left + ((a.right - a.left - w) / 2).max(0);
+        let y = a.top + ((a.bottom - a.top - ht) / 2).max(0);
+        SetWindowPos(h, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     }
 }
 

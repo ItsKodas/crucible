@@ -785,6 +785,10 @@ impl World {
 
     /// A blast (the Blast tool): a burst of pressure, and its boom.
     pub fn blast(&mut self, c: Vec2, r: f32, pressure: f32) {
+        if crate::gpu::active() {
+            self.gas.blast(c, r, pressure);
+            return;
+        }
         self.air.blast(c, r, pressure);
         self.sound.emit(c, Source::Boom, pressure * r * BLAST);
     }

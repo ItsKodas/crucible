@@ -15,6 +15,7 @@ mod creations;
 mod electric;
 mod flame;
 mod frame;
+mod gas;
 mod grid;
 mod history;
 mod icons;

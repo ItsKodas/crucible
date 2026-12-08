@@ -1700,6 +1700,8 @@ pub struct World {
     pub drag: Option<(Grab, Vec2)>,
     /// The air: a grid fluid carrying heat, flame and smoke (see flame.rs).
     pub flame: crate::flame::Flame,
+    /// The GPU engine's air: gases, fire and plasma (see gas.rs).
+    pub gas: crate::gas::Gas,
     /// The wind: a coarse grid of air over the whole world (see air.rs), and per particle the
     /// air velocity it feels this frame and how hard it is pulled along.
     pub air: crate::air::Air,
@@ -1900,6 +1902,7 @@ impl World {
             flow: crate::machines::FLOW,
             drag: None,
             flame: crate::flame::Flame::new(width, height),
+            gas: crate::gas::Gas::new(width, height),
             air: crate::air::Air::new(width, height),
             wind: Vec::new(),
             sound: crate::sound::Sound::new(width, height),
@@ -1963,6 +1966,7 @@ impl World {
         self.ids.clear();
         self.drag = None;
         self.flame.clear();
+        self.gas.clear();
         self.air.clear();
         self.stress_u.clear();
         self.stress_calm.clear();
@@ -2036,6 +2040,7 @@ impl World {
         self.next_id = self.next_id.max(s.ids.iter().copied().max().map_or(0, |m| m + 1));
         self.drag = None;
         self.flame.clear();
+        self.gas.clear();
         self.air.clear();
         self.rng = s.rng;
         self.still = vec![0; n];
@@ -2261,6 +2266,13 @@ impl World {
                 self.outside[i as usize] = raw[i as usize] * k;
             }
         }
+        // The air's pressure on each bit, over the frame (a box of boiling water bursts).
+        if self.gas.active {
+            for i in 0..n {
+                let p = self.air_load(i) * (dt * h);
+                self.outside[i] += p;
+            }
+        }
         self.spread_loads();
         self.smooth_loads(dt, h);
         let fastest = Material::ALL.iter().filter_map(|m| m.props().strength).fold(1.0f32, |a, s| a.max(s.crack_speed));
@@ -2274,6 +2286,9 @@ impl World {
         } else {
             Vec::new()
         };
+        let bonds_before = self.bonds.len();
+        let old = (self.bodies.body_of.clone(), self.bodies.ranges.clone(), self.bodies.members.clone());
+        let old_bonds = bonds_in_pieces(&self.bonds, &old.0, old.1.len());
         let mut rounds_run = 0;
         for round in 0..rounds {
             if !self.solve_stress(dt, h, round) {
@@ -2281,6 +2296,9 @@ impl World {
             }
             rounds_run += 1;
             self.rebuild_bodies();
+        }
+        if self.bonds.len() < bonds_before {
+            self.keep_momentum(dt, raw, v0, &old, &old_bonds);
         }
         if trace {
             self.trace_frame += 1;
@@ -2298,6 +2316,87 @@ impl World {
                 );
             }
         }
+    }
+
+    /// A stone stopped this frame by a piece that broke under it keeps most of the speed it lost.
+    /// The frame's contacts treat every piece as unbreakable, so a falling stone is stopped dead
+    /// before the cracks are worked out; but what gives way can only push back as hard as it
+    /// is strong, so a heavy stone smashes on through instead.
+    fn keep_momentum(&mut self, dt: f32, raw: &[Vec2], v0: &[Vec2], old: &(Vec<u32>, Vec<(u32, u32)>, Vec<u32>), old_bonds: &[u32]) {
+        let (old_body, old_ranges, old_members) = old;
+        let keep = std::env::var("STONE_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(IMPACT_KEEP);
+        if keep <= 0.0 {
+            return;
+        }
+        // Which pieces (as they were before this frame's cracks) lost bonds.
+        let after = bonds_in_pieces(&self.bonds, old_body, old_ranges.len());
+        let broke: Vec<bool> = after.iter().zip(old_bonds).map(|(a, b)| a < b).collect();
+        self.grid_valid = false;
+        self.ensure_grid();
+        let sp = self.space();
+        let reach2 = (Self::spacing(Material::Stone) * 1.6).powi(2);
+        for (b, &(s, e)) in old_ranges.iter().enumerate() {
+            let m = &old_members[s as usize..e as usize];
+            let Some(&first) = m.first() else { continue };
+            let scale = self.mat[first as usize].props().gravity_scale;
+            let (mut was, mut dv) = (Vec2::ZERO, Vec2::ZERO);
+            for &i in m {
+                let i = i as usize;
+                was += v0[i];
+                dv += self.vel[i] - v0[i] - sp.gravity_at(self.pos[i]) * scale * dt;
+            }
+            let k = 1.0 / m.len() as f32;
+            let (was, dv) = (was * k, dv * k);
+            let speed = was.length();
+            if speed < IMPACT_SPEED {
+                continue;
+            }
+            let dir = was / speed;
+            let lost = -dv.dot(dir);
+            if lost < IMPACT_SPEED * 0.25 {
+                continue;
+            }
+            // Stopped by a piece that broke: one of its pushed bits touches it.
+            let hit = m.iter().any(|&i| {
+                let i = i as usize;
+                if raw[i] == Vec2::ZERO {
+                    return false;
+                }
+                let mut found = false;
+                self.grid.for_each_near(self.pos[i], |j| {
+                    let o = old_body[j];
+                    if !found && o != u32::MAX && o as usize != b && broke[o as usize] && self.pos[j].distance_squared(self.pos[i]) < reach2 {
+                        found = true;
+                    }
+                });
+                found
+            });
+            if hit {
+                let back = dir * lost.min(speed) * keep;
+                for &i in m {
+                    self.vel[i as usize] += back;
+                }
+            }
+        }
+    }
+
+    /// After a frame on the GPU: the air's side (heat and wind on the particles, gas
+    /// condensing), then heat flowing between touching particles and their states changing, as
+    /// on the CPU (the air stands in for the CPU's cooling to the room).
+    pub(crate) fn gpu_heat(&mut self, dt: f32) {
+        self.gas_out(dt);
+        let ambient = self.params.ambient;
+        if !self.temp.iter().any(|&t| (t - ambient).abs() > 0.5) {
+            return;
+        }
+        if self.neighbor_count.len() != self.len() {
+            self.refresh_neighbors();
+        }
+        let air = self.params.air_cooling;
+        self.params.air_cooling = 0.0;
+        self.conduct_heat(dt);
+        self.params.air_cooling = air;
+        self.change_phases();
     }
 
     /// The liquid's rest density and its constraint-gradient sum (see `lattice_density`).
@@ -6041,3 +6140,21 @@ mod tests {
         }
     }
 }
+
+/// How many bonds hold each piece together (`body_of` says which piece each bit is in).
+fn bonds_in_pieces(bonds: &[crate::rigid::Bond], body_of: &[u32], pieces: usize) -> Vec<u32> {
+    let mut count = vec![0u32; pieces];
+    for b in bonds {
+        let (x, y) = (body_of[b.a as usize], body_of[b.b as usize]);
+        if x == y && (x as usize) < pieces {
+            count[x as usize] += 1;
+        }
+    }
+    count
+}
+
+/// How much of the speed a stone lost against a piece that broke under it, it keeps (see
+/// `keep_momentum`; `STONE_KEEP` to try others). 0 = stopped dead as if the piece held.
+const IMPACT_KEEP: f32 = 0.8;
+/// Slower than this (units a second) a stone isn't smashing into anything, only resting.
+const IMPACT_SPEED: f32 = 20.0;

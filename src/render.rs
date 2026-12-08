@@ -779,6 +779,26 @@ void main() {
 "#;
 
 /// Smoke in the air field (green): a soft dark haze that drifts and thins.
+/// The GPU engine's air: red = steam, green = rock vapour, blue = glass vapour. Steam is a soft
+/// white haze in slow-moving puffs; the vapours glow, rock's orange and glass's a paler gold.
+const GAS_FRAG: &str = r#"
+void main() {
+    vec4 f = texture2D(Texture, uv);
+    float steam = f.r;
+    float vap = f.g + f.b;
+    if (steam < 0.004 && vap < 0.004) discard;
+    vec2 wp = world_pos();
+    float puff = vnoise(wp * 0.12 + vec2(0.0, time * 0.25)) * 0.6 + vnoise(wp * 0.31 - vec2(time * 0.15, 0.0)) * 0.4;
+    // Hot steam is clear vapour, faint; cooled it turns to cloud, thick and white.
+    float a_s = smoothstep(0.01, 0.6, steam) * (0.3 + 0.45 * puff) * mix(0.3, 1.15, f.a);
+    float a_v = smoothstep(0.01, 0.6, vap) * (0.45 + 0.35 * puff);
+    vec3 vc = mix(vec3(1.0, 0.42, 0.10), vec3(1.0, 0.86, 0.45), f.b / max(vap, 0.001));
+    float a = max(a_s, a_v);
+    vec3 col = (vec3(0.90, 0.92, 0.95) * a_s + vc * a_v) / max(a_s + a_v, 0.001);
+    gl_FragColor = vec4(col, a);
+}
+"#;
+
 const AIR_SMOKE_FRAG: &str = r#"
 void main() {
     float s = texture2D(Texture, uv).g;
@@ -861,6 +881,9 @@ pub enum Style {
     Air,
     /// The normal look, dimmed, with sound spreading out over it as rings (see sound.rs).
     Sound,
+    /// The normal look, dimmed, with how everything moves drawn over it: brighter the faster,
+    /// streaked along the way it goes, so currents and swirls stand out.
+    Flow,
 }
 
 pub struct Renderer {
@@ -887,6 +910,8 @@ pub struct Renderer {
     plasma_mat: Shader,
     spark_mat: Shader,
     air_smoke_mat: Shader,
+    /// The GPU engine's air: steam and vapours (see `draw_gas`).
+    gas_mat: Shader,
     smoke_mat: Shader,
     steam_mat: Shader,
     glow_mat: Shader,
@@ -909,8 +934,21 @@ pub struct Renderer {
     /// Fire field: red = flame, green = flame weighted by its heat.
     /// The air field uploaded as a texture each frame (red flame, green smoke, blue heat).
     air_tex: Option<(Texture2D, Image)>,
+    /// The GPU engine's air as two pictures: fire, smoke, heat, plasma; steam and vapours.
+    gas_tex: Option<(Texture2D, Image, Texture2D, Image)>,
     detail: Option<(RenderTarget, u32, u32)>,
     pub style: Style,
+    /// The flow view's patches: across, down, each one's velocity (eased over frames), and
+    /// its fixed noise.
+    flow: (usize, usize, Vec<Vec2>, Vec<f32>),
+    /// The flow view's tracers, carried along by it, and the dice that place new ones.
+    tracers: Vec<Tracer>,
+    dice: u32,
+    /// How fast the world's time runs against the clock (0 while paused), so the flow view's
+    /// tracers move with it. Set by the app each frame.
+    pub flow_pace: f32,
+    /// The pixel view's picture (a pixel a particle) and the texture it goes up in.
+    pixels: Option<(Texture2D, Image)>,
 }
 
 /// Reuse a render target of the right size, or make a new one.
@@ -1123,6 +1161,7 @@ impl Renderer {
             spark_mat: material(ADD_FRAG, glow_blend, vec![], &[]),
             light_mat: material(&format!("{COMMON}{LIGHT_FRAG}"), glow_blend, uniforms(), &[]),
             air_smoke_mat: material(&format!("{COMMON}{AIR_SMOKE_FRAG}"), over, uniforms(), &[]),
+            gas_mat: material(&format!("{COMMON}{GAS_FRAG}"), over, uniforms(), &[]),
             smoke_mat: material(&format!("{COMMON}{SMOKE_FRAG}"), over, uniforms(), &[]),
             steam_mat: material(&format!("{COMMON}{STEAM_FRAG}"), over, uniforms(), &["Extra"]),
             glow_mat: material(&format!("{COMMON}{GLOW_FRAG}"), glow_blend, uniforms(), &[]),
@@ -1135,15 +1174,24 @@ impl Renderer {
             field7: None,
             light_field: None,
             air_tex: None,
+            gas_tex: None,
             detail: None,
             style: Style::Smooth,
+            flow: (0, 0, Vec::new(), Vec::new()),
+            tracers: Vec::new(),
+            dice: 0x1234_5678,
+            flow_pace: 1.0,
+            pixels: None,
         }
     }
 
     /// Draw the world into the rectangle at (ox, oy), `scale` screen pixels per world unit.
     pub fn draw(&mut self, world: &World, ox: f32, oy: f32, scale: f32) {
         match self.style {
-            Style::Squares => draw_squares(world, ox, oy, scale, |_| true, false),
+            Style::Squares => {
+                self.draw_pixels(world, ox, oy, scale);
+                self.draw_gas(world, ox, oy, scale);
+            }
             Style::Heat => draw_squares(world, ox, oy, scale, |_| true, true),
             Style::Stress => {
                 self.draw_smooth(world, ox, oy, scale);
@@ -1157,6 +1205,10 @@ impl Renderer {
             Style::Sound => {
                 self.draw_smooth(world, ox, oy, scale);
                 draw_sound(world, ox, oy, scale);
+            }
+            Style::Flow => {
+                self.draw_smooth(world, ox, oy, scale);
+                self.draw_flow(world, ox, oy, scale);
             }
         }
     }
@@ -1193,6 +1245,392 @@ impl Renderer {
             m.set_uniform("texel", vec2(1.0 / nx as f32, 1.0 / ny as f32));
             m.set_uniform("world", vec2(world.width, world.height));
             // An uploaded texture isn't flipped like the render targets are.
+            m.set_uniform("up", -1.0f32);
+            m.set_uniform("time", get_time() as f32);
+            gl_use_material(m);
+            draw_texture_ex(tex, ox, oy, WHITE, dest.clone());
+            gl_use_default_material();
+        }
+    }
+
+    /// The pixel view, the look of the pixel engine (and of Powder Toy): the world as a grid of
+    /// square pixels a particle across, each the colour of the particle in it with a small
+    /// shade of its own (so a material is a speckle that moves with it). Gaps between
+    /// particles that are mostly surrounded are filled, so a body of water or stone is solid.
+    /// Water darkens with depth below its surface, has a lighter lip along the top and lightens
+    /// where it moves fast; a bubble in it is a pale dot; sand under water is darker (wet).
+    fn draw_pixels(&mut self, world: &World, ox: f32, oy: f32, scale: f32) {
+        let cell = DIAMETER;
+        let (nx, ny) = ((world.width / cell).ceil().max(1.0) as usize, (world.height / cell).ceil().max(1.0) as usize);
+        let at = |x: usize, y: usize| y * nx + x;
+        // Which particle is in each pixel (+1; 0 = none).
+        let mut who = vec![0u32; nx * ny];
+        for i in 0..world.len() {
+            let p = world.pos[i];
+            if p.x < 0.0 || p.y < 0.0 {
+                continue;
+            }
+            let (x, y) = ((p.x / cell) as usize, (p.y / cell) as usize);
+            if x < nx && y < ny {
+                who[at(x, y)] = i as u32 + 1;
+            }
+        }
+        // Fill gaps: an empty pixel with most of its 8 neighbours filled takes on the material
+        // most of them are (its shade from one of those).
+        let mut filled = who.clone();
+        for y in 1..ny.saturating_sub(1) {
+            for x in 1..nx.saturating_sub(1) {
+                if who[at(x, y)] != 0 {
+                    continue;
+                }
+                let mut around = [0u32; 8];
+                let mut n = 0;
+                for (dx, dy) in [(-1i32, -1i32), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                    let j = who[at((x as i32 + dx) as usize, (y as i32 + dy) as usize)];
+                    if j != 0 {
+                        around[n] = j;
+                        n += 1;
+                    }
+                }
+                if n < PIXEL_FILL {
+                    continue;
+                }
+                // The material most of them are.
+                let mut best = (0, around[0]);
+                for a in 0..n {
+                    let m = world.mat[around[a] as usize - 1];
+                    let count = around[..n].iter().filter(|&&j| world.mat[j as usize - 1] == m).count();
+                    if count > best.0 {
+                        best = (count, around[a]);
+                    }
+                }
+                filled[at(x, y)] = best.1;
+            }
+        }
+        let stale = !matches!(&self.pixels, Some((_, img)) if img.width as usize == nx && img.height as usize == ny);
+        if stale {
+            let img = Image::gen_image_color(nx as u16, ny as u16, Color::new(0.0, 0.0, 0.0, 0.0));
+            let tex = Texture2D::from_image(&img);
+            tex.set_filter(FilterMode::Nearest);
+            self.pixels = Some((tex, img));
+        }
+        let (tex, img) = self.pixels.as_mut().unwrap();
+        let mat_at = |x: i32, y: i32| -> Option<Material> {
+            if x < 0 || y < 0 || x as usize >= nx || y as usize >= ny {
+                return None;
+            }
+            let j = filled[at(x as usize, y as usize)];
+            (j != 0).then(|| world.mat[j as usize - 1])
+        };
+        let water = |x: i32, y: i32| mat_at(x, y) == Some(Material::Water);
+        // Down each column, so water knows how deep below its surface it is.
+        for x in 0..nx {
+            let mut depth = 0.0f32;
+            let mut air_run = 0;
+            for y in 0..ny {
+                let k = at(x, y);
+                let j = filled[k];
+                let (xi, yi) = (x as i32, y as i32);
+                let mut col: Option<[f32; 3]> = None;
+                if j != 0 {
+                    let i = j as usize - 1;
+                    let m = world.mat[i];
+                    // (Each particle's own small shade.)
+                    let n = (world.tint[i] - 0.5) * PIXEL_SHADE;
+                    air_run = 0;
+                    col = Some(match m {
+                        Material::Water => {
+                            depth += 1.0;
+                            let deep = 1.0 - 0.4 * (depth / PIXEL_DEEP).min(1.0);
+                            let lip = if depth < 1.5 { 0.1 } else { 0.0 };
+                            let base = [0.12 * deep + lip, 0.36 * deep + lip, 0.80 * deep + lip];
+                            let foam = (world.vel[i].length() / PIXEL_FOAM_SPEED).min(1.0) * 0.7;
+                            let white = [0.85, 0.93, 1.0];
+                            [0, 1, 2].map(|c| base[c] + (white[c] - base[c]) * foam + n)
+                        }
+                        Material::Sand => {
+                            let wet = if water(xi, yi - 1) { 0.75 } else { 1.0 };
+                            [(0.80 + n * 3.0) * wet, (0.66 + n * 3.0) * wet, (0.42 + n * 3.0) * wet]
+                        }
+                        Material::Wall => {
+                            depth = 0.0;
+                            [0.33 + n, 0.32 + n, 0.30 + n]
+                        }
+                        _ => {
+                            depth = 0.0;
+                            crate::scene::color(m, world.tint[i], world.vel[i].length(), world.temp[i])
+                        }
+                    });
+                } else {
+                    // A bubble (a pixel or two of air in water, water just above and below)
+                    // doesn't end the water: it shows as a pale dot and the depth carries on.
+                    air_run += 1;
+                    if depth > 0.0 && air_run <= 2 && water(xi, yi - air_run as i32) && (water(xi, yi + 1) || water(xi, yi + 2)) {
+                        let deep = 1.0 - 0.4 * (depth / PIXEL_DEEP).min(1.0);
+                        let base = [0.12 * deep, 0.36 * deep, 0.80 * deep];
+                        let pale = [0.70, 0.85, 1.0];
+                        col = Some([0, 1, 2].map(|c| base[c] + (pale[c] - base[c]) * 0.45));
+                    } else {
+                        depth = 0.0;
+                    }
+                }
+                let px = &mut img.bytes[k * 4..k * 4 + 4];
+                match col {
+                    Some(c) => {
+                        for q in 0..3 {
+                            px[q] = (c[q].clamp(0.0, 1.0) * 255.0) as u8;
+                        }
+                        px[3] = 255;
+                    }
+                    None => px.copy_from_slice(&[0, 0, 0, 0]),
+                }
+            }
+        }
+        tex.update(img);
+        draw_texture_ex(tex, ox, oy, WHITE, DrawTextureParams {
+            dest_size: Some(vec2(nx as f32 * cell * scale, ny as f32 * cell * scale)),
+            ..Default::default()
+        });
+    }
+
+    /// The flow view: what the water's foam does, for everything and turned up. Each small
+    /// patch of the world (a particle across) gets its particles' velocity, eased over frames;
+    /// it is drawn brighter the faster it moves (so a whirl shows as a bright ring round a still
+    /// middle), and grained with streaks drawn out along the way it moves (fixed noise averaged
+    /// along the flow both ways), so currents and swirls show their shape.
+    fn draw_flow(&mut self, world: &World, ox: f32, oy: f32, scale: f32) {
+        draw_rectangle(ox, oy, world.width * scale, world.height * scale, Color::new(0.02, 0.03, 0.06, FLOW_DIM));
+        let cell = DIAMETER;
+        let (nx, ny) = ((world.width / cell).ceil().max(1.0) as usize, (world.height / cell).ceil().max(1.0) as usize);
+        let at = |x: usize, y: usize| y * nx + x;
+        let mut sum = vec![Vec2::ZERO; nx * ny];
+        let mut count = vec![0u32; nx * ny];
+        for i in 0..world.len() {
+            let p = world.pos[i];
+            let (x, y) = ((p.x / cell) as usize, (p.y / cell) as usize);
+            if x < nx && y < ny {
+                sum[at(x, y)] += world.vel[i];
+                count[at(x, y)] += 1;
+            }
+        }
+        let (fx, fy, field, noise) = &mut self.flow;
+        if (*fx, *fy) != (nx, ny) {
+            *field = vec![Vec2::ZERO; nx * ny];
+            // (A fixed hash a patch: white noise for the streaks to be drawn from.)
+            *noise = (0..nx * ny)
+                .map(|k| {
+                    let mut h = (k as u32).wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
+                    h ^= h >> 15;
+                    h = h.wrapping_mul(0x2C1B_3C6D);
+                    h ^= h >> 12;
+                    (h & 0xFFFF) as f32 / 65535.0
+                })
+                .collect();
+            (*fx, *fy) = (nx, ny);
+        }
+        // Each patch's velocity: the particles in it and round it (3 by 3), eased over frames.
+        let mut full = vec![0.0f32; nx * ny];
+        for y in 0..ny {
+            for x in 0..nx {
+                let (mut v, mut c) = (Vec2::ZERO, 0u32);
+                for yy in y.saturating_sub(1)..(y + 2).min(ny) {
+                    for xx in x.saturating_sub(1)..(x + 2).min(nx) {
+                        v += sum[at(xx, yy)];
+                        c += count[at(xx, yy)];
+                    }
+                }
+                let k = at(x, y);
+                full[k] = (c as f32 / 6.0).min(1.0);
+                field[k] = if c > 0 { field[k] + (v / c as f32 - field[k]) * FLOW_EASE } else { Vec2::ZERO };
+            }
+        }
+        let steps = (FLOW_STREAK / (cell * 0.6)).ceil() as usize;
+        // The noise, blended smoothly between its points, `FLOW_GRAIN_SIZE` patches apart (one
+        // point a patch would draw the streaks as single pixels: grainy).
+        let grain_at = |p: Vec2| {
+            let q = p / FLOW_GRAIN_SIZE;
+            let (x0, y0) = (q.x.floor(), q.y.floor());
+            let (fx, fy) = (q.x - x0, q.y - y0);
+            let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+            let n = |x: f32, y: f32| noise[at((x.max(0.0) as usize).min(nx - 1), (y.max(0.0) as usize).min(ny - 1))];
+            let top = n(x0, y0) + (n(x0 + 1.0, y0) - n(x0, y0)) * sx;
+            let bottom = n(x0, y0 + 1.0) + (n(x0 + 1.0, y0 + 1.0) - n(x0, y0 + 1.0)) * sx;
+            top + (bottom - top) * sy
+        };
+        let mut img = Image::gen_image_color(nx as u16, ny as u16, Color::new(0.0, 0.0, 0.0, 0.0));
+        for y in 0..ny {
+            for x in 0..nx {
+                let k = at(x, y);
+                if full[k] <= 0.0 || field[k] == Vec2::ZERO {
+                    continue;
+                }
+                // The streaks: the noise averaged along the flow, forwards and back.
+                let start = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                let (mut acc, mut n) = (grain_at(start), 1.0f32);
+                for dir in [1.0f32, -1.0] {
+                    let mut p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    for _ in 0..steps {
+                        let (cx, cy) = (p.x as usize, p.y as usize);
+                        if p.x < 0.0 || p.y < 0.0 || cx >= nx || cy >= ny {
+                            break;
+                        }
+                        let v = field[at(cx, cy)];
+                        let l = v.length();
+                        if l < 1e-3 {
+                            break;
+                        }
+                        p += v / l * 0.6 * dir;
+                        let (qx, qy) = (p.x as usize, p.y as usize);
+                        if p.x < 0.0 || p.y < 0.0 || qx >= nx || qy >= ny {
+                            break;
+                        }
+                        acc += grain_at(p);
+                        n += 1.0;
+                    }
+                }
+                let grain = (0.5 + (acc / n - 0.5) * FLOW_CONTRAST * n.sqrt() / 4.0).clamp(0.0, 1.0);
+                let speed = field[k].length();
+                let t = speed / (speed + FLOW_SPEED);
+                let lit = t * (1.0 - FLOW_GRAIN + FLOW_GRAIN * grain * 2.0).min(1.4);
+                let c = [0.05 + 0.9 * lit, 0.1 + 0.88 * lit, 0.22 + 0.78 * lit];
+                let px = &mut img.bytes[k * 4..k * 4 + 4];
+                for j in 0..3 {
+                    px[j] = (c[j].clamp(0.0, 1.0) * 255.0) as u8;
+                }
+                px[3] = ((full[k] * (0.35 + 0.65 * t)).clamp(0.0, 1.0) * 255.0) as u8;
+            }
+        }
+        let tex = Texture2D::from_image(&img);
+        tex.set_filter(FilterMode::Linear);
+        draw_texture_ex(&tex, ox, oy, WHITE, DrawTextureParams {
+            dest_size: Some(vec2(nx as f32 * cell * scale, ny as f32 * cell * scale)),
+            ..Default::default()
+        });
+        self.draw_tracers(world, ox, oy, scale, cell);
+    }
+
+    /// The flow view's tracers: specks dropped at random where things move, carried along by the
+    /// flow at its own speed, each trailing a fading tail of where it has just been, so which
+    /// way everything goes shows as motion (a whirl's tracers go round). A tracer lives
+    /// `FLOW_LIFE` seconds or until it drifts out of what moves, then starts again elsewhere.
+    fn draw_tracers(&mut self, world: &World, ox: f32, oy: f32, scale: f32, cell: f32) {
+        let (nx, ny, field) = (self.flow.0, self.flow.1, &self.flow.2);
+        let at = |p: Vec2| -> Vec2 {
+            // (Velocity blended between the patches' centres.)
+            let q = p / cell - Vec2::splat(0.5);
+            let (x0, y0) = (q.x.floor(), q.y.floor());
+            let (fx, fy) = (q.x - x0, q.y - y0);
+            let v = |x: f32, y: f32| {
+                if x < 0.0 || y < 0.0 || x as usize >= nx || y as usize >= ny {
+                    Vec2::ZERO
+                } else {
+                    field[y as usize * nx + x as usize]
+                }
+            };
+            let top = v(x0, y0).lerp(v(x0 + 1.0, y0), fx);
+            let bottom = v(x0, y0 + 1.0).lerp(v(x0 + 1.0, y0 + 1.0), fx);
+            top.lerp(bottom, fy)
+        };
+        // How many: one for every `FLOW_TRACER_EVERY` patches that move.
+        let moving = field.iter().filter(|v| v.length_squared() > FLOW_MIN * FLOW_MIN).count();
+        let wanted = moving / FLOW_TRACER_EVERY;
+        let dt = get_frame_time().min(0.05) * self.flow_pace;
+        let roll = |dice: &mut u32| {
+            *dice ^= *dice << 13;
+            *dice ^= *dice >> 17;
+            *dice ^= *dice << 5;
+            *dice as f32 / u32::MAX as f32
+        };
+        let mut dice = self.dice;
+        self.tracers.truncate(wanted);
+        while self.tracers.len() < wanted {
+            self.tracers.push(Tracer { trail: [Vec2::ZERO; TRAIL], len: 0, age: f32::MAX, life: 0.0 });
+        }
+        for t in &mut self.tracers {
+            let head = t.trail[0];
+            let dead = t.len == 0 || t.age > t.life || at(head).length() < FLOW_MIN;
+            if dead {
+                // A new start: a few tries at a random spot that moves.
+                for _ in 0..8 {
+                    let p = Vec2::new(roll(&mut dice) * world.width, roll(&mut dice) * world.height);
+                    if at(p).length() >= FLOW_MIN {
+                        t.trail[0] = p;
+                        t.len = 1;
+                        t.age = 0.0;
+                        t.life = FLOW_LIFE * (0.5 + roll(&mut dice));
+                        break;
+                    }
+                }
+                continue;
+            }
+            if dt <= 0.0 {
+                continue;
+            }
+            // Midpoint step along the flow.
+            let mid = head + at(head) * dt * 0.5;
+            let next = head + at(mid) * dt;
+            t.trail.copy_within(0..TRAIL - 1, 1);
+            t.trail[0] = next;
+            t.len = (t.len + 1).min(TRAIL);
+            t.age += dt;
+        }
+        self.dice = dice;
+        for t in &self.tracers {
+            if t.len < 2 {
+                continue;
+            }
+            let speed = at(t.trail[0]).length();
+            let bright = speed / (speed + FLOW_SPEED);
+            // Fade in as it starts and out as it ends, and along its tail.
+            let life = (t.age / 0.2).min(1.0).min(((t.life - t.age) / 0.3).clamp(0.0, 1.0));
+            for k in 0..t.len - 1 {
+                let (a, b) = (t.trail[k], t.trail[k + 1]);
+                let fade = 1.0 - k as f32 / (t.len - 1) as f32;
+                let alpha = (0.25 + 0.75 * bright) * fade * life;
+                draw_line(ox + a.x * scale, oy + a.y * scale, ox + b.x * scale, oy + b.y * scale, FLOW_TRACER_WIDTH, Color::new(0.9, 0.97, 1.0, alpha));
+            }
+        }
+    }
+
+    /// The GPU engine's air (see gas.rs): steam as a soft white haze and rock and glass vapour
+    /// as a glowing one (`GAS_FRAG`), smoke and fire and plasma as the old air's were
+    /// (`AIR_SMOKE_FRAG`, `FLAME_FRAG`), each from a picture of the grid, a pixel a cell.
+    fn draw_gas(&mut self, world: &World, ox: f32, oy: f32, scale: f32) {
+        let g = &world.gas;
+        if !g.active || g.len() == 0 {
+            return;
+        }
+        let (nx, ny) = (g.nx as u16, g.ny as u16);
+        let stale = !matches!(&self.gas_tex, Some((_, a, _, _)) if a.width == nx && a.height == ny);
+        if stale {
+            let make = || {
+                let img = Image::gen_image_color(nx, ny, Color::new(0.0, 0.0, 0.0, 0.0));
+                let tex = Texture2D::from_image(&img);
+                tex.set_filter(FilterMode::Linear);
+                (tex, img)
+            };
+            let (ta, ia) = make();
+            let (tb, ib) = make();
+            self.gas_tex = Some((ta, ia, tb, ib));
+        }
+        let (ta, ia, tb, ib) = self.gas_tex.as_mut().unwrap();
+        let to_byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
+        let ambient = world.params.ambient;
+        for k in 0..g.len() {
+            // (Not over the particles: what gas is in their cells is on its way out.)
+            let (a, b) = if g.buried(k) { ([0.0; 4], [ambient, 0.0, 0.0, 0.0]) } else { (g.a[k], g.b[k]) };
+            // How cloudy its steam is: cooled below boiling it's fine drops (white cloud); hot,
+            // clear vapour.
+            let cloud = ((100.0 - b[0]) / 30.0).clamp(0.0, 1.0);
+            ia.bytes[k * 4..k * 4 + 4].copy_from_slice(&[to_byte(a[2]), to_byte(a[1]), to_byte((b[0] - ambient) / 900.0), to_byte(a[3])]);
+            ib.bytes[k * 4..k * 4 + 4].copy_from_slice(&[to_byte(a[0]), to_byte(b[1]), to_byte(b[2]), to_byte(cloud)]);
+        }
+        ta.update(ia);
+        tb.update(ib);
+        let dest = DrawTextureParams { dest_size: Some(vec2(g.nx as f32 * crate::gas::CELL * scale, g.ny as f32 * crate::gas::CELL * scale)), ..Default::default() };
+        for (m, tex) in [(&self.gas_mat, &*tb), (&self.air_smoke_mat, &*ta), (&self.fire_mat, &*ta)] {
+            m.set_uniform("texel", vec2(1.0 / nx as f32, 1.0 / ny as f32));
+            m.set_uniform("world", vec2(world.width, world.height));
             m.set_uniform("up", -1.0f32);
             m.set_uniform("time", get_time() as f32);
             gl_use_material(m);
@@ -1631,6 +2069,7 @@ impl Renderer {
             composite(&self.light_mat, &rt_light);
         }
         self.draw_air(world, ox, oy, scale);
+        self.draw_gas(world, ox, oy, scale);
         draw_embers(world, ox, oy, scale);
         gl_use_material(&self.spark_mat);
         draw_sparks(world, ox, oy, scale);
@@ -1870,7 +2309,67 @@ fn draw_squares(world: &World, ox: f32, oy: f32, scale: f32, include: impl Fn(Ma
 /// The air: pressure as a tint over each cell (red above the open air's, blue below), then
 /// the wind as streaks, one per air cell (every other cell when they are small on screen),
 /// pointing downwind, longer and brighter the faster the air there.
+/// The Air view on the GPU engine: the air grid's pressure (warm above the open air's,
+/// blue below; logarithmic, so a pump and a blast both show) and its wind as arrows.
+fn draw_gas_air(world: &World, ox: f32, oy: f32, scale: f32) {
+    let g = &world.gas;
+    if g.len() == 0 {
+        return;
+    }
+    let cell = crate::gas::CELL;
+    let mut img = Image::gen_image_color(g.nx as u16, g.ny as u16, Color::new(0.0, 0.0, 0.0, 0.0));
+    for (k, px) in img.bytes.chunks_exact_mut(4).enumerate() {
+        let p = g.b[k][3];
+        if g.solid[k][0] > 0.5 || p.abs() < AIR_VIEW_QUIET {
+            continue;
+        }
+        let t = ((p.abs() / AIR_VIEW_QUIET).ln() / (AIR_VIEW_FULL / AIR_VIEW_QUIET).ln()).clamp(0.0, 1.0);
+        let c = if p > 0.0 { [1.0, 0.25 + 0.55 * t * t, 0.15] } else { [0.25, 0.5, 1.0] };
+        for i in 0..3 {
+            px[i] = (c[i] * 255.0) as u8;
+        }
+        px[3] = ((0.1 + 0.5 * t) * 255.0) as u8;
+    }
+    let tex = Texture2D::from_image(&img);
+    tex.set_filter(FilterMode::Linear);
+    draw_texture_ex(&tex, ox, oy, WHITE, DrawTextureParams { dest_size: Some(vec2(g.nx as f32 * cell * scale, g.ny as f32 * cell * scale)), ..Default::default() });
+    // Arrows about every 8 pixels.
+    let every = ((8.0 / (cell * scale)).ceil() as usize).max(1);
+    let reach = cell * every as f32 * 0.9;
+    for y in (every / 2..g.ny).step_by(every) {
+        for x in (every / 2..g.nx).step_by(every) {
+            let k = y * g.nx + x;
+            if g.solid[k][0] > 0.5 {
+                continue;
+            }
+            let v = g.v[k];
+            let speed = v.length();
+            if speed < 1.5 {
+                continue;
+            }
+            let p = Vec2::new((x as f32 + 0.5) * cell, (y as f32 + 0.5) * cell);
+            let len = reach * (speed / (speed + 15.0)) * 1.5;
+            let d = v / speed * len;
+            let t = (speed / 80.0).clamp(0.0, 1.0);
+            let col = Color::new(0.45 + 0.55 * t, 0.75 + 0.2 * t, 1.0, 0.35 + 0.6 * t);
+            let (x0, y0) = (ox + (p.x - d.x * 0.5) * scale, oy + (p.y - d.y * 0.5) * scale);
+            let (x1, y1) = (ox + (p.x + d.x * 0.5) * scale, oy + (p.y + d.y * 0.5) * scale);
+            draw_line(x0, y0, x1, y1, 1.5, col);
+            draw_circle(x1, y1, 1.5, col);
+        }
+    }
+}
+
+/// The Air view (GPU engine): pressure closer to the open air's than this isn't shown (the
+/// wind's own stirring), and this much shows at full colour.
+const AIR_VIEW_QUIET: f32 = 300.0;
+const AIR_VIEW_FULL: f32 = 100000.0;
+
 fn draw_wind(world: &World, ox: f32, oy: f32, scale: f32) {
+    if crate::gpu::active() {
+        draw_gas_air(world, ox, oy, scale);
+        return;
+    }
     let a = &world.air;
     let cell = crate::air::CELL;
     // Pressure as one smooth image, a pixel per cell. Logarithmic, so a gentle pump and a
@@ -1925,3 +2424,53 @@ fn draw_wind(world: &World, ox: f32, oy: f32, scale: f32) {
         }
     }
 }
+
+/// The flow view (see `Renderer::draw_flow`): the speed (units a second) at which a patch is
+/// half as bright as it gets. Lower lights up gentle currents more; higher tells fast ones apart.
+const FLOW_SPEED: f32 = 20.0;
+/// How far (world units) each streak is drawn out along the flow, each way: longer shows a
+/// current's shape further, shorter keeps small swirls sharp.
+const FLOW_STREAK: f32 = 8.0;
+/// How strongly the streaks show (higher = harder light and dark lines).
+const FLOW_CONTRAST: f32 = 3.5;
+/// How coarse the streaks' grain is, in patches (a particle across each): bigger gives fewer,
+/// softer, wider streaks; 1 is as fine as it goes (and grainy).
+const FLOW_GRAIN_SIZE: f32 = 2.0;
+/// How much of the brightness is streaks rather than plain speed (0 = speed only, 1 = all streaks).
+const FLOW_GRAIN: f32 = 0.6;
+/// One flow tracer to every this many moving patches (lower = more tracers).
+const FLOW_TRACER_EVERY: usize = 14;
+/// How long a tracer lives (seconds, give or take half) before it starts again elsewhere.
+const FLOW_LIFE: f32 = 1.5;
+/// A tracer's line width, in screen pixels.
+const FLOW_TRACER_WIDTH: f32 = 1.5;
+/// Slower than this (units a second) a patch counts as still: no tracers there.
+const FLOW_MIN: f32 = 2.0;
+/// How many frames of path a tracer's tail shows (longer tails = longer lines).
+const TRAIL: usize = 14;
+
+/// A flow tracer: where it has been, newest first (`len` of them so far), and its age and
+/// lifetime in seconds.
+struct Tracer {
+    trail: [Vec2; TRAIL],
+    len: usize,
+    age: f32,
+    life: f32,
+}
+
+/// How much of each new frame's motion the view takes in (1 = no easing, jittery; lower is
+/// steadier but lags).
+const FLOW_EASE: f32 = 0.35;
+/// How far the normal look underneath is darkened (0 = not at all, 1 = black).
+const FLOW_DIM: f32 = 0.75;
+
+/// The pixel view (see `Renderer::draw_pixels`): how much each particle's own shade varies
+/// its colour (sand three times as much).
+const PIXEL_SHADE: f32 = 0.05;
+/// How deep (pixels) water gets before it's as dark as it goes.
+const PIXEL_DEEP: f32 = 100.0;
+/// How fast (units a second) water moves to be as foamy-light as it gets.
+const PIXEL_FOAM_SPEED: f32 = 250.0;
+/// An empty pixel with at least this many of its 8 neighbours filled is filled in (higher
+/// leaves more gaps; 8 fills only pinholes).
+const PIXEL_FILL: usize = 5;

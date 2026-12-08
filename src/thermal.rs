@@ -197,6 +197,10 @@ impl World {
             } else {
                 continue;
             };
+            // (On the GPU engine, only into what it does so far.)
+            if !crate::gpu::usable(next) {
+                continue;
+            }
             if m.is_bondable() || m.props().link.is_some() {
                 unset = true;
             }

@@ -69,6 +69,8 @@ pub fn gpu_check(args: &[String]) {
     use crate::sim::Material::*;
     use glam::Vec2;
     let (ww, wh) = (w.width, w.height);
+    // (The bridge check: where the dropped ball starts in the particles.)
+    let mut ball_from = usize::MAX;
     match what {
         "sand" => w.fill_rect(Vec2::new(ww * 0.5 - 25.0, wh - 50.0), Vec2::new(ww * 0.5 + 25.0, wh), Sand),
         "steeldrop" => w.fill_rect(Vec2::new(ww * 0.5 - 40.0, 20.0), Vec2::new(ww * 0.5 + 40.0, 45.0), Steel),
@@ -90,6 +92,123 @@ pub fn gpu_check(args: &[String]) {
             // One big stone disc just resting on the floor: it should stay whole.
             use crate::brush::{Area, Shape};
             w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.5, wh - 46.0), r: 45.0, shape: Shape::Circle }, Stone);
+        }
+        "bridge" => {
+            // A stone slab across two stone blocks, and a big stone ball dropped on its
+            // middle: the ball should smash straight through, not bounce.
+            use crate::brush::{Area, Shape};
+            w.fill_rect(Vec2::new(12.0, wh - 48.0), Vec2::new(62.0, wh), Stone);
+            w.fill_rect(Vec2::new(262.0, wh - 48.0), Vec2::new(312.0, wh), Stone);
+            // (`BRIDGE_GAP`: room between the slab and the blocks, so they aren't bonded.)
+            let gap: f32 = std::env::var("BRIDGE_GAP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
+            w.fill_rect(Vec2::new(14.0, wh - 57.0 - gap), Vec2::new(310.0, wh - 48.0 - gap), Stone);
+            ball_from = w.len();
+            w.spawn_in(&Area::Brush { c: Vec2::new(165.0, 50.0), r: 37.0, shape: Shape::Circle }, Stone);
+        }
+        "crater" => {
+            // A big stone ball dropped on a stone floor: it should smash its way in, not bounce.
+            use crate::brush::{Area, Shape};
+            w.fill_rect(Vec2::new(0.0, wh - 40.0), Vec2::new(ww, wh), Stone);
+            ball_from = w.len();
+            w.spawn_in(&Area::Brush { c: Vec2::new(165.0, 50.0), r: 37.0, shape: Shape::Circle }, Stone);
+        }
+        "icedrop" => {
+            // A big ice ball dropped on a stone floor: it should shatter.
+            use crate::brush::{Area, Shape};
+            w.fill_rect(Vec2::new(0.0, wh - 40.0), Vec2::new(ww, wh), Stone);
+            ball_from = w.len();
+            w.spawn_in(&Area::Brush { c: Vec2::new(165.0, 50.0), r: 37.0, shape: Shape::Circle }, Ice);
+        }
+        "icefall" => {
+            // An ice block painted high up, falling onto the bare floor.
+            use crate::brush::{Area, Shape};
+            ball_from = w.len();
+            w.spawn_in(&Area::Brush { c: Vec2::new(165.0, 50.0), r: 25.0, shape: Shape::Square }, Ice);
+        }
+        "iceair" => {
+            // An ice block sitting on the floor in room air: it should warm and melt.
+            w.fill_rect(Vec2::new(ww * 0.45, wh - 30.0), Vec2::new(ww * 0.55, wh), Ice);
+        }
+        "icebridge" => {
+            // An ice slab across two stone blocks, and a stone ball dropped on it.
+            use crate::brush::{Area, Shape};
+            w.fill_rect(Vec2::new(12.0, wh - 48.0), Vec2::new(62.0, wh), Stone);
+            w.fill_rect(Vec2::new(262.0, wh - 48.0), Vec2::new(312.0, wh), Stone);
+            w.fill_rect(Vec2::new(14.0, wh - 57.5), Vec2::new(310.0, wh - 48.5), Ice);
+            ball_from = w.len();
+            w.spawn_in(&Area::Brush { c: Vec2::new(165.0, 50.0), r: 37.0, shape: Shape::Circle }, Stone);
+        }
+        // Heat: water on lava (it should boil, the steam rise, cool and rain back); a steam
+        // cloud (it should rise and rain out); fire (it should rise, burn down to smoke); lava
+        // cooling into stone; an ice block melting in warm water.
+        "boil" => {
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 14.0), Vec2::new(ww * 0.7, wh), Lava);
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 34.0), Vec2::new(ww * 0.7, wh - 15.0), Water);
+        }
+        "steamcloud" => {
+            w.fill_rect(Vec2::new(ww * 0.4, wh - 40.0), Vec2::new(ww * 0.6, wh - 10.0), Steam);
+        }
+        "fire" => {
+            w.fill_rect(Vec2::new(ww * 0.45, wh - 20.0), Vec2::new(ww * 0.55, wh - 5.0), Fire);
+        }
+        "lavacool" => {
+            w.fill_rect(Vec2::new(ww * 0.4, wh - 20.0), Vec2::new(ww * 0.6, wh), Lava);
+        }
+        "calmpool" => {
+            // A still pool and a sand pile in still air: nothing should stir.
+            use crate::brush::{Area, Shape};
+            w.fill_rect(Vec2::new(0.0, wh - 50.0), Vec2::new(ww * 0.6, wh), Water);
+            w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.8, wh), r: 35.0, shape: Shape::Circle }, Sand);
+        }
+        "plasmawater" => {
+            // Plasma painted at the bottom of a pool: it should go out and boil the water, not
+            // come out through it.
+            w.fill_rect(Vec2::new(0.0, wh - 80.0), Vec2::new(ww, wh), Water);
+            w.fill_rect(Vec2::new(ww * 0.45, wh - 12.0), Vec2::new(ww * 0.55, wh - 2.0), Plasma);
+        }
+        "sealedboil" => {
+            // A sealed stone box, half full of very hot water: it boils, the steam has nowhere
+            // to go, the pressure builds, and the box should burst.
+            let (x0, x1, y1) = (ww * 0.5 - 40.0, ww * 0.5 + 40.0, wh);
+            let y0 = y1 - 56.0;
+            // (One bonded piece: a solid block with its inside taken out.)
+            w.fill_rect(Vec2::new(x0, y0), Vec2::new(x1, y1), Stone);
+            let t: f32 = std::env::var("BOX_WALL").ok().and_then(|v| v.parse().ok()).unwrap_or(6.0);
+            let keep: Vec<bool> = w.pos.iter().map(|p| !(p.x > x0 + t && p.x < x1 - t && p.y > y0 + t && p.y < y1 - t)).collect();
+            w.retain_particles(&keep);
+            let first = w.len();
+            w.fill_rect(Vec2::new(x0 + 7.0, y1 - 26.0), Vec2::new(x1 - 7.0, y1 - 7.0), Water);
+            for i in first..w.len() {
+                w.temp[i] = 400.0;
+            }
+        }
+        "blast" => {
+            // A sand pile, blasted beside it (frame 30): the sand should be thrown.
+            use crate::brush::{Area, Shape};
+            if std::env::var("BLAST_EMPTY").is_err() {
+                w.spawn_in(&Area::Brush { c: Vec2::new(ww * 0.5, wh), r: 30.0, shape: Shape::Circle }, Sand);
+            } else {
+                w.fill_rect(Vec2::new(0.0, wh - 2.0), Vec2::new(4.0, wh), Wall);
+            }
+        }
+        "pump" => {
+            // A pump in a sealed wall room, and a vacuum in another: the air in one should
+            // build up, in the other thin out.
+            for (x0, x1) in [(20.0, 120.0), (200.0, 300.0)] {
+                w.fill_rect(Vec2::new(x0, wh - 80.0), Vec2::new(x1, wh - 76.0), Wall);
+                w.fill_rect(Vec2::new(x0, wh - 4.0), Vec2::new(x1, wh), Wall);
+                w.fill_rect(Vec2::new(x0, wh - 76.0), Vec2::new(x0 + 4.0, wh - 4.0), Wall);
+                w.fill_rect(Vec2::new(x1 - 4.0, wh - 76.0), Vec2::new(x1, wh - 4.0), Wall);
+            }
+            w.fill_rect(Vec2::new(68.0, wh - 44.0), Vec2::new(72.0, wh - 40.0), Pump);
+            w.fill_rect(Vec2::new(248.0, wh - 44.0), Vec2::new(252.0, wh - 40.0), Vacuum);
+        }
+        "icemelt" => {
+            w.fill_rect(Vec2::new(0.0, wh - 40.0), Vec2::new(ww, wh), Water);
+            for i in 0..w.len() {
+                w.temp[i] = 60.0;
+            }
+            w.fill_rect(Vec2::new(ww * 0.45, wh - 70.0), Vec2::new(ww * 0.55, wh - 45.0), Ice);
         }
         "splash" => {
             // A load of water dropped onto a sand pile.
@@ -149,6 +268,12 @@ pub fn gpu_check(args: &[String]) {
     if let Some(v) = std::env::var("WAVE_VISC").ok().and_then(|v| v.parse().ok()) {
         w.params.viscosity_scale = v;
     }
+    if let Some(v) = std::env::var("STONE_ROUNDS").ok().and_then(|v| v.parse().ok()) {
+        w.params.crack_rounds = v;
+    }
+    if let Some(v) = std::env::var("STONE_RATE").ok().and_then(|v| v.parse().ok()) {
+        w.params.crack_rate = v;
+    }
     if let Some(v) = std::env::var("STONE_STRENGTH").ok().and_then(|v| v.parse().ok()) {
         w.params.strength_scale = v;
     }
@@ -165,7 +290,97 @@ pub fn gpu_check(args: &[String]) {
         w.params.liquid_separation_speed = v;
     }
     for f in 10..frames {
+        if what == "blast" && f == 30 {
+            w.blast(Vec2::new(ww * 0.5 - 40.0, wh - 10.0), 10.0, 40000.0);
+        }
         run(&mut w);
+        if what == "sealedboil" && std::env::var("BOX_SUM").is_ok() {
+            let g = &w.gas;
+            let (mut sum, mut open) = (0.0f64, 0);
+            for y in (wh - 49.0) as usize..(wh - 7.0) as usize {
+                for x in (ww * 0.5 - 33.0) as usize..(ww * 0.5 + 33.0) as usize {
+                    let k = y * g.nx + x;
+                    if g.solid[k][0] < 0.5 {
+                        sum += g.b[k][3] as f64;
+                        open += 1;
+                    }
+                }
+            }
+            println!("box frame {f}: pressure total {sum:.0} over {open} open cells (mean {:.0})", sum / open.max(1) as f64);
+        }
+        if what == "sealedboil" && f == 12 && std::env::var("SOLID_MAP").is_ok() {
+            // The air's walls around the box's lower left corner (# filled, . open).
+            let g = &w.gas;
+            let (x0, y0) = ((ww * 0.5 - 44.0) as usize, (wh - 60.0) as usize);
+            for y in y0..g.ny {
+                let row: std::string::String = (x0..x0 + 30).map(|x| if g.solid[y * g.nx + x][0] > 0.5 { '#' } else { '.' }).collect();
+                println!("{row}");
+            }
+        }
+        if (matches!(what, "sealedboil" | "blast" | "pump") || std::env::var("PRESSURE_CENSUS").is_ok()) && (f % 6 == 0 || std::env::var("EVERY").is_ok()) {
+            // The air's pressure (highest, lowest, and in the two pump rooms), and how the
+            // particles are doing.
+            let g = &w.gas;
+            let (mut hi, mut lo) = (f32::MIN, f32::MAX);
+            for k in 0..g.len() {
+                if g.solid[k][0] < 0.5 {
+                    hi = hi.max(g.b[k][3]);
+                    lo = lo.min(g.b[k][3]);
+                }
+            }
+            let at = |x: f32, y: f32| g.b[(y as usize) * g.nx + x as usize][3];
+            let fastest = w.vel.iter().map(|v| v.length()).fold(0.0f32, f32::max);
+            let pieces = w.bodies.ranges.iter().filter(|&&(s, e)| e - s >= crate::rigid::MIN_SOLID).count();
+            let steam: f32 = g.a.iter().map(|a| a[0]).sum();
+            println!(
+                "frame {f:4}  pressure {lo:8.0} .. {hi:8.0}  pump room {:8.0}  vacuum room {:8.0} | steam {steam:6.0}  water {}  bonds {}  pieces {pieces}  fastest bit {fastest:5.0}/s",
+                at(50.0, wh - 20.0), at(if what == "sealedboil" { ww * 0.5 } else { 230.0 }, wh - 30.0), w.count(Water), w.bonds.len()
+            );
+        }
+        if matches!(what, "boil" | "steamcloud" | "fire" | "lavacool" | "icemelt" | "iceair" | "plasmawater") && f % 15 == 0 {
+            // What there is of each material, and in the air.
+            let mut counts: Vec<(Material, usize)> = Vec::new();
+            for &m in &w.mat {
+                match counts.iter_mut().find(|c| c.0 == m) {
+                    Some(c) => c.1 += 1,
+                    None => counts.push((m, 1)),
+                }
+            }
+            let g = &w.gas;
+            let mut air = [0.0f32; 6];
+            let (mut fast, mut hottest, mut buried, mut steam_h, mut plasma_top) = (0.0f32, f32::MIN, 0.0f32, 0.0f32, 0.0f32);
+            for k in 0..g.len() {
+                for c in 0..4 {
+                    air[c] += g.a[k][c];
+                }
+                air[4] += g.b[k][1];
+                air[5] += g.b[k][2];
+                if g.solid[k][0] > 0.5 {
+                    buried += g.a[k].iter().sum::<f32>() + g.b[k][1] + g.b[k][2];
+                }
+                let up = w.height - (k / g.nx) as f32 - 0.5;
+                steam_h += g.a[k][0] * up;
+                if g.a[k][3] > 0.01 {
+                    plasma_top = plasma_top.max(up);
+                }
+                fast = fast.max(g.v[k].length());
+                hottest = hottest.max(g.b[k][0]);
+            }
+            let hot = w.temp.iter().copied().fold(f32::MIN, f32::max);
+            let names: Vec<std::string::String> = counts.iter().map(|(m, c)| format!("{} {c}", m.name())).collect();
+            println!(
+                "frame {f:4}  {}  | air: steam {:.1} smoke {:.1} fire {:.1} plasma {:.1} rockvap {:.1} glassvap {:.1}, in filled cells {buried:.1}, steam's height {:.0}, plasma's top {plasma_top:.0}, fastest {fast:.0}/s, hottest {hottest:.0}C | hottest bit {hot:.0}C",
+                names.join(", "), air[0], air[1], air[2], air[3], air[4], air[5], steam_h / air[0].max(1e-3)
+            );
+        }
+        if matches!(what, "bridge" | "crater" | "icedrop" | "icebridge" | "icefall") && f % 3 == 0 && ball_from < w.len() {
+            let ball = ball_from..w.len();
+            let k = ball.len() as f32;
+            let y = ball.clone().map(|i| w.pos[i].y).sum::<f32>() / k;
+            let vy = ball.clone().map(|i| w.vel[i].y).sum::<f32>() / k;
+            let pieces = w.bodies.ranges.iter().filter(|&&(s, e)| e - s >= crate::rigid::MIN_SOLID).count();
+            println!("frame {f:4}  ball centre {:5.1} above floor, falling {vy:6.1}/s  pieces {pieces}  bonds {}", w.height - y, w.bonds.len());
+        }
         if what == "waves" {
             // The water's surface along the tank (from how much water is over each stretch of
             // floor or beach), and how far it rises and falls there once the waves are going.
@@ -952,6 +1167,34 @@ pub fn write_png(w: &World, path: &Path, scale: usize) {
             for x in x0.max(0)..(x0 + size).min(iw as isize) {
                 let o = (y as usize * iw + x as usize) * 3;
                 img[o..o + 3].copy_from_slice(&rgb);
+            }
+        }
+    }
+    // The air (GPU engine): steam white, vapours orange, smoke grey, fire and plasma glowing.
+    let g = &w.gas;
+    if g.active && g.len() > 0 {
+        for y in 0..ih {
+            for x in 0..iw {
+                let (cx, cy) = ((x as f32 / s / crate::gas::CELL) as usize, (y as f32 / s / crate::gas::CELL) as usize);
+                if cx >= g.nx || cy >= g.ny {
+                    continue;
+                }
+                let k = cy * g.nx + cx;
+                let (a, b) = (g.a[k], g.b[k]);
+                let o = (y * iw + x) * 3;
+                let mut c = [img[o] as f32, img[o + 1] as f32, img[o + 2] as f32];
+                let mut over = |col: [f32; 3], amount: f32| {
+                    let t = amount.clamp(0.0, 1.0) * 0.8;
+                    for q in 0..3 {
+                        c[q] += (col[q] - c[q]) * t;
+                    }
+                };
+                over([60.0, 60.0, 64.0], a[1]);
+                over([230.0, 235.0, 240.0], a[0]);
+                over([255.0, 120.0, 30.0], b[1] + b[2]);
+                over([255.0, 170.0, 40.0], a[2]);
+                over([190.0, 120.0, 255.0], a[3]);
+                img[o..o + 3].copy_from_slice(&c.map(|v| v as u8));
             }
         }
     }

@@ -101,6 +101,8 @@ struct Link {
 @group(0) @binding(15) var<storage, read> ranges: array<vec2u>;
 // Where each particle of a rigid piece sits in its piece's rest shape.
 @group(0) @binding(16) var<storage, read_write> rest: array<vec2f>;
+// Each liquid particle's viscosity (per substep): lava's thickens as it cools.
+@group(0) @binding(17) var<storage, read> pvisc: array<f32>;
 
 const DIAMETER: f32 = 1.0;
 const RADIUS: f32 = 0.5;
@@ -600,7 +602,7 @@ fn viscosity(@builtin(global_invocation_id) id: vec3u) {
     }
     var v = vi;
     if (wsum > 0.0) {
-        v += sum * (mi.visc / wsum);
+        v += sum * (pvisc[i] / wsum);
     }
     v += pull * (mi.tension * P.tension_scale);
     delta[i] = v;
