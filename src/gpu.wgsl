@@ -81,6 +81,13 @@ struct Mat {
     // Springy links (rubber): solved only in this many of the link rounds each substep (0: all
     // of them), so a squash isn't all put right at once, and springs back over a few substeps.
     spring_rounds: f32,
+    // Superfluid helium: how hard (units/s^2) its film creeps along the solids it touches, away
+    // from where it is deep (up its cup's walls, over the rim and down the outside), and the
+    // fastest that film runs (units/s). 0: an ordinary liquid.
+    cling: f32,
+    film_speed: f32,
+    _m0: f32,
+    _m1: f32,
 };
 
 // One entry of a metal bit's cluster: a bit it is tied to, where that bit's own entry for this
@@ -124,6 +131,11 @@ struct Link {
 @group(0) @binding(18) var<storage, read> moff: array<u32>;
 @group(0) @binding(19) var<storage, read> ment: array<u32>;
 @group(0) @binding(20) var<storage, read_write> mfit: array<vec4f>;
+// What each particle's contacts did this frame (summed over the main contact passes, cleared
+// as the frame starts): x the work of sliding against friction, z the work of being squashed
+// (overlap times how fast it closed), each times its mass. The CPU turns them into heat (see
+// pressure.rs). (y and w unused.)
+@group(0) @binding(21) var<storage, read_write> work: array<vec4f>;
 
 const DIAMETER: f32 = 1.0;
 const RADIUS: f32 = 0.5;
@@ -400,6 +412,8 @@ fn touch(@builtin(global_invocation_id) id: vec3u) {
     touch_at(id.x, false);
 }
 
+
+
 // The extra contact passes (see `CONTACT_PASSES`): solids only, liquids left as they are.
 @compute @workgroup_size(256)
 fn touch_solids(@builtin(global_invocation_id) id: vec3u) {
@@ -422,6 +436,8 @@ fn touch_at(i: u32, solids_only: bool) {
     var dp = vec2f(0.0, 0.0);
     var touches = 0.0;
     var wet = false;
+    var slid = 0.0;
+    var squashed = 0.0;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
             let cn = near_cell(c, dx, dy);
@@ -470,6 +486,9 @@ fn touch_at(i: u32, solids_only: bool) {
                 let share = wi / max(wi + wj, 1e-9);
                 let pen = reach - r;
                 var push = n * (pen * share);
+                // (How fast this pair closed this substep: being squashed, not just resting.)
+                let closing = max(-dot(moved_i - (pred[j] - pos[j]), n), 0.0);
+                squashed += pen * closing;
                 // (Water pressed by sand is also lifted, so it rises out of the sand's way.)
                 if (porous && i_liquid) {
                     let g = gravity_at(p);
@@ -495,6 +514,8 @@ fn touch_at(i: u32, solids_only: bool) {
                             push -= side * share;
                         } else {
                             push -= side * (min(mu_k * pen / s, 1.0) * share);
+                            // (Sliding against friction: pressed together, times how far.)
+                            slid += mu_k * pen * s;
                         }
                     }
                 }
@@ -507,6 +528,10 @@ fn touch_at(i: u32, solids_only: bool) {
     // heap's weight squashed the grains at its bottom into each other).
     if (touches > 0.0) {
         delta[i] = dp * min(TOUCH_OMEGA / touches, 1.0);
+    }
+    if (!solids_only && (slid > 0.0 || squashed > 0.0)) {
+        let mass = 1.0 / max(mi.inv_mass, 1e-6);
+        work[i] += vec4f(slid * mass, 0.0, squashed * mass, 0.0);
     }
     // (Whether it touches liquid, for settling: `lam` is the liquid's own, unused for a solid
     // until the next pass sets it back to zero.)
@@ -629,6 +654,10 @@ fn viscosity(@builtin(global_invocation_id) id: vec3u) {
     var sum = vec2f(0.0, 0.0);
     var wsum = 0.0;
     var pull = vec2f(0.0, 0.0);
+    // (Superfluid: which way the solids it touches are, and which way its own kind is deep.)
+    var wall = vec2f(0.0, 0.0);
+    var wall_w = 0.0;
+    var deep = vec2f(0.0, 0.0);
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
             let cn = near_cell(c, dx, dy);
@@ -639,7 +668,19 @@ fn viscosity(@builtin(global_invocation_id) id: vec3u) {
             let count = min(atomicLoad(&cnt[ci]), P.cap);
             for (var k = 0u; k < count; k++) {
                 let j = items[ci * P.cap + k];
-                if (j == i || (mat[j] & 255u) != mi_id) {
+                if (j == i) {
+                    continue;
+                }
+                if ((mat[j] & 255u) != mi_id) {
+                    if (mi.cling > 0.0 && mats[mat[j] & 255u].kind >= 2u) {
+                        let d = wrapd(pos[j] - p);
+                        let r2 = dot(d, d);
+                        if (r2 < h2 && r2 > 1e-8) {
+                            let ww = 1.0 - sqrt(r2) / P.h;
+                            wall += d / sqrt(r2) * ww;
+                            wall_w += ww;
+                        }
+                    }
                     continue;
                 }
                 let d = wrapd(pos[j] - p);
@@ -651,6 +692,7 @@ fn viscosity(@builtin(global_invocation_id) id: vec3u) {
                 let w = 1.0 - l / P.h;
                 sum += (vel[j] - vi) * w;
                 wsum += w;
+                deep += d * w;
                 if (l > 1e-6) {
                     let a = (P.h - l) * (P.h - l) * (P.h - l);
                     let b = l * l * l;
@@ -668,6 +710,21 @@ fn viscosity(@builtin(global_invocation_id) id: vec3u) {
         v += sum * (pvisc[i] / wsum);
     }
     v += pull * (mi.tension * P.tension_scale);
+    // Superfluid helium touching a solid creeps along it, away from where it is deep: held to
+    // the wall, it runs up out of the pool, over the rim and down the outside (never faster
+    // than its film runs). Away from any solid it is just a liquid with no viscosity.
+    // (Only where the solid is clearly to one side: in a crack, with solid all round, which
+    // way is "along" is noise, and pushing that way shook it loose and flung it.)
+    if (mi.cling > 0.0 && wall_w > 0.0 && length(wall) > 0.4 * wall_w) {
+        let n = normalize(wall);
+        var along = -deep - n * dot(-deep, n);
+        let sliding = v - n * dot(v, n);
+        if (dot(along, along) > 1e-6 && length(sliding) < mi.film_speed) {
+            v += normalize(along) * (mi.cling * P.dt);
+        }
+        // (Held to the wall, against what pulls it off: as strong as gravity.)
+        v += n * (length(gravity_at(p)) * P.dt);
+    }
     delta[i] = v;
 }
 

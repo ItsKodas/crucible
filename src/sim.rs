@@ -149,10 +149,22 @@ pub enum Material {
     CoalDust = 66,
     CarbonVapour = 67,
     Gravel = 68,
+    Helium = 69,
+    LiquidHelium = 70,
+    SuperfluidHelium = 71,
+    SolidHelium = 72,
+    Acid = 73,
+    Sodium = 74,
+    MoltenSodium = 75,
+    Lye = 76,
+    Salt = 77,
+    SaltWater = 78,
+    Chlorine = 79,
+    PressedIce = 80,
 }
 
 impl Material {
-    pub const ALL: [Material; 69] = [
+    pub const ALL: [Material; 81] = [
         Material::Sand,
         Material::Water,
         Material::Wall,
@@ -222,6 +234,18 @@ impl Material {
         Material::CoalDust,
         Material::CarbonVapour,
         Material::Gravel,
+        Material::Helium,
+        Material::LiquidHelium,
+        Material::SuperfluidHelium,
+        Material::SolidHelium,
+        Material::Acid,
+        Material::Sodium,
+        Material::MoltenSodium,
+        Material::Lye,
+        Material::Salt,
+        Material::SaltWater,
+        Material::Chlorine,
+        Material::PressedIce,
     ];
 
     pub fn name(self) -> &'static str {
@@ -295,6 +319,18 @@ impl Material {
             Material::CoalDust => "Coal dust",
             Material::CarbonVapour => "Carbon vapour",
             Material::Gravel => "Gravel",
+            Material::Helium => "Helium",
+            Material::LiquidHelium => "Liquid helium",
+            Material::SuperfluidHelium => "Superfluid helium",
+            Material::SolidHelium => "Solid helium",
+            Material::Acid => "Acid",
+            Material::Sodium => "Sodium",
+            Material::MoltenSodium => "Molten sodium",
+            Material::Lye => "Lye",
+            Material::Salt => "Salt",
+            Material::SaltWater => "Salt water",
+            Material::Chlorine => "Chlorine",
+            Material::PressedIce => "Pressure ice",
         }
     }
 
@@ -541,7 +577,7 @@ const fn metal_link(yield_strain: f32, ductility: f32) -> Option<crate::soft::Li
     })
 }
 
-const PROPS: [MaterialProps; 69] = [
+const PROPS: [MaterialProps; 81] = [
     // Sand: melts into molten glass.
     MaterialProps {
         inv_mass: 1.0 / 2.6, mu_static: 0.75, mu_kinetic: 0.55, sleep_speed: 2.0,
@@ -728,7 +764,9 @@ const PROPS: [MaterialProps; 69] = [
     // Vacuum: a fixed block that sucks the air out of the space around it.
     MaterialProps {
         inv_mass: 0.0, mu_static: 0.6, mu_kinetic: 0.45, conductivity: 1.5,
-        pressure: Some(-15000.0),
+        // (Down to about a hundredth of an atmosphere: a real vacuum, so water in it boils
+        // at room temperature. See pressure.rs.)
+        pressure: Some(-89000.0),
         ..BASE
     },
     // String: a strand of fibre (each bit tied to at most two others, see soft.rs). It hangs,
@@ -1206,7 +1244,147 @@ const PROPS: [MaterialProps; 69] = [
         air_drag: 0.3,
         ..BASE
     },
+    // Helium: the second lightest gas, shooting up; it never burns. Game-tuned to last (see the
+    // design): it takes on heat very slowly, and stores a lot of it before it boils.
+    MaterialProps {
+        inv_mass: 1.0 / 0.02, conductivity: 0.02, heat_capacity: 3.0, gravity_scale: -1.0, drag: 2.0,
+        gas: true,
+        spawn_temp: 20.0,
+        air: 0.1,
+        freeze: phase(Material::LiquidHelium, HELIUM_BOILS - 0.5),
+        ..BASE
+    },
+    // Liquid helium: boils at -268.9 C, and turns superfluid below -270.97 C.
+    MaterialProps {
+        inv_mass: 1.0 / 0.125, conductivity: 0.012, heat_capacity: 3.0,
+        spawn_temp: -270.0,
+        melt: phase(Material::Helium, HELIUM_BOILS),
+        latent: 250.0,
+        freeze: phase(Material::SuperfluidHelium, HELIUM_SUPERFLUID),
+        liquid: Some(Viscosity { set: -271.0, hot: -269.0, thick: 0.02, thin: 0.02, curve: 1.0 }),
+        tension: 0.1,
+        air_drag: 0.15,
+        ..BASE
+    },
+    // Superfluid helium: no viscosity and no friction, and it clings to whatever solid is near
+    // (gpu.wgsl, `CLING`): a film creeps up its cup's walls, over the rim and away.
+    MaterialProps {
+        inv_mass: 1.0 / 0.145, conductivity: 0.012, heat_capacity: 3.0,
+        spawn_temp: -271.5,
+        melt: phase(Material::LiquidHelium, HELIUM_SUPERFLUID + 0.3),
+        latent: 250.0,
+        liquid: Some(Viscosity { set: -273.0, hot: -271.0, thick: 0.0, thin: 0.0, curve: 1.0 }),
+        tension: 0.05,
+        air_drag: 0.15,
+        ..BASE
+    },
+    // Solid helium: only exists squeezed past 25 atmospheres (see pressure.rs); let go, it
+    // melts whatever its temperature.
+    MaterialProps {
+        inv_mass: 1.0 / 0.19, mu_static: 0.2, mu_kinetic: 0.1, conductivity: 0.012, heat_capacity: 3.0,
+        spawn_temp: -272.0,
+        melt: phase(Material::LiquidHelium, -269.5),
+        strength: Some(Strength { tensile: 300.0, compressive: 2000.0, crack_speed: 1.0 }),
+        loose_mu: (0.2, 0.1),
+        loose_sleep: 2.0,
+        air_drag: 0.3,
+        ..BASE
+    },
+    // Acid: a heavy clear liquid that eats metals (see chem.rs); boils off as steam.
+    MaterialProps {
+        inv_mass: 1.0 / 1.2, conductivity: 0.6, heat_capacity: 3.5,
+        melt: phase(Material::Steam, 110.0),
+        latent: 200.0,
+        liquid: Some(Viscosity { set: -20.0, hot: 100.0, thick: 0.15, thin: 0.12, curve: 1.0 }),
+        tension: 0.9,
+        air_drag: 0.15,
+        ..BASE
+    },
+    // Sodium: a soft, light metal (it floats on water); bangs in water (see chem.rs).
+    MaterialProps {
+        inv_mass: 1.0 / 0.97, mu_static: 0.5, mu_kinetic: 0.4, conductivity: 1.4, heat_capacity: 1.2,
+        melt: phase(Material::MoltenSodium, 98.0),
+        latent: 15.0,
+        strength: Some(Strength { tensile: 800.0, compressive: 4000.0, crack_speed: 1.0 }),
+        loose_mu: (0.6, 0.5),
+        loose_sleep: 2.0,
+        burn: Some(Burn {
+            ignite: 300.0, heat: 900.0, seconds: 3.0, into: Some(Material::Smoke), flames: 0.6,
+            gas: 40.0, own_air: false, shock: f32::INFINITY,
+        }),
+        air_drag: 0.3,
+        ..BASE
+    },
+    // Molten sodium: a runny silver liquid; sets at 97 C. (It doesn't boil off: no sodium
+    // vapour.)
+    MaterialProps {
+        inv_mass: 1.0 / 0.93, conductivity: 1.4, heat_capacity: 1.3,
+        spawn_temp: 150.0,
+        freeze: phase(Material::Sodium, 97.0),
+        liquid: Some(Viscosity { set: 97.0, hot: 200.0, thick: 0.2, thin: 0.1, curve: 1.0 }),
+        tension: 1.2,
+        burn: Some(Burn {
+            ignite: 300.0, heat: 900.0, seconds: 3.0, into: Some(Material::Smoke), flames: 0.6,
+            gas: 40.0, own_air: false, shock: f32::INFINITY,
+        }),
+        ..BASE
+    },
+    // Lye: sodium hydroxide in water, what sodium leaves in it. Acid and lye make salt water.
+    MaterialProps {
+        inv_mass: 1.0 / 1.1, conductivity: 0.6, heat_capacity: 3.8,
+        melt: phase(Material::Steam, 105.0),
+        latent: 220.0,
+        liquid: Some(Viscosity { set: -10.0, hot: 100.0, thick: 0.15, thin: 0.12, curve: 1.0 }),
+        tension: 1.0,
+        air_drag: 0.15,
+        ..BASE
+    },
+    // Salt: a white powder; it dissolves into water (see chem.rs).
+    MaterialProps {
+        inv_mass: 1.0 / 2.2, mu_static: 0.7, mu_kinetic: 0.5, sleep_speed: 2.0,
+        conductivity: 0.5, heat_capacity: 0.9,
+        air_drag: 0.8,
+        ..BASE
+    },
+    // Salt water: like water, but freezes colder, carries current, and leaves its salt behind
+    // when it boils dry (thermal.rs).
+    MaterialProps {
+        inv_mass: 1.0 / 1.03, conductivity: 0.6, heat_capacity: 4.0,
+        melt: phase(Material::Steam, 101.0),
+        latent: 250.0,
+        freeze: phase(Material::Ice, -10.0),
+        seeded: true,
+        liquid: Some(Viscosity { set: -10.0, hot: 100.0, thick: 0.1, thin: 0.1, curve: 1.0 }),
+        air_drag: 0.15,
+        tension: 1.0,
+        ..BASE
+    },
+    // Chlorine: a heavy green gas; it sinks and pools.
+    MaterialProps {
+        inv_mass: 1.0 / 0.032, conductivity: 0.1, heat_capacity: 0.5, gravity_scale: 0.3, drag: 2.0,
+        gas: true,
+        spawn_temp: 20.0,
+        air: 0.1,
+        ..BASE
+    },
+    // Pressure ice: water squeezed solid (see pressure.rs). Unlike ice it holds no melting
+    // heat (no latent band), so it is as warm as the water it was and warms or cools its
+    // neighbours by that; it melts back above `ICE_WARMEST` (plus a gap), or when let go.
+    MaterialProps {
+        inv_mass: 1.0 / 1.1, mu_static: 0.3, mu_kinetic: 0.15, conductivity: 2.2, heat_capacity: 2.1,
+        spawn_temp: 20.0,
+        melt: phase(Material::Water, crate::pressure::ICE_WARMEST + crate::pressure::ICE_GAP),
+        strength: Some(Strength { tensile: 4000.0, compressive: 60000.0, crack_speed: 1.0 }),
+        loose_mu: (0.8, 0.6),
+        loose_sleep: 2.0,
+        air_drag: 3.0,
+        ..BASE
+    },
 ];
+
+/// Helium boils at this (deg C), and turns superfluid below this.
+pub const HELIUM_BOILS: f32 = -268.9;
+pub const HELIUM_SUPERFLUID: f32 = -270.97;
 
 /// Carbon (coal) turns straight from solid to vapour here, deg C: it has no liquid at
 /// everyday pressure.
@@ -1470,6 +1648,10 @@ pub struct Params {
     /// Air has weight, so a gas floats or sinks by how heavy it is beside it (its
     /// `gravity_scale`). Off: gases neither float nor sink, they just spread.
     pub air_density: bool,
+    /// Walls leak air (GPU engine): pressure held against a solid seeps away through it
+    /// (`gas::WALL_LEAK`), so a sealed box slowly evens out with the room. Off: walls are
+    /// airtight.
+    pub leaky: bool,
     /// The world is full of air (a fifth of it oxygen), so things burn where they touch it.
     /// Off: no air at all. Nothing burns unless oxygen is painted beside it (explosives, which
     /// carry their own, still go off), and with no air to be lighter or heavier than, gases
@@ -1515,6 +1697,7 @@ impl Default for Params {
             gas_jitter: 400.0,
             voltage: 5.0,
             air_density: true,
+            leaky: false,
             atmosphere: true,
         }
     }
@@ -1656,6 +1839,11 @@ pub struct World {
     /// Per-particle progress (0..1) of a slow change: snow towards sintering back into ice,
     /// glass grit towards wearing down into sand.
     pub(crate) progress: Vec<f32>,
+    /// The weight resting on each particle (see `World::weigh`): how hard it is pressed.
+    /// GPU engine only.
+    pub(crate) crush: Vec<f32>,
+    /// The last GPU frame's contact work per particle, as read back (see gpu.wgsl `work`).
+    pub(crate) contact: Vec<[f32; 4]>,
     /// Sorted bonded pairs as of the last body rebuild (see `bonded_pairs`).
     pub(crate) bond_pairs: Vec<(u32, u32)>,
     /// A permanent id per particle (indices change every step when particles are reordered),
@@ -1670,6 +1858,9 @@ pub struct World {
     /// What each plasma particle (by id) was before it came apart: it turns back into that
     /// when it cools (see `PLASMA_AT`). Painted plasma has none, and cools into smoke.
     pub(crate) plasma_of: std::collections::HashMap<u32, Material>,
+    /// Boiling in thin air: heat banked toward the next bit to boil off, by liquid and patch
+    /// of the world (see `World::flash_boil`).
+    pub(crate) flash_bank: std::collections::HashMap<(u8, u32), f32>,
     /// Conductors carrying current, by particle id (see electric.rs).
     pub(crate) sparks: std::collections::HashMap<u32, crate::electric::Spark>,
     /// The GPU engine's electricity (see power.rs): each charged conductor's voltage, and how
@@ -1885,12 +2076,15 @@ impl World {
             predicted: Vec::new(),
             still: Vec::new(),
             progress: Vec::new(),
+            crush: Vec::new(),
+            contact: Vec::new(),
             bond_pairs: Vec::new(),
             ids: Vec::new(),
             next_id: 0,
             kits: Default::default(),
             torn: Default::default(),
             plasma_of: Default::default(),
+            flash_bank: Default::default(),
             sparks: Default::default(),
             potential: Default::default(),
             current: Default::default(),
@@ -1972,6 +2166,7 @@ impl World {
         self.rest.clear();
         self.still.clear();
         self.progress.clear();
+        self.crush.clear();
         self.ids.clear();
         self.drag = None;
         self.flame.clear();
@@ -2035,6 +2230,7 @@ impl World {
         self.rest.clone_from(&s.rest);
         self.progress.clone_from(&s.progress);
         self.progress.resize(n, 0.0);
+        self.crush.clear();
         self.bonds.clone_from(&s.bonds);
         self.links.clone_from(&s.links);
         self.ids.clone_from(&s.ids);
@@ -2090,6 +2286,9 @@ impl World {
         self.rest.push(p);
         self.still.push(0);
         self.progress.push(0.0);
+        if self.crush.len() + 1 == self.progress.len() {
+            self.crush.push(0.0);
+        }
         self.ids.push(self.next_id);
         self.next_id = self.next_id.wrapping_add(1);
         self.stress_u.push(Vec2::ZERO);
@@ -2424,16 +2623,22 @@ impl World {
         self.progress.resize(self.len(), 0.0);
         self.react(dt);
         let ambient = self.params.ambient;
-        if !self.temp.iter().any(|&t| (t - ambient).abs() > 0.5) {
+        let hot = self.temp.iter().any(|&t| (t - ambient).abs() > 0.5);
+        // (Pressure alone changes states too: squeezed water freezes, thin air boils.)
+        // (Pressure ice that was let go melts even at room temperature.)
+        let pressed = self.crush.iter().any(|&c| c > crate::pressure::LOAD_REST) || self.gas.felt.iter().any(|&p| p != 0.0) || self.mat.contains(&Material::PressedIce);
+        if !hot && !pressed {
             return;
         }
         if self.neighbor_count.len() != self.len() {
             self.refresh_neighbors();
         }
-        let air = self.params.air_cooling;
-        self.params.air_cooling = 0.0;
-        self.conduct_heat(dt);
-        self.params.air_cooling = air;
+        if hot {
+            let air = self.params.air_cooling;
+            self.params.air_cooling = 0.0;
+            self.conduct_heat(dt);
+            self.params.air_cooling = air;
+        }
         self.change_phases();
     }
 
@@ -2560,6 +2765,11 @@ impl World {
             retain(&mut self.progress, keep);
         } else {
             self.progress.clear();
+        }
+        if self.crush.len() == keep.len() {
+            retain(&mut self.crush, keep);
+        } else {
+            self.crush.clear();
         }
         retain(&mut self.stress_u, keep);
         retain(&mut self.stress_calm, keep);
@@ -2692,6 +2902,8 @@ impl World {
         permute(&mut self.still, &order);
         self.progress.resize(order.len(), 0.0);
         permute(&mut self.progress, &order);
+        self.crush.resize(order.len(), 0.0);
+        permute(&mut self.crush, &order);
         permute(&mut self.ids, &order);
         permute(&mut self.temp, &order);
         permute(&mut self.rest, &order);
@@ -3711,6 +3923,8 @@ mod tests {
                 assert!(p.melt.is_none() && p.freeze.is_none(), "walls and pumps stay put");
             } else if m == Material::Plasma {
                 // (Plasma's change is its own: back into what it was, see `PLASMA_AT`.)
+            } else if matches!(m, Material::Salt | Material::Chlorine) {
+                // (Chemistry's products: they change by reacting, see chem.rs.)
             } else {
                 assert!(p.melt.is_some() || p.freeze.is_some() || p.burn.is_some() || p.fades.is_some(), "{} has no phase change", m.name());
             }
@@ -3764,9 +3978,10 @@ mod tests {
             assert_eq!(back.to, liquid, "{} condenses into {}", vapour.name(), liquid.name());
             assert!(back.at < at, "{} condenses below its boiling point", vapour.name());
         }
-        // Every liquid boils (melted rubber breaks down and burns rather than boils).
+        // Every liquid boils (melted rubber breaks down and burns rather than boils; superfluid
+        // helium warms into liquid helium first; molten sodium burns, there's no sodium vapour).
         for m in Material::ALL {
-            if m.is_fluid() && m != MoltenRubber {
+            if m.is_fluid() && !matches!(m, MoltenRubber | SuperfluidHelium | MoltenSodium) {
                 assert!(m.props().melt.is_some_and(|p| p.to.is_gas()), "{} never boils", m.name());
             }
         }

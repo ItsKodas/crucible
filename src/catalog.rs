@@ -46,11 +46,11 @@ impl Category {
     pub fn entries(self) -> &'static [Material] {
         use Material::*;
         match self {
-            Category::Powder => &[Sand, Gravel, Ash, CoalDust, Rust, Mortar],
-            Category::Liquids => &[Water, Oil],
-            Category::Solid => &[Iron, Steel, Copper, Tin, Bronze, Stone, Wood, Wax, Coal, Rubber, Brick, Ceramic, Glass, String, Fabric],
+            Category::Powder => &[Sand, Gravel, Ash, CoalDust, Rust, Mortar, Salt],
+            Category::Liquids => &[Water, Oil, Acid, Lye, SaltWater],
+            Category::Solid => &[Iron, Steel, Copper, Tin, Bronze, Sodium, Stone, Wood, Wax, Coal, Rubber, Brick, Ceramic, Glass, String, Fabric, PressedIce],
             Category::Fire => &[Fire, Plasma, Gunpowder, Tnt],
-            Category::Gas => &[CarbonDioxide, Steam, Oxygen, Hydrogen, Smoke],
+            Category::Gas => &[CarbonDioxide, Steam, Oxygen, Hydrogen, Helium, Chlorine, Smoke],
             Category::Electricity => &[Battery],
             Category::Radiation => &[Photon, Lamp, Laser],
             Category::Special => &[Wall, Clone, Void, Pump, Vacuum],
@@ -91,6 +91,14 @@ pub const FAMILIES: &[Family] = {
         Family { name: "Carbon dioxide", states: &[DryIce, CarbonDioxide] },
         Family { name: "Oxygen", states: &[SolidOxygen, LiquidOxygen, Oxygen] },
         Family { name: "Hydrogen", states: &[SolidHydrogen, LiquidHydrogen, Hydrogen] },
+        Family { name: "Helium", states: &[SolidHelium, SuperfluidHelium, LiquidHelium, Helium] },
+        Family { name: "Acid", states: &[Acid] },
+        Family { name: "Sodium", states: &[Sodium, MoltenSodium] },
+        Family { name: "Lye", states: &[Lye] },
+        Family { name: "Salt", states: &[Salt] },
+        Family { name: "Salt water", states: &[SaltWater] },
+        Family { name: "Chlorine", states: &[Chlorine] },
+        Family { name: "Pressure ice", states: &[PressedIce] },
         Family { name: "Smoke", states: &[Smoke] },
         Family { name: "Battery", states: &[Battery] },
         Family { name: "Photon", states: &[Photon] },
@@ -246,6 +254,18 @@ impl Material {
             CoalDust => "CDST",
             CarbonVapour => "CRBV",
             Gravel => "GRVL",
+            Helium => "HELM",
+            LiquidHelium => "LHEL",
+            SuperfluidHelium => "SHEL",
+            SolidHelium => "FHEL",
+            Acid => "ACID",
+            Sodium => "SODM",
+            MoltenSodium => "MSOD",
+            Lye => "LYE",
+            Salt => "SALT",
+            SaltWater => "BRNE",
+            Chlorine => "CHLR",
+            PressedIce => "PICE",
         }
     }
 
@@ -322,6 +342,18 @@ impl Material {
             CoalDust => "Coal ground fine: blows in the wind, and goes up in a quick flash.",
             CarbonVapour => "Carbon boiled off at 3,642 °C; condenses back into coal dust as it cools.",
             Gravel => "Broken stone: heavy, coarse and grippy. Piles steeply, wears to sand in flowing water, melts into lava.",
+            Helium => "The second lightest gas: shoots up, and never burns. Cooled below -269 °C it rains out as liquid helium.",
+            LiquidHelium => "Helium below -269 °C. Colder still (-271 °C) it becomes a superfluid; squeezed past 25 atmospheres it freezes.",
+            SuperfluidHelium => "Helium below -271 °C: no friction at all. It creeps up the walls of its cup, over the rim and away.",
+            SolidHelium => "Helium frozen by pressure: only below -270 °C and squeezed past 25 atmospheres. Let go, it melts.",
+            Acid => "Eats metal (sodium and iron fast, copper barely), fizzing hydrogen; wears stone; chars wood and cloth. Glass, ceramic, wax and rubber hold it.",
+            Sodium => "A soft, light metal. In water it fizzes, skitters and bangs, leaving lye. Burns orange; melts at 98 °C.",
+            MoltenSodium => "Sodium melted above 98 °C: still bangs in water.",
+            Lye => "Sodium hydroxide in water: what sodium leaves behind. Mixed with acid, both become salt water.",
+            Salt => "Dissolves into water as salt water. Left behind when salt water boils dry.",
+            SaltWater => "Water with salt in it: freezes colder (-10 °C), carries current well, leaves salt when boiled dry. Current through it gives chlorine and hydrogen.",
+            Chlorine => "A heavy green gas that sinks and pools. Sodium burns in it into salt.",
+            PressedIce => "Water squeezed solid under 20 atmospheres or more, even warm (up to 40 °C). Let go, it melts.",
         }
     }
 }

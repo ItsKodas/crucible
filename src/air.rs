@@ -83,6 +83,9 @@ const PRESSURE_ITERS: usize = 14;
 const SOR: f32 = 1.7;
 /// Pressure limits. Below `-VACUUM` there is no air left to take out.
 pub const VACUUM: f32 = 50000.0;
+/// The hardest a vacuum pulls on this (CPU engine's) air. (Materials' pump targets are set for
+/// the GPU engine's air, where a vacuum is a real one; this air was tuned for this much.)
+const VACUUM_PULL: f32 = 15000.0;
 const MAX_PRESSURE: f32 = 1_000_000.0;
 /// Upward push on the air per degree of heat in it (world units/s^2 per deg C).
 const BUOYANCY: f32 = 0.2;
@@ -1258,6 +1261,7 @@ impl crate::sim::World {
         self.air.pumps.clear();
         for i in 0..n {
             if let Some(target) = self.mat[i].props().pressure {
+                let target = target.max(-crate::air::VACUUM_PULL);
                 let power = self.params.pump_power.max(0.0);
                 self.air.pumps.push((self.pos[i], (target * power).clamp(-VACUUM, 200_000.0), PUMP_RATE * power));
             }

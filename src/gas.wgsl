@@ -16,7 +16,8 @@ struct GasParams {
     gx: u32,
     gy: u32,
     reset: u32,
-    _p0: u32,
+    // Walls leak air: the share of a cell's pressure seeping out a second per solid side.
+    leak: f32,
     cell: f32,
     dt: f32,
     ambient: f32,
@@ -61,6 +62,9 @@ struct GasParams {
     // The same for `ge` (metal vapours).
     fix_e: vec4f,
     lift_e: vec4f,
+    // The same for `gf` (chlorine).
+    fix_f: vec4f,
+    lift_f: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> G: GasParams;
@@ -77,8 +81,10 @@ struct GasParams {
 @group(0) @binding(7) var<storage, read> solid: array<vec4f>;
 // What the particles put in this frame: amounts as `ga`; heat (temperature times weight),
 // rock vapour, glass vapour, weight; push (x, y) and expansion (cells of room).
-@group(0) @binding(8) var<storage, read> srca: array<vec4f>;
-@group(0) @binding(9) var<storage, read> srcb: array<vec4f>;
+// What goes into each field this frame: six per cell, a to f (see `src_of`).
+@group(0) @binding(8) var<storage, read> src: array<vec4f>;
+// Chlorine, three unused.
+@group(0) @binding(9) var<storage, read_write> gf: array<vec4f>;
 @group(0) @binding(10) var<storage, read> srcv: array<vec4f>;
 @group(0) @binding(11) var<storage, read_write> curl: array<f32>;
 @group(0) @binding(12) var<storage, read_write> div: array<f32>;
@@ -87,15 +93,18 @@ struct GasParams {
 // More amounts: ceramic vapour, wax vapour, oil vapour, unused; and what goes in of them.
 @group(0) @binding(15) var<storage, read_write> gc: array<vec4f>;
 @group(0) @binding(16) var<storage, read_write> gc2: array<vec4f>;
-@group(0) @binding(17) var<storage, read> srcc: array<vec4f>;
+@group(0) @binding(17) var<storage, read_write> gf2: array<vec4f>;
 // Amounts: oxygen, hydrogen, carbon dioxide, (unused).
 @group(0) @binding(18) var<storage, read_write> gd: array<vec4f>;
 @group(0) @binding(19) var<storage, read_write> gd2: array<vec4f>;
-@group(0) @binding(20) var<storage, read> srcd: array<vec4f>;
 // Iron, steel, copper, tin vapour.
 @group(0) @binding(21) var<storage, read_write> ge: array<vec4f>;
 @group(0) @binding(22) var<storage, read_write> ge2: array<vec4f>;
-@group(0) @binding(23) var<storage, read> srce: array<vec4f>;
+
+// What goes into field `f` (0: a ... 5: f) of cell `i` this frame.
+fn src_of(i: u32, f: u32) -> vec4f {
+    return src[i * 6u + f];
+}
 
 // How much air a cell holds, against what's put in it, for mixing temperatures.
 const AIR_MASS: f32 = 0.25;
@@ -178,12 +187,14 @@ fn source(@builtin(global_invocation_id) id: vec3u) {
         gc[i] = vec4f(0.0, 0.0, 0.0, 0.0);
         gd[i] = vec4f(0.0, 0.0, 0.0, 0.0);
         ge[i] = vec4f(0.0, 0.0, 0.0, 0.0);
+        gf[i] = vec4f(0.0, 0.0, 0.0, 0.0);
     }
-    gc[i] = max(gc[i] * G.fix_c + srcc[i], vec4f(0.0, 0.0, 0.0, 0.0));
-    gd[i] = max(gd[i] * G.fix_d + srcd[i], vec4f(0.0, 0.0, 0.0, 0.0));
-    ge[i] = max(ge[i] * G.fix_e + srce[i], vec4f(0.0, 0.0, 0.0, 0.0));
-    let sa = srca[i];
-    let sb = srcb[i];
+    gc[i] = max(gc[i] * G.fix_c + src_of(i, 2u), vec4f(0.0, 0.0, 0.0, 0.0));
+    gd[i] = max(gd[i] * G.fix_d + src_of(i, 3u), vec4f(0.0, 0.0, 0.0, 0.0));
+    ge[i] = max(ge[i] * G.fix_e + src_of(i, 4u), vec4f(0.0, 0.0, 0.0, 0.0));
+    gf[i] = max(gf[i] * G.fix_f + src_of(i, 5u), vec4f(0.0, 0.0, 0.0, 0.0));
+    let sa = src_of(i, 0u);
+    let sb = src_of(i, 1u);
     ga[i] = max(ga[i] * G.fix_a + sa, vec4f(0.0, 0.0, 0.0, 0.0));
     var b = gb[i];
     b.y = max(b.y * G.fix_b.y + sb.y, 0.0);
@@ -273,7 +284,7 @@ fn forces(@builtin(global_invocation_id) id: vec3u) {
     // Hot air rises (by how much lighter it is than the air around: its rise over the room's
     // absolute temperature), and steamy air too.
     let g = length(G.gravity);
-    let light = (b.x - env) / (env + 273.15) + G.lift * min(a.x, 1.0) + dot(G.lift_d, min(gd[i], vec4f(1.0))) + dot(G.lift_e, min(ge[i], vec4f(1.0)));
+    let light = (b.x - env) / (env + 273.15) + G.lift * min(a.x, 1.0) + dot(G.lift_d, min(gd[i], vec4f(1.0))) + dot(G.lift_e, min(ge[i], vec4f(1.0))) + dot(G.lift_f, min(gf[i], vec4f(1.0)));
     v += up_at(p) * (g * G.buoy * light * dt);
     // Spin kept up (vorticity confinement): the small curls that the grid's blur would smooth
     // away are pushed round again, so smoke and flames curl.
@@ -314,6 +325,7 @@ fn carry(@builtin(global_invocation_id) id: vec3u) {
         gc2[i] = gc[i];
         gd2[i] = gd[i];
         ge2[i] = ge[i];
+        gf2[i] = gf[i];
         return;
     }
     // Back along the flow (midpoint), to where what arrives here was a step ago.
@@ -352,6 +364,7 @@ fn carry(@builtin(global_invocation_id) id: vec3u) {
     gc2[i] = gc[i00] * w00 + gc[i10] * w10 + gc[i01] * w01 + gc[i11] * w11;
     gd2[i] = gd[i00] * w00 + gd[i10] * w10 + gd[i01] * w01 + gd[i11] * w11;
     ge2[i] = ge[i00] * w00 + ge[i10] * w10 + ge[i01] * w01 + ge[i11] * w11;
+    gf2[i] = gf[i00] * w00 + gf[i10] * w10 + gf[i01] * w01 + gf[i11] * w11;
 }
 
 // The flow beside a cell for its outflow: past a wall or the world's edge, the mirror of the
@@ -388,7 +401,18 @@ fn spread(@builtin(global_invocation_id) id: vec3u) {
     let from_edge = f32(min(min(c.x, i32(G.gx) - 1 - c.x), min(c.y, i32(G.gy) - 1 - c.y)));
     // (A looped world has no edge to the air outside.)
     let near = select(clamp(1.0 - from_edge / max(G.edge, 1.0), 0.0, 1.0), 0.0, looped());
-    let held = gb[i].w * exp(-(G.fade + G.edge_fade * near) * G.dt);
+    // (Walls that leak air let pressure held against them seep away through them.)
+    var walls = 0.0;
+    if (G.leak > 0.0) {
+        let sides = array<vec2i, 4>(vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1));
+        for (var s = 0; s < 4; s++) {
+            let n = c + sides[s];
+            if (inside(n.x, n.y) && is_solid(n.x, n.y)) {
+                walls += 1.0;
+            }
+        }
+    }
+    let held = gb[i].w * exp(-(G.fade + G.edge_fade * near + G.leak * walls) * G.dt);
     div[i] = held - G.dt * c2 * out + c2 * srcv[i].z;
     // (Starting from it: each pass keeps the total, so none of what came in is lost however
     // few passes there are; they spread it out.)

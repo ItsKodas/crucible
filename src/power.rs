@@ -41,6 +41,9 @@ pub const IGNITE: f32 = 0.3;
 pub const IGNITE_HEAT: f32 = 300.0;
 /// Water carrying current splits: the chance a second per unit of power.
 pub const SPLIT: f32 = 1.0;
+/// Salt water split by current: the chlorine and the hydrogen it gives off (particles' worth
+/// each), leaving lye.
+pub const SALT_SPLIT_GAS: f32 = 0.5;
 /// An arc jumps a gap when the voltage across it is more than this per world unit, from
 /// conductors at least `ARC_FROM` volts, across at most `ARC_REACH` world units, and passes
 /// current as `ARC_PASS` (against `CONDUCT`).
@@ -340,7 +343,7 @@ impl World {
                     self.current.insert(id, glow.min(1.0));
                 }
             }
-            if pw > IGNITE_POWER && self.mat[i] != Material::Water {
+            if pw > IGNITE_POWER && !matches!(self.mat[i], Material::Water | Material::SaltWater) {
                 for j in touching(self, i) {
                     if let Some(b) = self.mat[j].props().burn {
                         if !self.mat[j].conducts() && self.rand() < IGNITE {
@@ -349,7 +352,7 @@ impl World {
                     }
                 }
             }
-            if self.mat[i] == Material::Water && self.rand() < SPLIT * pw * dt {
+            if matches!(self.mat[i], Material::Water | Material::SaltWater) && self.rand() < SPLIT * pw * dt {
                 split.push(i);
             }
         }
@@ -373,8 +376,18 @@ impl World {
             }
         }
         for i in split {
-            // Two hydrogen to every oxygen.
-            self.mat[i] = if self.rand() < 2.0 / 3.0 { Material::Hydrogen } else { Material::Oxygen };
+            if self.mat[i] == Material::SaltWater {
+                // Salt water: chlorine and hydrogen off (into the air), lye left behind.
+                if crate::gpu::active() {
+                    let (p, t) = (self.pos[i], self.temp[i]);
+                    self.gas.emit(p, Material::Chlorine, SALT_SPLIT_GAS, t);
+                    self.gas.emit(p, Material::Hydrogen, SALT_SPLIT_GAS, t);
+                }
+                self.mat[i] = Material::Lye;
+            } else {
+                // Two hydrogen to every oxygen.
+                self.mat[i] = if self.rand() < 2.0 / 3.0 { Material::Hydrogen } else { Material::Oxygen };
+            }
             self.still[i] = 0;
         }
         // Keep the voltages (by id) of the free bits still charged.

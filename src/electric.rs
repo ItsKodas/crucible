@@ -92,6 +92,11 @@ impl Material {
             Steel => 1.2,
             MoltenSteel => 1.5,
             Water => 2.0,
+            // (Salt water, acid and lye carry current better than plain water (much lower, and
+            // a battery in salt water boils it in a flash); sodium is a good metal.)
+            SaltWater | Acid | Lye => 1.5,
+            Sodium => 0.6,
+            MoltenSodium => 0.8,
             Plasma => 0.2,
             _ => return None,
         })

@@ -59,6 +59,12 @@ const LIQUID_SEPARATION: f32 = 3.0;
 /// The share of each liquid's viscosity the GPU engine uses: it runs viscosity every substep,
 /// and the full amount damped waves out within a second or two.
 const VISCOSITY_SHARE: f32 = 0.3;
+/// Superfluid helium's creeping film (see `viscosity` in gpu.wgsl): how hard it creeps along
+/// the solids it touches (units/s^2; gravity is 250), and its fastest (units/s). Env vars
+/// `CLING` and `FILM_SPEED` override.
+const CLING: f32 = 1500.0;
+const FILM_SPEED: f32 = 40.0;
+use crate::pressure::knob;
 /// Loose grains: how fast pushing them apart may launch them (units/s), and the share of the
 /// speed they hit with that they may bounce back with.
 const GRAIN_SEPARATION: f32 = 0.5;
@@ -83,7 +89,9 @@ pub fn on_gpu(m: Material) -> bool {
         | String | Fabric | Rubber | MoltenRubber
         | Battery | Lamp | Laser | Photon
         | Iron | MoltenIron | MoltenSteel | Copper | MoltenCopper | Tin | MoltenTin | Bronze | MoltenBronze | Rust
-        | IronVapour | SteelVapour | CopperVapour | TinVapour | BronzeVapour)
+        | IronVapour | SteelVapour | CopperVapour | TinVapour | BronzeVapour
+        | Helium | LiquidHelium | SuperfluidHelium | SolidHelium
+        | Acid | Sodium | MoltenSodium | Lye | Salt | SaltWater | Chlorine | PressedIce)
 }
 
 /// The GPU engine is (or is about to be) running: the UI offers only what it can do.
@@ -163,6 +171,11 @@ struct Mat {
     creep: f32,
     /// Springy links (rubber): solved in only this many of the link rounds a substep (0: all).
     spring_rounds: f32,
+    /// Superfluid helium's film: how hard it creeps along solids (`CLING`), and how fast it
+    /// runs at most (`FILM_SPEED`). 0 for everything else.
+    cling: f32,
+    film_speed: f32,
+    _m: [f32; 2],
 }
 
 #[repr(C)]
@@ -202,6 +215,7 @@ struct Buffers {
     pvisc: wgpu::Buffer,
     moff: wgpu::Buffer,
     ment: wgpu::Buffer,
+    work: wgpu::Buffer,
     read: wgpu::Buffer,
     group: wgpu::BindGroup,
 }
@@ -300,6 +314,8 @@ impl Gpu {
         // metal dents), and each cluster's fit.)
         entries.extend((18..=19).map(|b| entry(b, wgpu::BufferBindingType::Storage { read_only: true })));
         entries.push(entry(20, wgpu::BufferBindingType::Storage { read_only: false }));
+        // (What each particle's contacts did: heat and pressure, read back.)
+        entries.push(entry(21, wgpu::BufferBindingType::Storage { read_only: false }));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gpu"), source: wgpu::ShaderSource::Wgsl(include_str!("gpu.wgsl").into()) });
         if std::env::var("GPU_TIME").is_ok() { eprintln!("  module: {:.2} s", started.elapsed().as_secs_f32()); }
@@ -390,9 +406,10 @@ impl Gpu {
         let moff = mk((cap + 1) * 4, rw);
         let ment = mk(ent_cap * 4, rw);
         let mfit = mk(cap * 32, rw);
-        // (Read back: positions and velocities, the links, settling counts, outside pushes and
-        // the rest shapes: metal's dents.)
-        let read = mk(cap * (8 + 8 + 4 + 8 + 8) + link_cap * 16, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let work = mk(cap * 16, rw);
+        // (Read back: positions and velocities, the links, settling counts, outside pushes,
+        // the rest shapes (metal's dents) and what the contacts did.)
+        let read = mk(cap * (8 + 8 + 4 + 8 + 8 + 16) + link_cap * 16, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
         }
@@ -421,9 +438,10 @@ impl Gpu {
                 e(18, &moff),
                 e(19, &ment),
                 e(20, &mfit),
+                e(21, &work),
             ],
         });
-        self.bufs = Some(Buffers { cap, link_cap, ent_cap, pos, vel, mat, links, push, adj, still, members, ranges, rest, pvisc, moff, ment, read, group });
+        self.bufs = Some(Buffers { cap, link_cap, ent_cap, pos, vel, mat, links, push, adj, still, members, ranges, rest, pvisc, moff, ment, work, read, group });
     }
 
     /// One frame of `dt` seconds: up to the GPU, the substeps, and back.
@@ -524,6 +542,10 @@ impl Gpu {
                     2
                 };
                 let (mu_s, mu_k) = if m.is_bondable() { pr.loose_mu } else { (pr.mu_static, pr.mu_kinetic) };
+                // (Superfluid helium: no friction at all, and a creeping film.)
+                let superfluid = m == Material::SuperfluidHelium;
+                let (mu_s, mu_k) = if superfluid { (0.0, 0.0) } else { (mu_s, mu_k) };
+                let (cling, film_speed) = if superfluid { (knob("CLING", CLING), knob("FILM_SPEED", FILM_SPEED)) } else { (0.0, 0.0) };
                 let c = (crate::sim::water_viscosity(m) * world.params.viscosity_scale * VISCOSITY_SHARE).clamp(0.0, 1.0);
                 let visc = 1.0 - (1.0 - c).powf(CPU_SUBSTEPS / substeps as f32);
                 let spring_rounds = match pr.link {
@@ -541,7 +563,7 @@ impl Gpu {
                     Some(_) => 0.0,
                     None => pr.sleep_speed,
                 };
-                Mat { inv_mass: pr.inv_mass, gravity_scale: pr.gravity_scale, mu_s, mu_k, kind, visc, tension: pr.tension, link_k, give, sleep: sleep * world.params.sleep_scale, creep, spring_rounds, }
+                Mat { inv_mass: pr.inv_mass, gravity_scale: pr.gravity_scale, mu_s, mu_k, kind, visc, tension: pr.tension, link_k, give, sleep: sleep * world.params.sleep_scale, creep, spring_rounds, cling, film_speed, _m: [0.0; 2] }
             })
             .collect();
         let ids: Vec<u32> = world.mat.iter().map(|&m| m as u32).collect();
@@ -709,6 +731,7 @@ impl Gpu {
         let t_enc = std::time::Instant::now();
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         enc.clear_buffer(&self.cells, (params.gw * params.gh) as u64 * 4, Some(4));
+        enc.clear_buffer(&b.work, 0, Some((n * 16) as u64));
         {
             let groups = |count: u32| count.div_ceil(WG);
             let (np, nc) = (groups(n as u32), groups(self.grid.0 * self.grid.1));
@@ -778,12 +801,16 @@ impl Gpu {
         if nmetal > 0 {
             enc.copy_buffer_to_buffer(&b.rest, 0, &b.read, bytes * 3 + link_bytes + still_bytes, bytes);
         }
+        // (And what the contacts did.)
+        let work_at = bytes * 3 + link_bytes + still_bytes + rest_bytes;
+        enc.copy_buffer_to_buffer(&b.work, 0, &b.read, work_at, bytes * 2);
         let enc_ms = t_enc.elapsed().as_secs_f32() * 1000.0;
         let t_gpu = std::time::Instant::now();
         self.queue.submit([enc.finish()]);
 
         // Back: positions, velocities, and how long each link now is at rest.
-        let slice = b.read.slice(..bytes * 3 + link_bytes + still_bytes + rest_bytes);
+        let slice = b.read.slice(..work_at + bytes * 2);
+        let work: Vec<[f32; 4]>;
         let push: Vec<Vec2>;
         slice.map_async(wgpu::MapMode::Read, |_| {});
         if gas_on {
@@ -811,6 +838,7 @@ impl Gpu {
                 let rest: &[Vec2] = bytemuck::cast_slice(&data[at + bytes as usize..at + 2 * bytes as usize]);
                 world.rest.copy_from_slice(&rest[..n]);
             }
+            work = bytemuck::cast_slice::<u8, [f32; 4]>(&data[work_at as usize..(work_at + bytes * 2) as usize]).to_vec();
         }
         b.read.unmap();
         if gas_on {
@@ -824,6 +852,8 @@ impl Gpu {
         if nbodies > 0 {
             world.gpu_crack(dt, h, &push, &v0);
         }
+        // Rubbing and squashing: heat, and how hard each particle is pressed.
+        world.contact_work(&work, substeps, dt);
         // Heat: the air's side, between touching particles, and states changing.
         world.gpu_heat(dt);
         world.gpu_machines(dt);
@@ -1097,7 +1127,7 @@ struct GasParams {
     gx: u32,
     gy: u32,
     reset: u32,
-    _p0: u32,
+    leak: f32,
     cell: f32,
     dt: f32,
     ambient: f32,
@@ -1130,10 +1160,12 @@ struct GasParams {
     lift_d: [f32; 4],
     fix_e: [f32; 4],
     lift_e: [f32; 4],
+    fix_f: [f32; 4],
+    lift_f: [f32; 4],
 }
 
-/// Bytes read back per air cell: flow, then the five fields of amounts.
-const READ_BYTES: usize = 8 + 16 * 5;
+/// Bytes read back per air cell: flow, then the six fields of amounts.
+const READ_BYTES: usize = 8 + 16 * 6;
 
 /// The air's grid on the GPU, for a world of `size` cells.
 struct GasBufs {
@@ -1145,18 +1177,17 @@ struct GasBufs {
     gb: wgpu::Buffer,
     gb2: wgpu::Buffer,
     solid: wgpu::Buffer,
-    srca: wgpu::Buffer,
-    srcb: wgpu::Buffer,
+    /// What goes into the six fields this frame, six per cell (a to f).
+    src: wgpu::Buffer,
     srcv: wgpu::Buffer,
     gc: wgpu::Buffer,
     gc2: wgpu::Buffer,
-    srcc: wgpu::Buffer,
     gd: wgpu::Buffer,
     gd2: wgpu::Buffer,
-    srcd: wgpu::Buffer,
     ge: wgpu::Buffer,
     ge2: wgpu::Buffer,
-    srce: wgpu::Buffer,
+    gf: wgpu::Buffer,
+    gf2: wgpu::Buffer,
     read: wgpu::Buffer,
     group: wgpu::BindGroup,
 }
@@ -1168,6 +1199,8 @@ struct GasGpu {
     bufs: Option<GasBufs>,
     /// The buffers were just made (empty): the air starts afresh.
     fresh: bool,
+    /// The six fields' sources, side by side per cell, on their way up.
+    src: Vec<[f32; 4]>,
 }
 
 impl GasGpu {
@@ -1182,13 +1215,11 @@ impl GasGpu {
         let ro = wgpu::BufferBindingType::Storage { read_only: true };
         let mut entries = vec![entry(0, wgpu::BufferBindingType::Uniform)];
         entries.extend((1..=6).map(|b| entry(b, rw)));
-        entries.extend((7..=10).map(|b| entry(b, ro)));
-        entries.extend((11..=16).map(|b| entry(b, rw)));
-        entries.push(entry(17, ro));
-        entries.extend((18..=19).map(|b| entry(b, rw)));
-        entries.push(entry(20, ro));
+        entries.extend((7..=8).map(|b| entry(b, ro)));
+        entries.push(entry(9, rw));
+        entries.push(entry(10, ro));
+        entries.extend((11..=19).map(|b| entry(b, rw)));
         entries.extend((21..=22).map(|b| entry(b, rw)));
-        entries.push(entry(23, ro));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("gas"), entries: &entries });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gas"), source: wgpu::ShaderSource::Wgsl(include_str!("gas.wgsl").into()) });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], ..Default::default() });
@@ -1208,7 +1239,7 @@ impl GasGpu {
             })
             .collect();
         let params = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: std::mem::size_of::<GasParams>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        GasGpu { layout, passes, params, bufs: None, fresh: true }
+        GasGpu { layout, passes, params, bufs: None, fresh: true, src: Vec::new() }
     }
 
     /// Buffers for a grid `nx` x `ny` (made afresh, cleared, when the size changes).
@@ -1221,11 +1252,12 @@ impl GasGpu {
         let mk = |size: usize| device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size.max(16) as u64, usage: rw, mapped_at_creation: false });
         let (vel, vel2) = (mk(n * 8), mk(n * 8));
         let (ga, ga2, gb, gb2) = (mk(n * 16), mk(n * 16), mk(n * 16), mk(n * 16));
-        let (solid, srca, srcb, srcv) = (mk(n * 16), mk(n * 16), mk(n * 16), mk(n * 16));
+        let (solid, src, srcv) = (mk(n * 16), mk(n * 16 * 6), mk(n * 16));
         let (curl, div, pa, pb) = (mk(n * 4), mk(n * 4), mk(n * 4), mk(n * 4));
-        let (gc, gc2, srcc) = (mk(n * 16), mk(n * 16), mk(n * 16));
-        let (gd, gd2, srcd) = (mk(n * 16), mk(n * 16), mk(n * 16));
-        let (ge, ge2, srce) = (mk(n * 16), mk(n * 16), mk(n * 16));
+        let (gc, gc2) = (mk(n * 16), mk(n * 16));
+        let (gd, gd2) = (mk(n * 16), mk(n * 16));
+        let (ge, ge2) = (mk(n * 16), mk(n * 16));
+        let (gf, gf2) = (mk(n * 16), mk(n * 16));
         let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (n * READ_BYTES).max(16) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
@@ -1242,8 +1274,8 @@ impl GasGpu {
                 e(5, &gb),
                 e(6, &gb2),
                 e(7, &solid),
-                e(8, &srca),
-                e(9, &srcb),
+                e(8, &src),
+                e(9, &gf),
                 e(10, &srcv),
                 e(11, &curl),
                 e(12, &div),
@@ -1251,16 +1283,14 @@ impl GasGpu {
                 e(14, &pb),
                 e(15, &gc),
                 e(16, &gc2),
-                e(17, &srcc),
+                e(17, &gf2),
                 e(18, &gd),
                 e(19, &gd2),
-                e(20, &srcd),
                 e(21, &ge),
                 e(22, &ge2),
-                e(23, &srce),
             ],
         });
-        self.bufs = Some(GasBufs { size: (nx, ny), vel, vel2, ga, ga2, gb, gb2, solid, srca, srcb, srcv, gc, gc2, srcc, gd, gd2, srcd, ge, ge2, srce, read, group });
+        self.bufs = Some(GasBufs { size: (nx, ny), vel, vel2, ga, ga2, gb, gb2, solid, src, srcv, gc, gc2, gd, gd2, ge, ge2, gf, gf2, read, group });
         self.fresh = true;
     }
 
@@ -1278,7 +1308,7 @@ impl GasGpu {
             gx: g.nx as u32,
             gy: g.ny as u32,
             reset: (g.reset || self.fresh) as u32,
-            _p0: 0,
+            leak: if p.leaky { crate::pressure::knob("WALL_LEAK", crate::gas::WALL_LEAK) } else { 0.0 },
             cell: CELL,
             dt,
             ambient: p.ambient,
@@ -1300,10 +1330,12 @@ impl GasGpu {
             fix_a: [g.fix[0], 1.0, 1.0, 1.0],
             fix_b: [1.0, g.fix[1], g.fix[2], 1.0],
             fix_c: [g.fix[3], g.fix[4], g.fix[5], g.fix[9]],
-            fix_d: [g.fix[6], g.fix[7], g.fix[8], 1.0],
-            lift_d: [OXYGEN_LIFT, HYDROGEN_LIFT, CO2_LIFT, 0.0],
+            fix_d: [g.fix[6], g.fix[7], g.fix[8], g.fix[14]],
+            lift_d: [OXYGEN_LIFT, HYDROGEN_LIFT, CO2_LIFT, crate::gas::HELIUM_LIFT],
             fix_e: [g.fix[10], g.fix[11], g.fix[12], g.fix[13]],
             lift_e: [crate::gas::METAL_VAPOUR_LIFT; 4],
+            fix_f: [1.0; 4],
+            lift_f: [crate::gas::CHLORINE_LIFT, 0.0, 0.0, 0.0],
             lift: STEAM_LIFT,
             lapse: LAPSE,
             sound: SOUND_SPEED,
@@ -1318,12 +1350,16 @@ impl GasGpu {
         let b = self.bufs.as_ref().unwrap();
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         queue.write_buffer(&b.solid, 0, bytemuck::cast_slice(&g.solid));
-        queue.write_buffer(&b.srca, 0, bytemuck::cast_slice(&g.src_a));
-        queue.write_buffer(&b.srcb, 0, bytemuck::cast_slice(&g.src_b));
+        // (The six fields' sources, side by side per cell: one buffer, not six.)
+        {
+            use rayon::prelude::*;
+            self.src.resize(g.len() * 6, [0.0; 4]);
+            self.src.par_chunks_mut(6).with_min_len(1024).enumerate().for_each(|(k, c)| {
+                c.copy_from_slice(&[g.src_a[k], g.src_b[k], g.src_c[k], g.src_d[k], g.src_e[k], g.src_f[k]]);
+            });
+        }
+        queue.write_buffer(&b.src, 0, bytemuck::cast_slice(&self.src));
         queue.write_buffer(&b.srcv, 0, bytemuck::cast_slice(&g.src_v));
-        queue.write_buffer(&b.srcc, 0, bytemuck::cast_slice(&g.src_c));
-        queue.write_buffer(&b.srcd, 0, bytemuck::cast_slice(&g.src_d));
-        queue.write_buffer(&b.srce, 0, bytemuck::cast_slice(&g.src_e));
         world.gas.sent();
         self.fresh = false;
     }
@@ -1348,6 +1384,7 @@ impl GasGpu {
         enc.copy_buffer_to_buffer(&b.gc2, 0, &b.gc, 0, (n * 16) as u64);
         enc.copy_buffer_to_buffer(&b.gd2, 0, &b.gd, 0, (n * 16) as u64);
         enc.copy_buffer_to_buffer(&b.ge2, 0, &b.ge, 0, (n * 16) as u64);
+        enc.copy_buffer_to_buffer(&b.gf2, 0, &b.gf, 0, (n * 16) as u64);
         {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             cp.set_bind_group(0, &b.group, &[]);
@@ -1368,6 +1405,7 @@ impl GasGpu {
         enc.copy_buffer_to_buffer(&b.gc, 0, &b.read, (n * 40) as u64, (n * 16) as u64);
         enc.copy_buffer_to_buffer(&b.gd, 0, &b.read, (n * 56) as u64, (n * 16) as u64);
         enc.copy_buffer_to_buffer(&b.ge, 0, &b.read, (n * 72) as u64, (n * 16) as u64);
+        enc.copy_buffer_to_buffer(&b.gf, 0, &b.read, (n * 88) as u64, (n * 16) as u64);
     }
 
     /// Ask for the read-back (wait for the device before `read`).
@@ -1391,6 +1429,7 @@ impl GasGpu {
                 g.c.copy_from_slice(bytemuck::cast_slice(&data[n * 40..n * 56]));
                 g.d.copy_from_slice(bytemuck::cast_slice(&data[n * 56..n * 72]));
                 g.e.copy_from_slice(bytemuck::cast_slice(&data[n * 72..n * 88]));
+                g.f.copy_from_slice(bytemuck::cast_slice(&data[n * 88..n * 104]));
             }
         }
         b.read.unmap();

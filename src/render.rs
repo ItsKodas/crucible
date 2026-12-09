@@ -568,7 +568,7 @@ void main() {
 "#;
 
 /// The materials drawn by `GENERIC_FRAG`: (material, look, blob size).
-const GENERIC: [(Material, f32, f32); 47] = [
+const GENERIC: [(Material, f32, f32); 59] = [
     (Material::String, 3.0, 1.8),
     (Material::Fabric, 2.0, 2.6),
     (Material::Rubber, 1.0, 3.0),
@@ -616,6 +616,18 @@ const GENERIC: [(Material, f32, f32); 47] = [
     (Material::Battery, 14.0, 3.0),
     (Material::Lamp, 15.0, 3.0),
     (Material::Laser, 16.0, 3.0),
+    (Material::Helium, 12.0, 4.5),
+    (Material::LiquidHelium, 13.0, 2.8),
+    (Material::SuperfluidHelium, 13.0, 2.8),
+    (Material::SolidHelium, 19.0, 3.0),
+    (Material::Acid, 13.0, 2.8),
+    (Material::Lye, 13.0, 2.8),
+    (Material::SaltWater, 13.0, 2.8),
+    (Material::Salt, 5.0, 2.6),
+    (Material::Sodium, 0.0, 3.0),
+    (Material::MoltenSodium, 6.0, 2.8),
+    (Material::Chlorine, 12.0, 4.5),
+    (Material::PressedIce, 19.0, 3.0),
 ];
 
 /// Gunpowder, TNT and the pumps. Sixth field: red = gunpowder, green = TNT, blue = pump or
@@ -802,19 +814,32 @@ void main() {
 /// Oxygen, hydrogen and carbon dioxide in the air (GPU engine; red, green, blue = how much of
 /// each). Oxygen and hydrogen are clear in life, so here only a faint tint shows where they
 /// are: oxygen pale blue, hydrogen a pale shimmer; carbon dioxide a low white haze (it is cold
-/// off dry ice, and fogs).
+/// off dry ice, and fogs). Helium (alpha): a faint pink shimmer.
 const AIR_TINT_FRAG: &str = r#"
 void main() {
     vec4 f = texture2D(Texture, uv);
-    if (f.r + f.g + f.b < 0.01) discard;
+    if (f.r + f.g + f.b + f.a < 0.01) discard;
     vec2 wp = world_pos();
     float puff = vnoise(wp * 0.14 + vec2(0.0, time * 0.2)) * 0.6 + vnoise(wp * 0.33 - vec2(time * 0.12, 0.0)) * 0.4;
     float ao = smoothstep(0.02, 0.8, f.r) * 0.22;
     float ah = smoothstep(0.02, 0.8, f.g) * 0.12 * (0.6 + 0.8 * puff);
     float ac = smoothstep(0.02, 0.7, f.b) * (0.25 + 0.3 * puff);
-    float a = max(max(ao, ah), ac);
-    vec3 col = (vec3(0.55, 0.75, 1.0) * ao + vec3(0.95, 0.92, 1.0) * ah + vec3(0.86, 0.88, 0.90) * ac) / max(ao + ah + ac, 0.001);
+    float ae = smoothstep(0.02, 0.8, f.a) * 0.12 * (0.6 + 0.8 * puff);
+    float a = max(max(ao, ah), max(ac, ae));
+    vec3 col = (vec3(0.55, 0.75, 1.0) * ao + vec3(0.95, 0.92, 1.0) * ah + vec3(0.86, 0.88, 0.90) * ac + vec3(1.0, 0.84, 0.92) * ae) / max(ao + ah + ac + ae, 0.001);
     gl_FragColor = vec4(col, a);
+}
+"#;
+
+/// Chlorine in the air (red = how much): a yellow-green haze, pooling low.
+const CHLORINE_FRAG: &str = r#"
+void main() {
+    float c = texture2D(Texture, uv).r;
+    float a = smoothstep(0.02, 0.7, c);
+    if (a <= 0.003) discard;
+    vec2 wp = world_pos();
+    float puff = vnoise(wp * 0.14 + vec2(time * 0.1, 0.0)) * 0.6 + vnoise(wp * 0.31 - vec2(0.0, time * 0.08)) * 0.4;
+    gl_FragColor = vec4(vec3(0.72, 0.85, 0.28) * (0.85 + 0.3 * puff), a * (0.35 + 0.3 * puff));
 }
 "#;
 
@@ -929,6 +954,7 @@ pub struct Renderer {
     plasma_mat: Shader,
     spark_mat: Shader,
     air_smoke_mat: Shader,
+    chlorine_mat: Shader,
     /// The GPU engine's air: steam and vapours (see `draw_gas`).
     gas_mat: Shader,
     air_tint_mat: Shader,
@@ -955,7 +981,7 @@ pub struct Renderer {
     /// The air field uploaded as a texture each frame (red flame, green smoke, blue heat).
     air_tex: Option<(Texture2D, Image)>,
     /// The GPU engine's air as two pictures: fire, smoke, heat, plasma; steam and vapours.
-    gas_tex: Option<(Texture2D, Image, Texture2D, Image, Texture2D, Image)>,
+    gas_tex: Option<(Texture2D, Image, Texture2D, Image, Texture2D, Image, Texture2D, Image)>,
     detail: Option<(RenderTarget, u32, u32)>,
     pub style: Style,
     /// The flow view's patches: across, down, each one's velocity (eased over frames), and
@@ -1181,6 +1207,7 @@ impl Renderer {
             spark_mat: material(ADD_FRAG, glow_blend, vec![], &[]),
             light_mat: material(&format!("{COMMON}{LIGHT_FRAG}"), glow_blend, uniforms(), &[]),
             air_smoke_mat: material(&format!("{COMMON}{AIR_SMOKE_FRAG}"), over, uniforms(), &[]),
+            chlorine_mat: material(&format!("{COMMON}{CHLORINE_FRAG}"), over, uniforms(), &[]),
             gas_mat: material(&format!("{COMMON}{GAS_FRAG}"), over, uniforms(), &[]),
             air_tint_mat: material(&format!("{COMMON}{AIR_TINT_FRAG}"), over, uniforms(), &[]),
             smoke_mat: material(&format!("{COMMON}{SMOKE_FRAG}"), over, uniforms(), &[]),
@@ -1622,7 +1649,7 @@ impl Renderer {
             return;
         }
         let (nx, ny) = (g.nx as u16, g.ny as u16);
-        let stale = !matches!(&self.gas_tex, Some((_, a, _, _, _, _)) if a.width == nx && a.height == ny);
+        let stale = !matches!(&self.gas_tex, Some((_, a, _, _, _, _, _, _)) if a.width == nx && a.height == ny);
         if stale {
             let make = || {
                 let img = Image::gen_image_color(nx, ny, Color::new(0.0, 0.0, 0.0, 0.0));
@@ -1633,14 +1660,17 @@ impl Renderer {
             let (ta, ia) = make();
             let (tb, ib) = make();
             let (tc, ic) = make();
-            self.gas_tex = Some((ta, ia, tb, ib, tc, ic));
+            let (td, id) = make();
+            self.gas_tex = Some((ta, ia, tb, ib, tc, ic, td, id));
         }
-        let (ta, ia, tb, ib, tc, ic) = self.gas_tex.as_mut().unwrap();
+        let (ta, ia, tb, ib, tc, ic, td, id) = self.gas_tex.as_mut().unwrap();
         let to_byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
         let ambient = world.params.ambient;
         for k in 0..g.len() {
             // (Not over the particles: what gas is in their cells is on its way out.)
             let (a, b, c, d, e) = if g.buried(k) { ([0.0; 4], [ambient, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]) } else { (g.a[k], g.b[k], g.c[k], g.d[k], g.e[k]) };
+            let chlorine = if g.buried(k) { 0.0 } else { g.f[k][0] };
+            id.bytes[k * 4..k * 4 + 4].copy_from_slice(&[to_byte(chlorine), 0, 0, 0]);
             // (Ceramic and metal vapours glow with the rock vapour; wax and oil vapour are a
             // pale haze, drawn with the steam.)
             let metal = c[3] + e.iter().sum::<f32>();
@@ -1650,13 +1680,14 @@ impl Renderer {
             let cloud = ((100.0 - b[0]) / 30.0).clamp(0.0, 1.0);
             ia.bytes[k * 4..k * 4 + 4].copy_from_slice(&[to_byte(a[2]), to_byte(a[1]), to_byte((b[0] - ambient) / 900.0), to_byte(a[3])]);
             ib.bytes[k * 4..k * 4 + 4].copy_from_slice(&[to_byte(a[0]), to_byte(b[1]), to_byte(b[2]), to_byte(cloud)]);
-            ic.bytes[k * 4..k * 4 + 4].copy_from_slice(&[to_byte(d[0]), to_byte(d[1]), to_byte(d[2]), 0]);
+            ic.bytes[k * 4..k * 4 + 4].copy_from_slice(&[to_byte(d[0]), to_byte(d[1]), to_byte(d[2]), to_byte(d[3])]);
         }
         ta.update(ia);
         tb.update(ib);
         tc.update(ic);
+        td.update(id);
         let dest = DrawTextureParams { dest_size: Some(vec2(g.nx as f32 * crate::gas::CELL * scale, g.ny as f32 * crate::gas::CELL * scale)), ..Default::default() };
-        for (m, tex) in [(&self.air_tint_mat, &*tc), (&self.gas_mat, &*tb), (&self.air_smoke_mat, &*ta), (&self.fire_mat, &*ta)] {
+        for (m, tex) in [(&self.air_tint_mat, &*tc), (&self.chlorine_mat, &*td), (&self.gas_mat, &*tb), (&self.air_smoke_mat, &*ta), (&self.fire_mat, &*ta)] {
             m.set_uniform("texel", vec2(1.0 / nx as f32, 1.0 / ny as f32));
             m.set_uniform("world", vec2(world.width, world.height));
             m.set_uniform("up", -1.0f32);

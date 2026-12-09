@@ -164,7 +164,20 @@ impl World {
             let m = before[i];
             let p = m.props();
             let id = self.ids.get(i).copied().unwrap_or(u32::MAX);
-            let next = if m != Material::Plasma && t >= crate::sim::PLASMA_AT && p.inv_mass > 0.0 {
+            // (Pressure moves boiling and condensing points: see pressure.rs.)
+            let atm = self.atm_at(i);
+            let normal = (atm - 1.0).abs() < 1e-3;
+            let boil = |ph: &crate::sim::Phase| if normal || !ph.to.is_gas() { ph.at } else { crate::pressure::boil_point(m, atm).unwrap_or(ph.at) };
+            let condense = |ph: &crate::sim::Phase| if normal || !m.is_gas() { ph.at } else { crate::pressure::condense_at(m, atm).unwrap_or(ph.at) };
+            // Squeezed hard enough, water freezes into pressure ice even warm; let go, that
+            // melts (see pressure.rs).
+            let next = if let Some(to) = crate::pressure::pressed_ice(m, t, atm) {
+                to
+            } else if let Some(to) = crate::pressure::pressed_helium(m, t, atm) {
+                to
+            } else if m == Material::SolidHelium {
+                continue;
+            } else if m != Material::Plasma && t >= crate::sim::PLASMA_AT && p.inv_mass > 0.0 {
                 // So hot it comes apart: plasma (remembering what it was).
                 self.plasma_of.insert(id, m);
                 Material::Plasma
@@ -174,13 +187,13 @@ impl World {
                 }
                 // Cooled enough to come together again: what it was (painted plasma: smoke).
                 self.plasma_of.remove(&id).unwrap_or(Material::Smoke)
-            } else if let Some(melt) = p.melt.filter(|ph| t > ph.at + p.latent && !(ph.to.is_gas() && self.burns_in_air(i, &before))) {
+            } else if let Some(melt) = p.melt.filter(|ph| t > boil(ph) + p.latent && !(ph.to.is_gas() && self.burns_in_air(i, &before))) {
                 // Any stored latent heat went into melting: it starts just above the point.
                 if p.latent > 0.0 {
-                    self.temp[i] = melt.at + 0.5;
+                    self.temp[i] = boil(&melt) + 0.5;
                 }
                 melt.to
-            } else if let Some(freeze) = p.freeze.filter(|ph| t < ph.at) {
+            } else if let Some(freeze) = p.freeze.filter(|ph| t < condense(ph)) {
                 if p.seeded && t >= freeze.at - SEED_FREE_COLD {
                     let x = self.pos[i];
                     let at_box = sp.edges == crate::sim::Edges::Walls && (x.x < lo || x.y < lo || x.x > hi.0 || x.y > hi.1);
@@ -194,8 +207,20 @@ impl World {
                     }
                 }
                 freeze.to
+            } else if let Some(to) = self.flash_boil(i, m, atm, &before) {
+                to
             } else {
                 continue;
+            };
+            // Salt water boiled off leaves its salt behind (its steam into the air).
+            let next = if m == Material::SaltWater && next.is_gas() {
+                if crate::gpu::active() {
+                    let t = self.temp[i];
+                    self.gas.emit(self.pos[i], Material::Steam, 1.0, t);
+                }
+                Material::Salt
+            } else {
+                next
             };
             // (On the GPU engine, only into what it does so far.)
             if !crate::gpu::usable(next) {
@@ -241,6 +266,37 @@ impl World {
     }
 }
 impl World {
+    /// Boiling in thin air: a liquid above its (lowered) boiling point that hasn't the heat
+    /// stored to boil on its own (`latent`) gives a share of what it has over the point to its
+    /// patch of the world (`FLASH_PATCH` units square); once a patch has banked a whole bit's
+    /// worth, the bit giving it boils off. So a warm pool in a vacuum boils a little at a time
+    /// and chills as it does, down to its boiling point there. (Only below one atmosphere: at
+    /// normal pressure nothing changes.)
+    fn flash_boil(&mut self, i: usize, m: Material, atm: f32, _before: &[Material]) -> Option<Material> {
+        let p = m.props();
+        let ph = p.melt.filter(|ph| ph.to.is_gas())?;
+        if atm >= 1.0 - 1e-3 || p.latent <= 0.0 {
+            return None;
+        }
+        let b = crate::pressure::boil_point(m, atm)?;
+        let excess = self.temp[i] - b;
+        if excess <= 0.0 {
+            return None;
+        }
+        let take = excess * crate::pressure::FLASH_SHARE;
+        self.temp[i] -= take;
+        let at = self.pos[i] / crate::pressure::FLASH_PATCH;
+        let patch = (at.y.max(0.0) as u32) << 16 | at.x.max(0.0) as u32;
+        let bank = self.flash_bank.entry((m as u8, patch)).or_insert(0.0);
+        *bank += take;
+        if *bank < p.latent {
+            return None;
+        }
+        *bank -= p.latent;
+        self.temp[i] = b + 0.5;
+        Some(ph.to)
+    }
+
     /// A flammable particle past its lighting point and out in the air: it burns (see `burn`)
     /// rather than boils, as oil lights well before it boils.
     fn burns_in_air(&self, i: usize, mat: &[Material]) -> bool {
@@ -600,64 +656,120 @@ fn skyward_at(sp: crate::sim::Space, p: Vec2) -> Vec2 {
     if up == Vec2::ZERO { Vec2::new(0.0, -1.0) } else { up }
 }
 
-/// Iron in water rusts through in about this many seconds.
-const RUST_SECONDS: f32 = 30.0;
-/// Chance per second that touching molten metals (or molten iron and carbon) mix.
-const ALLOY_RATE: f32 = 12.0;
-/// Alloys: (one, the other, what they make) when the first touches the second.
-const ALLOYS: [(Material, Material, Material); 4] = [
-    // Steel: carbon (coal, coal dust, or ash) dissolved in molten iron.
-    (Material::MoltenIron, Material::Coal, Material::MoltenSteel),
-    (Material::MoltenIron, Material::CoalDust, Material::MoltenSteel),
-    (Material::MoltenIron, Material::Ash, Material::MoltenSteel),
-    (Material::MoltenCopper, Material::MoltenTin, Material::MoltenBronze),
-];
-
 impl World {
-    /// Slow chemistry, once a frame: iron rusts where it touches water, and molten metals that
-    /// touch mix into alloys (both particles become the alloy, at the hotter one's heat).
+    /// Chemistry, once a frame (see chem.rs): each particle that starts a reaction, with what
+    /// it needs beside it, tries the first such reaction on the list.
     pub(crate) fn react(&mut self, dt: f32) {
+        use crate::chem::{Out, With, REACTIONS};
         let n = self.len();
         if n == 0 || self.neighbor_count.len() != n || self.progress.len() != n {
             return;
         }
-        if !self.mat.iter().any(|&m| m == Material::Iron || ALLOYS.iter().any(|a| a.0 == m)) {
+        if !self.mat.iter().any(|&m| crate::chem::reacts(m)) {
             return;
         }
         let sp = self.space();
         let touch2 = (1.3 * DIAMETER).powi(2);
-        let mut rusted = false;
+        let gpu = crate::gpu::active();
+        // (Each particle reacts at most once a frame; used-up ones go at the end.)
+        let mut done = vec![false; n];
+        let mut gone = vec![false; n];
+        let mut changed = false;
         for i in 0..n {
             let m = self.mat[i];
+            if done[i] || !crate::chem::reacts(m) {
+                continue;
+            }
             let list: Vec<usize> = self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize]
                 .iter()
                 .map(|&j| j as usize)
-                .filter(|&j| j < n && sp.d(self.pos[j] - self.pos[i]).length_squared() < touch2)
+                .filter(|&j| j < n && !done[j] && sp.d(self.pos[j] - self.pos[i]).length_squared() < touch2)
                 .collect();
-            if m == Material::Iron {
-                if list.iter().any(|&j| self.mat[j] == Material::Water) {
-                    self.progress[i] += dt / RUST_SECONDS;
-                    if self.progress[i] >= 1.0 {
-                        self.mat[i] = Material::Rust;
-                        self.progress[i] = 0.0;
-                        rusted = true;
-                    }
+            let air = self.gas.cell(self.pos[i]);
+            // The first reaction this particle starts that has what it needs here.
+            let found = REACTIONS.iter().filter(|r| r.a == m && self.temp[i] >= r.min_temp).find_map(|r| match r.b {
+                With::Touch(b) => list.iter().find(|&&j| self.mat[j] == b).map(|&j| (r, Some(j))),
+                With::Air(g) => {
+                    let have = air.and_then(|k| crate::gas::richest_near(&self.gas, g, k)).map_or(0.0, |c| c.1);
+                    (gpu && have > 0.05).then_some((r, None))
                 }
+            });
+            let Some((r, j)) = found else { continue };
+            if r.steady {
+                self.progress[i] += r.rate * dt;
+                if self.progress[i] < 1.0 {
+                    continue;
+                }
+            } else if self.rand() >= r.rate * dt {
                 continue;
             }
-            let Some((j, alloy)) = ALLOYS.iter().filter(|a| a.0 == m).find_map(|&(_, other, alloy)| list.iter().find(|&&j| self.mat[j] == other).map(|&j| (j, alloy))) else { continue };
-            {
-                if self.rand() < ALLOY_RATE * dt {
-                    let t = self.temp[i].max(self.temp[j]);
-                    for k in [i, j] {
-                        self.mat[k] = alloy;
-                        self.temp[k] = t;
-                        self.still[k] = 0;
+            // It goes. What it makes (and what is spent a little at a time) warms to the hotter
+            // one's heat plus the reaction's; a side left as it was (lye that sodium reacts
+            // through) doesn't, or it would warm again with every bit.
+            // (A partner left as it was, lye that sodium reacts through, lends no heat: else each
+            // layer of a lump came out hotter than the last.)
+            let t = match j {
+                Some(j) if r.b_to != Out::Same => self.temp[i].max(self.temp[j]),
+                _ => self.temp[i],
+            } + r.heat;
+            let spent = if r.steady || r.uses <= 1 {
+                true
+            } else {
+                self.progress[i] += 1.0;
+                self.progress[i] >= r.uses as f32
+            };
+            let mut apply = |w: &mut World, k: usize, out: Out, takes: bool, own: bool| {
+                done[k] = true;
+                if out != Out::Same || own {
+                    w.temp[k] = t;
+                }
+                match out {
+                    Out::Same => {}
+                    _ if !takes => {}
+                    Out::Gone => gone[k] = true,
+                    Out::Into(to) => {
+                        w.mat[k] = to;
+                        w.progress[k] = 0.0;
+                        w.still[k] = 0;
+                        changed = true;
+                    }
+                }
+            };
+            apply(self, i, r.a_to, spent, r.uses > 1);
+            if let Some(j) = j {
+                apply(self, j, r.b_to, true, false);
+            }
+            if r.kick > 0.0 {
+                let up = sp.up_at(self.pos[i]);
+                let side = Vec2::new(-up.y, up.x) * (self.rand() * 2.0 - 1.0);
+                self.vel[i] += (up + side).normalize_or_zero() * r.kick;
+                self.still[i] = 0;
+            }
+            // What it gives off, into the air (GPU engine).
+            let at = j.map_or(self.pos[i], |j| (self.pos[i] + self.pos[j]) * 0.5);
+            if gpu {
+                if let Some((g, amount)) = r.gas {
+                    self.gas.emit(at, g, amount, t);
+                }
+                if let (With::Air(g), Some(k)) = (r.b, air) {
+                    if let Some((k, _)) = crate::gas::richest_near(&self.gas, g, k) {
+                        crate::gas::take(&mut self.gas, g, k, crate::chem::CHLORINE_TAKEN);
+                    }
+                }
+                if r.flash > 0.0 || r.puff > 0.0 {
+                    self.gas.deposit(at, 2, 0.0, r.flash);
+                    if r.puff > 0.0 {
+                        self.gas.blast(at, 3.0, r.puff);
                     }
                 }
             }
         }
-        if rusted {
+        if gone.iter().any(|&g| g) {
+            let keep: Vec<bool> = gone.iter().map(|&g| !g).collect();
+            self.retain_particles(&keep);
+            changed = true;
+        }
+        if changed {
             self.drop_stale_bonds();
         }
     }

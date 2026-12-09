@@ -426,7 +426,7 @@ const PANEL_W: f32 = 236.0;
 const MAX_RESULTS: usize = 8;
 /// Settings pop-up width and height, and the scenes pop-up's grid.
 const SETTINGS_W: f32 = 300.0;
-const SETTINGS_H: f32 = 574.0;
+const SETTINGS_H: f32 = 628.0;
 const SCENE_W: f32 = 96.0;
 
 /// Where the top bar's controls sit (shared by drawing and by hit-testing).
@@ -1338,6 +1338,15 @@ fn settings(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, params: &mut Params, a
             }
         } else {
             ui.button_if(r, label, false);
+        }
+    }
+    y += row + 10.0;
+    // Walls: airtight, or leaking (a sealed box's pressure slowly evens out with the room's).
+    ui.heading(x, y + 12.0, "WALLS  (Leaky: air seeps through)");
+    y += 18.0;
+    for (k, label) in ["Airtight", "Walls leak air"].into_iter().enumerate() {
+        if ui.button(Rect::new(x + k as f32 * (half + gap), y, half, row), label, params.leaky == (k == 1)) {
+            params.leaky = k == 1;
         }
     }
     y += row + 12.0;

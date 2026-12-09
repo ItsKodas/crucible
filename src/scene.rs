@@ -550,6 +550,27 @@ pub fn color(m: Material, tint: f32, speed: f32, temp: f32) -> [f32; 3] {
             let k = 0.9 + 0.2 * tint;
             [0.63 * k, 0.6 * k, 0.55 * k]
         }
+        // Helium: a faint pinkish haze; its liquids a pale clear blue, the superfluid a touch
+        // brighter; the solid frost-white.
+        Material::Helium => [0.96, 0.86, 0.90],
+        Material::LiquidHelium => [0.80, 0.88, 0.98],
+        Material::SuperfluidHelium => [0.74, 0.90, 1.0],
+        Material::SolidHelium => [0.93, 0.96, 1.0],
+        // Acid: a sickly clear yellow-green. Lye: clear pale blue. Salt water: like water.
+        Material::Acid => [0.70, 0.86, 0.30],
+        Material::Lye => [0.72, 0.84, 0.95],
+        Material::SaltWater => [0.22, 0.48, 0.80],
+        // Salt: white crystals. Sodium: dull silver; molten, brighter.
+        Material::Salt => {
+            let k = 0.92 + 0.1 * tint;
+            [0.95 * k, 0.95 * k, 0.94 * k]
+        }
+        Material::Sodium => [0.74, 0.74, 0.70],
+        Material::MoltenSodium => [0.84, 0.84, 0.80],
+        // Chlorine: yellow-green gas.
+        Material::Chlorine => [0.68, 0.82, 0.30],
+        // Pressure ice: like ice, a shade bluer.
+        Material::PressedIce => [0.72, 0.84, 0.95],
     }
 }
 

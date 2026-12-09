@@ -69,6 +69,8 @@ pub fn gpu_check(args: &[String]) {
     use crate::sim::Material::*;
     use glam::Vec2;
     let (ww, wh) = (w.width, w.height);
+    // (LEAKY=1: walls leak air.)
+    w.params.leaky = std::env::var("LEAKY").is_ok();
     // (The bridge check: where the dropped ball starts in the particles.)
     let mut ball_from = usize::MAX;
     match what {
@@ -551,6 +553,96 @@ pub fn gpu_check(args: &[String]) {
                 w.fill_rect(Vec2::new(0.0, wh - 2.0), Vec2::new(4.0, wh), Wall);
             }
         }
+        // Boiling in thin air: a sealed wall room of 20 C water with a vacuum block pumping
+        // its air out. The water should boil as the room empties, and chill as it does.
+        "vacuumboil" => {
+            let (x0, x1) = (140.0, 180.0);
+            w.fill_rect(Vec2::new(x0, wh - 50.0), Vec2::new(x1, wh - 46.0), Wall);
+            w.fill_rect(Vec2::new(x0, wh - 4.0), Vec2::new(x1, wh), Wall);
+            w.fill_rect(Vec2::new(x0, wh - 46.0), Vec2::new(x0 + 4.0, wh - 4.0), Wall);
+            w.fill_rect(Vec2::new(x1 - 4.0, wh - 46.0), Vec2::new(x1, wh - 4.0), Wall);
+            w.fill_rect(Vec2::new(x0 + 4.0, wh - 12.0), Vec2::new(x1 - 4.0, wh - 4.0), Water);
+            w.fill_rect(Vec2::new(158.0, wh - 40.0), Vec2::new(162.0, wh - 36.0), Vacuum);
+            if let Some(t) = std::env::var("WATER_T").ok().and_then(|v| v.parse::<f32>().ok()) {
+                for i in 0..w.len() {
+                    if w.mat[i] == Water {
+                        w.temp[i] = t;
+                    }
+                }
+            }
+        }
+        // Heat from contacts. `restpile`: a sand pile, a stone block and a steel block at
+        // rest (nothing should warm). `scrape`: a steel block dragged across a steel plate
+        // under a heavy one (its face should warm). `piston`: water in a steel cup under a
+        // heavy steel block (squeezed hard enough, some should freeze).
+        "restpile" => {
+            w.fill_rect(Vec2::new(40.0, wh - 30.0), Vec2::new(100.0, wh), Sand);
+            w.fill_rect(Vec2::new(130.0, wh - 20.0), Vec2::new(160.0, wh), Stone);
+            w.fill_rect(Vec2::new(190.0, wh - 20.0), Vec2::new(230.0, wh), Steel);
+            w.fill_rect(Vec2::new(250.0, wh - 40.0), Vec2::new(300.0, wh), Water);
+            // (And a steel block sunk to the bottom of the pool: it mustn't squeeze it to ice.)
+            w.fill_rect(Vec2::new(265.0, wh - 60.0), Vec2::new(285.0, wh - 45.0), Steel);
+        }
+        "scrape" => {
+            w.fill_rect(Vec2::new(40.0, wh - 8.0), Vec2::new(280.0, wh), Steel);
+            w.fill_rect(Vec2::new(60.0, wh - 16.0), Vec2::new(90.0, wh - 8.5), Steel);
+            w.fill_rect(Vec2::new(62.0, wh - 46.0), Vec2::new(88.0, wh - 17.0), Steel);
+        }
+        "piston" => {
+            w.fill_rect(Vec2::new(130.0, wh - 4.0), Vec2::new(190.0, wh), Steel);
+            w.fill_rect(Vec2::new(130.0, wh - 40.0), Vec2::new(134.0, wh - 4.0), Steel);
+            w.fill_rect(Vec2::new(186.0, wh - 40.0), Vec2::new(190.0, wh - 4.0), Steel);
+            w.fill_rect(Vec2::new(134.0, wh - 14.0), Vec2::new(186.0, wh - 4.0), Water);
+            w.fill_rect(Vec2::new(134.5, wh - 80.0), Vec2::new(185.5, wh - 15.0), Steel);
+        }
+        "sodiumpool" => {
+            // A lump of sodium dropped into a pool: it should skitter, fizz and bang once.
+            w.fill_rect(Vec2::new(ww * 0.25, wh - 25.0), Vec2::new(ww * 0.75, wh), Water);
+            w.fill_rect(Vec2::new(ww * 0.5 - 3.0, wh - 60.0), Vec2::new(ww * 0.5 + 3.0, wh - 55.0), Sodium);
+        }
+        "acidplate" => {
+            // Acid poured on a steel plate in a glass dish: a hole through the plate, the glass
+            // untouched, hydrogen off.
+            w.fill_rect(Vec2::new(120.0, wh - 4.0), Vec2::new(200.0, wh), Glass);
+            w.fill_rect(Vec2::new(120.0, wh - 30.0), Vec2::new(124.0, wh - 4.0), Glass);
+            w.fill_rect(Vec2::new(196.0, wh - 30.0), Vec2::new(200.0, wh - 4.0), Glass);
+            w.fill_rect(Vec2::new(124.5, wh - 7.0), Vec2::new(195.5, wh - 4.5), Steel);
+            w.fill_rect(Vec2::new(150.0, wh - 20.0), Vec2::new(170.0, wh - 8.0), Acid);
+        }
+        "acidstone" => {
+            // Acid on a stone slab: it should fizz and wear it, slowly.
+            w.fill_rect(Vec2::new(120.0, wh - 8.0), Vec2::new(200.0, wh), Stone);
+            w.fill_rect(Vec2::new(150.0, wh - 18.0), Vec2::new(170.0, wh - 9.0), Acid);
+        }
+        "lyeacid" => {
+            // Acid poured into lye: salt water.
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 12.0), Vec2::new(ww * 0.7, wh), Lye);
+            w.fill_rect(Vec2::new(ww * 0.45, wh - 40.0), Vec2::new(ww * 0.55, wh - 30.0), Acid);
+        }
+        "saltwater" => {
+            // Salt into water: it dissolves.
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 20.0), Vec2::new(ww * 0.7, wh), Water);
+            w.fill_rect(Vec2::new(ww * 0.47, wh - 40.0), Vec2::new(ww * 0.53, wh - 32.0), Salt);
+        }
+        "brine" => {
+            // A battery in salt water: chlorine and hydrogen off, lye left.
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 20.0), Vec2::new(ww * 0.7, wh), if std::env::var("PLAIN").is_ok() { Water } else { SaltWater });
+            w.fill_rect(Vec2::new(ww * 0.5 - 2.0, wh - 30.0), Vec2::new(ww * 0.5 + 2.0, wh - 8.0), Battery);
+        }
+        "sodiumchlorine" => {
+            // A lump of sodium in a pool of chlorine: it burns into salt.
+            w.fill_rect(Vec2::new(ww * 0.5 - 4.0, wh - 6.0), Vec2::new(ww * 0.5 + 4.0, wh), Sodium);
+            w.fill_rect(Vec2::new(ww * 0.4, wh - 20.0), Vec2::new(ww * 0.6, wh - 7.0), Chlorine);
+        }
+        "heliumcup" => {
+            // A glass cup of superfluid helium in a 20 C room: its film should creep up the
+            // walls, over the rim and down the outside.
+            let cup = if std::env::var("CUP").as_deref() == Ok("wall") { Wall } else { Glass };
+            w.fill_rect(Vec2::new(130.0, wh - 4.0), Vec2::new(190.0, wh), cup);
+            w.fill_rect(Vec2::new(130.0, wh - 44.0), Vec2::new(134.0, wh - 4.0), cup);
+            w.fill_rect(Vec2::new(186.0, wh - 44.0), Vec2::new(190.0, wh - 4.0), cup);
+            w.fill_rect(Vec2::new(134.0, wh - 24.0), Vec2::new(186.0, wh - 4.0), SuperfluidHelium);
+        }
         "pump" => {
             // A pump in a sealed wall room, and a vacuum in another: the air in one should
             // build up, in the other thin out.
@@ -665,6 +757,58 @@ pub fn gpu_check(args: &[String]) {
             let low = w.pos.iter().map(|p| p.y).fold(f32::MAX, f32::min);
             println!("    frame {f}: {} particles ({out} outside), {} steel, steel spread {spread:.1}, highest y {low:.0}", w.len(), steel.len());
         }
+        if what == "vacuumboil" && f % 30 == 0 {
+            let k = w.gas.cell(Vec2::new(150.0, wh - 25.0)).unwrap();
+            let water: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == Water).collect();
+            let t = water.iter().map(|&i| crate::thermal::felt(Water, w.temp[i])).sum::<f32>() / water.len().max(1) as f32;
+            let steam: f32 = w.gas.a.iter().map(|a| a[0]).sum();
+            let room: Vec<f32> = (0..w.gas.len()).filter(|&k| { let c = w.gas.centre(k); c.x > 144.0 && c.x < 176.0 && c.y > wh - 46.0 && c.y < wh - 12.0 && w.gas.solid[k][0] < 0.5 }).map(|k| w.gas.b[k][3]).collect();
+            let (lo, hi) = room.iter().fold((f32::MAX, f32::MIN), |(a, b), &p| (a.min(p), b.max(p)));
+            println!("    raw room pressure {lo:.0} .. {hi:.0} over {} open cells", room.len());
+            if f == 300 {
+                for y in ((wh as usize - 48)..(wh as usize - 2)).step_by(3) {
+                    let row: std::string::String = (138..182).step_by(2).map(|x| { let k = y * w.gas.nx + x; if w.gas.solid[k][0] > 0.5 { "#".to_string() } else { format!("{}", ((w.gas.b[k][3] + 90000.0) / 3000.0).round().min(9.0) as i32) } }).collect();
+                    println!("      {row}");
+                }
+            }
+            if let Some(&i) = water.first() { let k = w.gas.cell(w.pos[i]).unwrap(); println!("    water bit at {:?}: atm {:.3}, felt {:.0}, solid {}, temp {:.1}, boils at {:?}", w.pos[i], w.atm_at(i), w.gas.felt[k], w.gas.solid[k][0], w.temp[i], crate::pressure::boil_point(Water, w.atm_at(i))); }
+            println!("    banked {:?}", w.flash_bank.values().map(|v| v.round()).collect::<Vec<_>>());
+            println!("    frame {f}: room {:.3} atm, water {} at {t:.1} C, steam in the air {steam:.0}, ice {}", crate::gas::felt_atmospheres(w.gas.felt[k]), water.len(), w.count(Ice));
+        }
+        if matches!(what, "restpile" | "scrape" | "piston") {
+            // (Scrape: the slider, the middle block, held moving right at 80 a second.)
+            if what == "scrape" && f >= 30 {
+                for i in 0..w.len() {
+                    if w.mat[i] == Steel && w.pos[i].y > wh - 17.0 && w.pos[i].y < wh - 8.0 {
+                        w.vel[i].x = 80.0;
+                    }
+                }
+            }
+            if f % 30 == 0 {
+                let ambient = w.params.ambient;
+                let mut by: Vec<(crate::sim::Material, f32, f32, f32, f32, f32)> = Vec::new();
+                for m in [Sand, Stone, Steel, Water, Ice] {
+                    let set: Vec<usize> = (0..w.len().min(w.contact.len())).filter(|&i| w.mat[i] == m).collect();
+                    if set.is_empty() {
+                        continue;
+                    }
+                    let mx = |f: &dyn Fn(usize) -> f32| set.iter().map(|&i| f(i)).fold(0.0f32, f32::max);
+                    by.push((m, mx(&|i| w.contact[i][0]), mx(&|i| w.contact[i][1]), mx(&|i| w.contact[i][2]), mx(&|i| w.crush[i]), mx(&|i| w.temp[i] - ambient)));
+                }
+                for (m, slid, pressed, squashed, crush, warm) in by {
+                    println!("    frame {f} {:6}: slid {slid:9.3}  pressed {pressed:8.2}  squashed {squashed:9.3}  crush {crush:7.2}  warmest +{warm:.2} C", m.name());
+                }
+                if what == "piston" {
+                    let mut c: Vec<f32> = (0..w.len().min(w.crush.len())).filter(|&i| w.mat[i] == Water).map(|i| w.crush[i]).collect();
+                    c.sort_by(f32::total_cmp);
+                    let q = |p: f32| c.get(((c.len() as f32 - 1.0) * p) as usize).copied().unwrap_or(0.0);
+                    println!("    water load: median {:.2}, 75% {:.2}, 90% {:.2}", q(0.5), q(0.75), q(0.9));
+                    let ice: Vec<f32> = (0..w.len()).filter(|&i| w.mat[i] == PressedIce).map(|i| w.temp[i]).collect();
+                    let steel = (0..w.len()).filter(|&i| w.mat[i] == Steel).map(|i| w.temp[i]).sum::<f32>() / w.count(Steel).max(1) as f32;
+                    println!("    frame {f}: water {} ice {} pressure ice {} (mean {:.1} C), steel mean {steel:.1} C", w.count(Water), w.count(Ice), ice.len(), ice.iter().sum::<f32>() / ice.len().max(1) as f32);
+                }
+            }
+        }
         if what == "airtools" && (f == 30 || f == 60) {
             use crate::brush::Area;
             let steam = |w: &World, x0: f32, x1: f32| -> f32 { (0..w.gas.len()).filter(|&k| { let x = (k % w.gas.nx) as f32 + 0.5; x >= x0 && x < x1 }).map(|k| w.gas.a[k][0]).sum() };
@@ -676,6 +820,78 @@ pub fn gpu_check(args: &[String]) {
                 w.gas.temper_in(&rect(2.0 * ww / 3.0, ww), -40.0, 0.0, true);
                 w.gas.push_in(&Area::circle(Vec2::new(ww * 0.5, wh - 40.0), 8.0), Vec2::new(0.0, -150.0));
             }
+        }
+        // (LIFT=1: the piston's weight is taken off at frame 150: the pressure ice should melt.)
+        if what == "piston" && f == 150 && std::env::var("LIFT").is_ok() {
+            w.erase_in(&crate::brush::Area::Rect { a: Vec2::new(134.0, wh - 80.0), b: Vec2::new(186.0, wh - 15.5) });
+        }
+        // (PUMP_OFF=1: the pumps stop at frame 150, made plain wall: do the rooms hold?)
+        if what == "pump" && f == 150 && std::env::var("PUMP_OFF").is_ok() {
+            for i in 0..w.len() {
+                if matches!(w.mat[i], Pump | Vacuum) {
+                    w.mat[i] = Wall;
+                }
+            }
+        }
+        if what == "sodiumpool" {
+            // (Every frame's peak pressure: one bang should stand out.)
+            let peak = (0..w.gas.len()).map(|k| w.gas.b[k][3]).fold(0.0f32, f32::max);
+            if peak > 3000.0 {
+                println!("    frame {f}: peak pressure {peak:.0}");
+            }
+        }
+        if matches!(what, "sodiumpool" | "acidplate" | "acidstone" | "lyeacid" | "saltwater" | "brine" | "sodiumchlorine") && (f % 30 == 0 || f == 10) {
+            let names: Vec<std::string::String> = [Acid, Sodium, MoltenSodium, Lye, Salt, SaltWater, Water, Steel, Stone, Gravel, Glass, Steam]
+                .iter()
+                .filter(|&&m| w.count(m) > 0)
+                .map(|&m| format!("{} {}", m.name(), w.count(m)))
+                .collect();
+            let sum = |f: &dyn Fn(usize) -> f32| (0..w.gas.len()).map(f).sum::<f32>();
+            let (h2, co2, cl, fire) = (sum(&|k| w.gas.d[k][1]), sum(&|k| w.gas.d[k][2]), sum(&|k| w.gas.f[k][0]), sum(&|k| w.gas.a[k][2]));
+            let peak = (0..w.gas.len()).map(|k| w.gas.b[k][3]).fold(0.0f32, f32::max);
+            let hot = w.temp.iter().copied().fold(f32::MIN, f32::max);
+            let hot_what = (0..w.len()).max_by(|&a, &b| w.temp[a].total_cmp(&w.temp[b])).map_or("", |i| w.mat[i].name());
+            // (The plate: columns of the dish with no steel left in them: a hole.)
+            let holes = if what == "acidplate" {
+                (125..196).filter(|&x| !(0..w.len()).any(|i| w.mat[i] == Steel && (w.pos[i].x - x as f32 - 0.5).abs() < 0.75)).count()
+            } else {
+                0
+            };
+            if what == "sodiumpool" && std::env::var("WHERE").is_ok() {
+                let at: Vec<std::string::String> = (0..w.len()).filter(|&i| w.mat[i] == Sodium).map(|i| format!("({:.0},{:.0})", w.pos[i].x, w.pos[i].y)).collect();
+                println!("    sodium at {} (pool x {:.0}..{:.0}, surface ~{:.0})", at.join(" "), ww * 0.25, ww * 0.75, wh - 25.0);
+            }
+            println!("    frame {f}: {} | air H2 {h2:.1} CO2 {co2:.1} Cl {cl:.1} fire {fire:.2} peak {peak:.0} | hottest {hot:.0} C ({hot_what}){}", names.join(", "), if what == "acidplate" { format!(" | plate holes {holes}") } else { std::string::String::new() });
+        }
+        if what == "heliumcup" && f % 60 == 0 {
+            let rim = wh - 44.0;
+            let (mut inside, mut outside, mut high, mut nan) = (0, 0, 0, 0);
+            for i in 0..w.len() {
+                if !matches!(w.mat[i], LiquidHelium | SuperfluidHelium | SolidHelium) {
+                    continue;
+                }
+                let p = w.pos[i];
+                if !p.is_finite() || !w.temp[i].is_finite() {
+                    nan += 1;
+                } else if p.y < rim - 20.0 {
+                    high += 1;
+                } else if p.x > 132.0 && p.x < 188.0 && p.y > rim {
+                    inside += 1;
+                } else {
+                    outside += 1;
+                }
+            }
+            let he: Vec<f32> = (0..w.len()).filter(|&i| w.mat[i] == SuperfluidHelium).map(|i| w.temp[i]).collect();
+            let cold = he.iter().sum::<f32>() / he.len().max(1) as f32;
+            let glass: Vec<f32> = (0..w.len()).filter(|&i| w.mat[i] == Glass).map(|i| w.temp[i]).collect();
+            let fly = (0..w.len()).filter(|&i| w.mat[i] == SuperfluidHelium).map(|i| w.vel[i].length()).fold(0.0f32, f32::max);
+            let top = (0..w.len()).filter(|&i| w.mat[i] == SuperfluidHelium).map(|i| w.pos[i].y).fold(f32::MAX, f32::min);
+            let wallside: Vec<usize> = (0..w.len()).filter(|&i| w.mat[i] == SuperfluidHelium && (w.pos[i].x < 136.0 || w.pos[i].x > 184.0)).collect();
+            let vy = wallside.iter().map(|&i| w.vel[i].y).sum::<f32>() / wallside.len().max(1) as f32;
+            println!("    highest helium y {top:.1} (rim {:.1}, pool top {:.1}); {} by the walls, mean vy {vy:.1}", wh - 44.0, wh - 24.0, wallside.len());
+            println!("    glass mean {:.1} C coldest {:.1}; fastest superfluid {fly:.0}", glass.iter().sum::<f32>() / glass.len().max(1) as f32, glass.iter().copied().fold(f32::MAX, f32::min));
+            let gas: f32 = (0..w.gas.len()).map(|k| w.gas.d[k][3]).sum();
+            println!("    frame {f}: helium in cup {inside}, out below rim {outside}, above rim+20 {high}, nan {nan} | superfluid {} liquid {} | mean superfluid {cold:.2} | helium gas {gas:.1}", w.count(SuperfluidHelium), w.count(LiquidHelium));
         }
         if f == 90 && what == "rope" && std::env::var("ROPE_FIRE").is_ok() {
             // Set the rope's middle alight.

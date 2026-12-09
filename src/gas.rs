@@ -15,9 +15,9 @@ use glam::Vec2;
 /// A cell's width, in world units (a particle's).
 pub const CELL: f32 = 1.0;
 
-/// The gases the air carries: the material, and where its amount is (field `a` to `e`: 0 to 4;
+/// The gases the air carries: the material, and where its amount is (field `a` to `f`: 0 to 5;
 /// and which of its four).
-pub const GASES: [(Material, usize, usize); 17] = [
+pub const GASES: [(Material, usize, usize); 19] = [
     (Material::Steam, 0, 0),
     (Material::Smoke, 0, 1),
     (Material::Fire, 0, 2),
@@ -35,16 +35,18 @@ pub const GASES: [(Material, usize, usize); 17] = [
     (Material::SteelVapour, 4, 1),
     (Material::CopperVapour, 4, 2),
     (Material::TinVapour, 4, 3),
+    (Material::Helium, 3, 3),
+    (Material::Chlorine, 5, 0),
 ];
 
 /// The gases that condense back (into `GASES`): their totals are kept true (see `Gas::fix`),
 /// in this order (steam; rock, glass; ceramic, wax, oil vapour; oxygen, hydrogen, carbon
-/// dioxide; bronze, iron, steel, copper, tin vapour).
-const CONDENSING: [usize; NC] = [0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-const NC: usize = 14;
+/// dioxide; bronze, iron, steel, copper, tin vapour; helium).
+const CONDENSING: [usize; NC] = [0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+const NC: usize = 15;
 
 /// Every gas amount slot: (field, which of its four).
-const SLOTS: [(usize, usize); 17] = [(0, 0), (0, 1), (0, 2), (0, 3), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2), (3, 0), (3, 1), (3, 2), (2, 3), (4, 0), (4, 1), (4, 2), (4, 3)];
+const SLOTS: [(usize, usize); 19] = [(0, 0), (0, 1), (0, 2), (0, 3), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2), (3, 0), (3, 1), (3, 2), (2, 3), (4, 0), (4, 1), (4, 2), (4, 3), (3, 3), (5, 0)];
 
 // --- Knobs (the GPU's in gpu.rs pass these on to gas.wgsl) ---
 
@@ -94,6 +96,16 @@ pub const QUENCH_HEAT: f32 = 0.5;
 pub const OXYGEN_LIFT: f32 = -1.0;
 pub const HYDROGEN_LIFT: f32 = 12.0;
 pub const CO2_LIFT: f32 = -8.0;
+/// Helium: a seventh of air's weight, so nearly hydrogen's lift.
+pub const HELIUM_LIFT: f32 = 10.0;
+/// Chlorine: two and a half times air's weight, so it sinks and pools.
+pub const CHLORINE_LIFT: f32 = -10.0;
+/// With walls that leak air (Params::leaky): the share of a cell's pressure (above or below the
+/// room's) that seeps out a second through each solid side it has. Env var WALL_LEAK overrides.
+pub const WALL_LEAK: f32 = 4.0;
+/// How much of the air's warmth cold liquid helium takes (a share of `AIR_HEAT`): lower, a
+/// cup of it lasts longer in a warm room.
+pub const HELIUM_AIR_HEAT: f32 = 0.1;
 /// Metal vapours' (iron, steel, copper, tin; bronze shares ceramic's field and has no lift):
 /// heavy, they sink.
 pub const METAL_VAPOUR_LIFT: f32 = -6.0;
@@ -132,6 +144,12 @@ pub const FELT_TIME: f32 = 0.1;
 pub fn atmospheres(p: f32) -> f32 {
     (1.0 + p / (SOUND_SPEED * SOUND_SPEED)).max(0.0)
 }
+
+/// `felt` (the pressure the particles feel, with `FELT_MIN` taken off either way) in
+/// atmospheres: past the dead band, the whole of it.
+pub fn felt_atmospheres(felt: f32) -> f32 {
+    atmospheres(if felt == 0.0 { 0.0 } else { felt + felt.signum() * FELT_MIN })
+}
 pub const FELT_MIN: f32 = 2000.0;
 /// How much the air where particles are moves with them (1: fully, so falling things drag
 /// the air and stir smoke; 0: held still). Particles jiggle, so more stirs up stray pressure.
@@ -147,7 +165,11 @@ pub const PRESSURE_PUSH: f32 = 1.0;
 pub const BLAST: f32 = 8.0;
 /// Pumps and vacuums: how much air each bit of one pushes in (or takes out) a second, in
 /// cells' worth, slowing as the air beside it nears its pressure.
-pub const PUMP_FLOW: f32 = 20.0;
+pub const PUMP_FLOW: f32 = 200.0;
+/// How far (cells, through open air) a pump's push or pull reaches.
+pub const PUMP_REACH: usize = 8;
+/// They push at full flow until the air beside them is within this much of their pressure.
+pub const PUMP_SPAN: f32 = 5000.0;
 /// An explosion buried in what is left of its charge waits up to this many frames for an open
 /// cell within `PENDING_REACH` cells to go off in (its charge burnt away, there usually is).
 const PENDING_FRAMES: u8 = 2;
@@ -172,6 +194,8 @@ pub struct Gas {
     pub d: Vec<[f32; 4]>,
     /// Iron, steel, copper, tin vapour.
     pub e: Vec<[f32; 4]>,
+    /// Chlorine, three unused.
+    pub f: Vec<[f32; 4]>,
     /// What goes in this frame (see gas.wgsl): amounts; heat, vapours, heat weight; push and
     /// expansion.
     pub src_a: Vec<[f32; 4]>,
@@ -180,6 +204,7 @@ pub struct Gas {
     pub src_c: Vec<[f32; 4]>,
     pub src_d: Vec<[f32; 4]>,
     pub src_e: Vec<[f32; 4]>,
+    pub src_f: Vec<[f32; 4]>,
     /// The cells the particles fill: whether, their velocity, their temperature.
     pub solid: Vec<[f32; 4]>,
     /// Gas cooled enough to condense, building up over a block of cells (`DROP_BLOCK` across)
@@ -217,6 +242,8 @@ impl Gas {
             src_c: vec![[0.0; 4]; n],
             src_d: vec![[0.0; 4]; n],
             src_e: vec![[0.0; 4]; n],
+            src_f: vec![[0.0; 4]; n],
+            f: vec![[0.0; 4]; n],
             d: vec![[0.0; 4]; n],
             e: vec![[0.0; 4]; n],
             src_b: vec![[0.0; 4]; n],
@@ -249,7 +276,7 @@ impl Gas {
             }
         }
         self.expected = self.expected.map(|e| e.max(0.0));
-        for s in [&mut self.src_a, &mut self.src_b, &mut self.src_v, &mut self.src_c, &mut self.src_d, &mut self.src_e] {
+        for s in [&mut self.src_a, &mut self.src_b, &mut self.src_v, &mut self.src_c, &mut self.src_d, &mut self.src_e, &mut self.src_f] {
             s.iter_mut().for_each(|c| *c = [0.0; 4]);
         }
         self.reset = false;
@@ -263,7 +290,8 @@ impl Gas {
         self.c.iter_mut().for_each(|c| *c = [0.0; 4]);
         self.d.iter_mut().for_each(|d| *d = [0.0; 4]);
         self.e.iter_mut().for_each(|e| *e = [0.0; 4]);
-        for s in [&mut self.src_a, &mut self.src_b, &mut self.src_v, &mut self.src_c, &mut self.src_d, &mut self.src_e] {
+        self.f.iter_mut().for_each(|f| *f = [0.0; 4]);
+        for s in [&mut self.src_a, &mut self.src_b, &mut self.src_v, &mut self.src_c, &mut self.src_d, &mut self.src_e, &mut self.src_f] {
             s.iter_mut().for_each(|c| *c = [0.0; 4]);
         }
         self.budget.iter_mut().for_each(|b| *b = [0.0; NC]);
@@ -363,6 +391,26 @@ impl Gas {
                 }
             }
         }
+    }
+
+    /// The open cells within `reach` steps of cell `k` through open air (not counting `k`).
+    pub(crate) fn open_within(&self, k: usize, reach: usize) -> Vec<usize> {
+        let mut seen = std::collections::HashSet::from([k]);
+        let mut edge = vec![k];
+        let mut out = Vec::new();
+        for _ in 0..reach {
+            let mut next = Vec::new();
+            for &c in &edge {
+                for j in self.open_beside(c) {
+                    if seen.insert(j) {
+                        next.push(j);
+                        out.push(j);
+                    }
+                }
+            }
+            edge = next;
+        }
+        out
     }
 
     /// The room (in cells) gas making `pressure` takes up (`pressure` as the Blast tool's).
@@ -523,14 +571,15 @@ impl Gas {
         self.active = true;
     }
 
-    /// A field of amounts (0: `a`, 1: `b`, 2: `c`, 3: `d`, 4: `e`).
+    /// A field of amounts (0: `a`, 1: `b`, 2: `c`, 3: `d`, 4: `e`, 5: `f`).
     pub fn field(&self, field: usize) -> &Vec<[f32; 4]> {
         match field {
             0 => &self.a,
             1 => &self.b,
             2 => &self.c,
             3 => &self.d,
-            _ => &self.e,
+            4 => &self.e,
+            _ => &self.f,
         }
     }
 
@@ -541,7 +590,8 @@ impl Gas {
             1 => &self.src_b,
             2 => &self.src_c,
             3 => &self.src_d,
-            _ => &self.src_e,
+            4 => &self.src_e,
+            _ => &self.src_f,
         }
     }
 
@@ -551,7 +601,8 @@ impl Gas {
             1 => &mut self.src_b,
             2 => &mut self.src_c,
             3 => &mut self.src_d,
-            _ => &mut self.src_e,
+            4 => &mut self.src_e,
+            _ => &mut self.src_f,
         }
     }
 
@@ -569,6 +620,40 @@ impl Gas {
 /// Where gas `m` goes in the air, if it is one the air carries.
 fn slot(m: Material) -> Option<(usize, usize)> {
     GASES.iter().find(|g| g.0 == m).map(|g| (g.1, g.2))
+}
+
+/// How much gas `m` cell `k` holds (counting what is on its way in this frame), if the air
+/// carries it.
+pub(crate) fn amount_in(g: &Gas, m: Material, k: usize) -> Option<f32> {
+    let (f, ch) = slot(m)?;
+    Some(g.field(f)[k][ch] + g.field_src(f)[k][ch])
+}
+
+/// The cell with the most gas `m` of `k` and the open cells beside it (a particle's own cell
+/// is usually filled, its gas pushed out round it), and how much.
+pub(crate) fn richest_near(g: &Gas, m: Material, k: usize) -> Option<(usize, f32)> {
+    std::iter::once(k).chain(g.open_beside(k)).filter_map(|j| amount_in(g, m, j).map(|a| (j, a))).max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// Take up to `amount` of gas `m` out of cell `k` (a reaction used it).
+pub(crate) fn take(g: &mut Gas, m: Material, k: usize, amount: f32) {
+    let Some(have) = amount_in(g, m, k) else { return };
+    let (f, ch) = slot(m).unwrap();
+    g.field_src_mut(f)[k][ch] -= amount.min(have.max(0.0));
+    g.active = true;
+}
+
+impl Gas {
+    /// Gas `m` given off at `p` (`amount` particles' worth, at `temp` deg C): into the air
+    /// there, taking up room as boiling does (under water it bubbles up, see `gas_out`).
+    pub(crate) fn emit(&mut self, p: Vec2, m: Material, amount: f32, temp: f32) {
+        let (Some((f, ch)), Some(k)) = (slot(m), self.cell(p)) else { return };
+        self.field_src_mut(f)[k][ch] += amount * GAS_PER_PARTICLE;
+        self.src_b[k][0] += temp * amount * GAS_PER_PARTICLE;
+        self.src_b[k][3] += amount * GAS_PER_PARTICLE;
+        self.src_v[k][2] += amount * BOIL_EXPAND;
+        self.active = true;
+    }
 }
 
 impl World {
@@ -664,10 +749,10 @@ impl World {
                 if !g.buried(k) {
                     continue;
                 }
-                let (a, b, cc, dd, ee) = (g.a[k], g.b[k], g.c[k], g.d[k], g.e[k]);
-                let (sa, sb, sc, sd, se) = (g.src_a[k], g.src_b[k], g.src_c[k], g.src_d[k], g.src_e[k]);
+                let (a, b, cc, dd, ee, ff) = (g.a[k], g.b[k], g.c[k], g.d[k], g.e[k], g.f[k]);
+                let (sa, sb, sc, sd, se, sf) = (g.src_a[k], g.src_b[k], g.src_c[k], g.src_d[k], g.src_e[k], g.src_f[k]);
                 let here = g.gas_in_cell(k);
-                let fresh = sa.iter().sum::<f32>() + sb[1] + sb[2] + sc.iter().sum::<f32>() + sd.iter().sum::<f32>() + se.iter().sum::<f32>();
+                let fresh = sa.iter().sum::<f32>() + sb[1] + sb[2] + sc.iter().sum::<f32>() + sd.iter().sum::<f32>() + se.iter().sum::<f32>() + sf.iter().sum::<f32>();
                 if here + fresh < 1e-4 {
                     continue;
                 }
@@ -692,9 +777,10 @@ impl World {
                 g.src_c[k] = cc.map(|x| -x);
                 g.src_d[k] = dd.map(|x| -x);
                 g.src_e[k] = ee.map(|x| -x);
+                g.src_f[k] = ff.map(|x| -x);
                 let expand = std::mem::take(&mut g.src_v[k][2]);
                 if let Some(j) = to {
-                    let moved = a[0] + a[1] + b[1] + b[2] + cc.iter().sum::<f32>() + dd.iter().sum::<f32>() + ee.iter().sum::<f32>();
+                    let moved = a[0] + a[1] + b[1] + b[2] + cc.iter().sum::<f32>() + dd.iter().sum::<f32>() + ee.iter().sum::<f32>() + ff.iter().sum::<f32>();
                     for c in 0..2 {
                         g.src_a[j][c] += a[c] + sa[c];
                     }
@@ -702,6 +788,7 @@ impl World {
                         g.src_c[j][c] += cc[c] + sc[c];
                         g.src_d[j][c] += dd[c] + sd[c];
                         g.src_e[j][c] += ee[c] + se[c];
+                        g.src_f[j][c] += ff[c] + sf[c];
                     }
                     g.src_b[j][0] += sb[0] + b[0] * moved;
                     g.src_b[j][1] += b[1] + sb[1];
@@ -729,10 +816,18 @@ impl World {
             let Some(target) = self.mat[i].props().pressure else { continue };
             let Some(k) = g.cell(self.pos[i]) else { continue };
             pumps = true;
-            let open: Vec<usize> = g.open_beside(k).collect();
+            // (Spread over the open air within `PUMP_REACH` cells of it, through the air: the
+            // cells right beside it alone would be emptied out, the rest barely touched.)
+            let open = g.open_within(k, crate::pressure::knob("PUMP_REACH", PUMP_REACH as f32) as usize);
             let target = target * power;
+            if open.is_empty() {
+                continue;
+            }
+            // (Steered by the air it reaches on the whole, so it keeps on until that is at its
+            // pressure, not just the cells right beside it.)
+            let mean = open.iter().map(|&j| g.b[j][3]).sum::<f32>() / open.len() as f32;
+            let short = ((target - mean) / PUMP_SPAN.min(target.abs().max(1.0))).clamp(-1.0, 1.0);
             for &j in &open {
-                let short = ((target - g.b[j][3]) / target.abs().max(1.0)).clamp(-1.0, 1.0);
                 g.src_v[j][2] += PUMP_FLOW * power * short * dt / open.len() as f32;
             }
         }
@@ -751,6 +846,18 @@ impl World {
             let p = self.gas.b[k][3];
             let p = p.signum() * (p.abs() - FELT_MIN).max(0.0);
             self.gas.felt[k] += (p - self.gas.felt[k]) * ease;
+        }
+        // Deep in a pool or pile (no open air beside it), what's there feels the air over its
+        // top: each such cell takes the one above it's, top down. (So a pool in a vacuum
+        // boils all through, not just its surface.)
+        {
+            let g = &mut self.gas;
+            let nx = g.nx;
+            for k in nx..g.len() {
+                if g.solid[k][0] > 0.5 && g.open_beside(k).next().is_none() {
+                    g.felt[k] = g.felt[k - nx];
+                }
+            }
         }
         // The pressure's push on the particles (after the air has taken how they move, so the
         // push isn't taken for the walls flying apart).
@@ -834,7 +941,9 @@ impl World {
             let heat = 1.0 - (-(AIR_HEAT + FLAME_TOUCH * (fire / c).min(1.0)) * dt).exp();
             let p = self.mat[i].props();
             let felt = crate::thermal::felt(self.mat[i], self.temp[i]);
-            self.temp[i] += (t - felt) * heat / p.heat_capacity.max(0.05);
+            // (Cold helium takes the room's warmth slowly, so a cup of it lasts a while.)
+            let share = if matches!(self.mat[i], Material::LiquidHelium | Material::SuperfluidHelium | Material::SolidHelium) { HELIUM_AIR_HEAT } else { 1.0 };
+            self.temp[i] += (t - felt) * heat * share / p.heat_capacity.max(0.05);
             if v.length() > WIND_MIN {
                 let push = 1.0 - (-p.air_drag * WIND * dt).exp();
                 let vi = self.vel[i];
@@ -855,10 +964,16 @@ impl World {
                 let (m, field, ch) = GASES[gi];
                 let Some(freeze) = m.props().freeze else { continue };
                 let amount = g.field(field)[k][ch];
-                if t >= freeze.at || amount < 1e-3 {
+                if amount < 1e-3 {
                     continue;
                 }
-                let under = ((freeze.at - t) / CONDENSE_SPAN).clamp(0.0, 1.0);
+                // (Squeezed air holds its vapour hotter; thin air colder: see pressure.rs.)
+                let atm = felt_atmospheres(g.felt[k]);
+                let at = if (atm - 1.0).abs() < 1e-3 { freeze.at } else { crate::pressure::condense_at(m, atm).unwrap_or(freeze.at) };
+                if t >= at {
+                    continue;
+                }
+                let under = ((at - t) / CONDENSE_SPAN).clamp(0.0, 1.0);
                 let c = amount * (1.0 - (-CONDENSE_RATE * under * dt).exp());
                 g.field_src_mut(field)[k][ch] -= c;
                 // (The room it took up goes with it: a sealed box of steam loses its pressure
@@ -876,7 +991,10 @@ impl World {
                 let Some(freeze) = m.props().freeze else { continue };
                 if g.budget[blk][n] >= GAS_PER_PARTICLE && k != usize::MAX {
                     g.budget[blk][n] -= GAS_PER_PARTICLE;
-                    drops.push((g.centre(k), freeze.to, freeze.at - 2.0, g.v[k]));
+                    // (A little below where it condenses there, so it doesn't boil straight off.)
+                    let atm = felt_atmospheres(g.felt[k]);
+                    let at = if (atm - 1.0).abs() < 1e-3 { freeze.at } else { crate::pressure::condense_at(m, atm).unwrap_or(freeze.at) };
+                    drops.push((g.centre(k), freeze.to, at - 2.0, g.v[k]));
                 }
             }
         }
