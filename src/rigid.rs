@@ -1527,41 +1527,39 @@ impl World {
             .collect()
     }
 
-    /// The faces of cracks in solid ice, stone and glass, as line segments for drawing (with
-    /// the material): for every touching pair of solid particles of one material without a
-    /// bond between them, the stretch of boundary between
-    /// the two (the edge of their cells in the packing, square to the line joining them).
-    pub fn crack_faces(&self) -> Vec<(Vec2, Vec2, Material)> {
+    /// The broken joins in solids, for drawing (see cracks.rs): every touching pair of solid
+    /// particles of one material without a bond between them, both of which have had a bond
+    /// snap (`torn`: so not joins that never formed), as (lower, higher, how far apart they
+    /// have come: 0 touching, 1 about to part, whether they're in different pieces now).
+    pub fn crack_pairs(&self) -> Vec<(u32, u32, f32, bool)> {
         let sp = self.space();
         let n = self.len();
-        if self.bonds.is_empty() || self.neighbor_count.len() != n || self.bodies.body_of.len() != n {
+        if self.bonds.is_empty() || self.torn.is_empty() || self.neighbor_count.len() != n || self.bodies.body_of.len() != n || self.ids.len() != n {
             return Vec::new();
         }
         let pairs = self.bonded_pairs();
         let touch2 = (CRACK_TOUCH * DIAMETER).powi(2);
-        // A hexagonal cell's edge is D / sqrt(3) long; a little longer so the pieces join up.
-        let half = 0.33 * DIAMETER;
+        let torn = |i: usize| self.torn.contains(&self.ids[i]);
         (0..n)
             .into_par_iter()
             .with_min_len(crate::sim::CHEAP_CHUNK)
             .flat_map_iter(|i| {
-                let mut out = Vec::new();
-                if self.is_solid(i) {
+                let mut found = Vec::new();
+                if self.is_solid(i) && torn(i) {
                     for &j in &self.neighbors[i * MAX_NEIGHBORS..i * MAX_NEIGHBORS + self.neighbor_count[i] as usize] {
                         let j = j as usize;
-                        if j <= i || j >= n || !self.mat[j].joins(self.mat[i]) || !self.is_solid(j) {
+                        if j <= i || j >= n || !self.mat[j].joins(self.mat[i]) || !self.is_solid(j) || !torn(j) {
                             continue;
                         }
                         let d = sp.d(self.pos[j] - self.pos[i]);
                         if d.length_squared() > touch2 || pairs.binary_search(&(i as u32, j as u32)).is_ok() {
                             continue;
                         }
-                        let mid = self.pos[i] + d * 0.5;
-                        let side = Vec2::new(-d.y, d.x).normalize_or_zero() * half;
-                        out.push((mid - side, mid + side, self.mat[i]));
+                        let open = ((d.length() / DIAMETER - 1.0) / (CRACK_TOUCH - 1.0)).clamp(0.0, 1.0);
+                        found.push((i as u32, j as u32, open, self.bodies.body_of[i] != self.bodies.body_of[j]));
                     }
                 }
-                out.into_iter()
+                found.into_iter()
             })
             .collect()
     }

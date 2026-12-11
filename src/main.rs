@@ -14,6 +14,7 @@ mod burn;
 mod catalog;
 mod chem;
 mod clip;
+mod cracks;
 mod creations;
 mod electric;
 mod flame;

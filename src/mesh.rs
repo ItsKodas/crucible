@@ -105,9 +105,6 @@ impl SolidMesh {
 /// Neighbours touching this close are a crack that hasn't opened (diameters).
 const CRACK_TOUCH: f32 = 1.15;
 
-/// Below this damage both sides of a crack count as a clean break: drawn joined, with a line.
-pub const CLEAN_CRACK: f32 = 0.55;
-
 /// The unopened cracks in breakable solids: pairs of particles in pieces touching but not
 /// bonded, and each particle's damage (the share of its touching neighbours it has lost its
 /// bond to). A clean crack face has lost about 2 of 6; crumbled debris most of them.
@@ -188,13 +185,11 @@ pub fn build(world: &World, snow: &[bool]) -> SolidMesh {
         join(a, b);
     }
     // A crack that hasn't opened (its two sides still touching) is drawn solid across, with
-    // one clean line along it on top (see `cracks`), not as a ragged gap.
-    let (pairs, damage) = cracks(world);
+    // its line on top (see cracks.rs), not as a ragged gap or a pit: only where the two sides
+    // have come apart does the gap show.
+    let (pairs, _) = cracks(world);
     for (a, b) in pairs {
-        // Crumbled debris keeps its gaps.
-        if damage[a].max(damage[b]) < CLEAN_CRACK {
-            join(a, b);
-        }
+        join(a, b);
     }
     // Walls side by side (a little hash grid of them).
     let walls: Vec<usize> = (0..n).filter(|&i| world.mat[i] == Material::Wall).collect();

@@ -55,10 +55,25 @@ pub const GAS_PER_PARTICLE: f32 = 1.0;
 /// How much room (cells) a particle turning into gas takes up as it does: how hard boiling
 /// water's steam puffs out.
 pub const BOIL_EXPAND: f32 = 0.6;
+/// How much of a gas fills an air cell at 1 atm (as a block of it painted solid does: one
+/// particle's worth for each patch of `GAS_SPACING` lattice): the cursor's readout of the air's
+/// mix counts it as all that gas. Squeezed air holds more (twice as much at 2 atm).
+pub const GAS_FULL: f32 = GAS_PER_PARTICLE * 2.0 / (1.732_050_8 * crate::sim::GAS_SPACING * crate::sim::GAS_SPACING) * CELL * CELL;
 /// The share of a gas cooled well below its condensing point (`CONDENSE_SPAN` deg C or more)
 /// that condenses each second; just below it, proportionally less.
 pub const CONDENSE_RATE: f32 = 0.5;
 pub const CONDENSE_SPAN: f32 = 25.0;
+/// Steam's own, where its cloud is thick (see `CLOUD_DENSE`): cooled, it stays a cloud of fine
+/// drops (drawn white) for a while, rising with its lift, before they gather into drops that
+/// fall. Lower: it rises higher before it rains. Env var STEAM_CONDENSE overrides.
+pub const STEAM_CONDENSE_RATE: f32 = 0.4;
+/// Cool steam is cloud, and a cloud only rains once it is thick: a cell holding less steam than
+/// `CLOUD_DENSE` (a drop's worth is 1) only drizzles, at `CLOUD_DRIZZLE` (per second, as
+/// `STEAM_CONDENSE_RATE`); from there to twice as thick it climbs to the full rate. So a thin
+/// haze hangs about as cloud (and still drizzles out slowly, so no water is lost), and rain
+/// falls from under a cloud's thick parts. Env vars CLOUD_DENSE, CLOUD_DRIZZLE override.
+pub const CLOUD_DENSE: f32 = 0.05;
+pub const CLOUD_DRIZZLE: f32 = 0.02;
 /// Condensing gas gathers over blocks this many cells across into drops (a thin mist spread
 /// over many cells still rains).
 const DROP_BLOCK: usize = 4;
@@ -72,6 +87,23 @@ pub const FLAME_TOUCH: f32 = 6.0;
 pub const WIND: f32 = 1.0;
 /// Air slower than this (units a second) doesn't push.
 pub const WIND_MIN: f32 = 1.0;
+/// Wind over a liquid's surface (water, oil...) doesn't lift it straight off as spray: it
+/// drags the surface along (`WAVE_SHEAR`, on the wind's share along the surface) and presses
+/// on faces it blows into (`WAVE_FACE`): the windward side of a bump is pushed, its lee isn't,
+/// so ripples grow into waves. Both times the liquid's air drag. (Env WAVE_SHEAR, WAVE_FACE.)
+pub const WAVE_SHEAR: f32 = 20.0;
+pub const WAVE_FACE: f32 = 20.0;
+/// How far out from a liquid's surface (cells) the wind on it is read: the air right against
+/// it is held nearly still by it, so the wind a little way out is what drives it. (Env
+/// WAVE_REACH.)
+pub const WAVE_REACH: f32 = 3.0;
+/// How hard low pressure over a liquid's surface pulls it up (1: as on anything else). Wind
+/// over a crest is thinner there and lifts it; at full strength that draws crests up into
+/// spikes that tear off as spray. (Env WAVE_LIFT.)
+pub const WAVE_LIFT: f32 = 0.25;
+/// And how hard high pressure pushes on it (1: as on anything else): wind blowing into a
+/// crest's face. (Env WAVE_PRESS.)
+pub const WAVE_PRESS: f32 = 0.25;
 /// A particle this far (deg C) from the room's temperature keeps the air running.
 const HOT: f32 = 2.0;
 
@@ -83,7 +115,7 @@ pub const SWIRL: f32 = 6.0;
 pub const AIR_COOLING: f32 = 0.2;
 /// Steamy air's own lift (moist air is lighter than dry): as if a cell full of steam were this
 /// much hotter, over the room's absolute temperature. Higher: steam rises off faster.
-pub const STEAM_LIFT: f32 = 2.0;
+pub const STEAM_LIFT: f32 = 4.0;
 /// How fast gas caught under a liquid (or inside anything) bubbles up through it (units a
 /// second).
 pub const BUBBLE_SPEED: f32 = 80.0;
@@ -100,9 +132,11 @@ pub const CO2_LIFT: f32 = -8.0;
 pub const HELIUM_LIFT: f32 = 10.0;
 /// Chlorine: two and a half times air's weight, so it sinks and pools.
 pub const CHLORINE_LIFT: f32 = -10.0;
-/// With walls that leak air (Params::leaky): the share of a cell's pressure (above or below the
-/// room's) that seeps out a second through each solid side it has. Env var WALL_LEAK overrides.
-pub const WALL_LEAK: f32 = 4.0;
+/// With walls that leak air (Params::leaky): how open each solid side is to the air outside
+/// (1: as open as a world with no edge, so a wave passes out through it rather than echoing;
+/// less: part wall, part open, so it echoes a little and a sealed box empties slower). Env var
+/// WALL_OPEN overrides.
+pub const WALL_OPEN: f32 = 1.0;
 /// How much of the air's warmth cold liquid helium takes (a share of `AIR_HEAT`): lower, a
 /// cup of it lasts longer in a warm room.
 pub const HELIUM_AIR_HEAT: f32 = 0.1;
@@ -143,6 +177,41 @@ pub const FELT_TIME: f32 = 0.1;
 /// so that much is one atmosphere.
 pub fn atmospheres(p: f32) -> f32 {
     (1.0 + p / (SOUND_SPEED * SOUND_SPEED)).max(0.0)
+}
+
+/// The inverse of `atmospheres`: the pressure (relative to the open air's) of `atm`.
+pub fn pressure_of(atm: f32) -> f32 {
+    (atm.max(0.0) - 1.0) * SOUND_SPEED * SOUND_SPEED
+}
+
+/// The Pressure tool: how fast it brings the air under it to its pressure (a share of the way
+/// a second, at the brush's middle). Higher: it gets there sooner, but in open air the air
+/// rushes away as fast as it puts it in, and too high overshoots. Env var PRESS_RATE overrides.
+pub const PRESS_RATE: f32 = 30.0;
+/// The Pressure tool's gauge: from no air at all to this (atmospheres).
+pub const PRESS_MAX: f32 = 100.0;
+
+/// Where a pressure (atmospheres) is on the Pressure tool's gauge (0 at the bottom, 1 at the
+/// top): by powers of ten above a tenth of an atmosphere, the bottom tenth of the gauge down to
+/// no air, so a vacuum, 1 atm and 100 atm are all easy to reach.
+pub fn press_place(atm: f32) -> f32 {
+    let floor = 0.1f32;
+    if atm <= floor {
+        0.1 * atm.max(0.0) / floor
+    } else {
+        0.1 + 0.9 * (atm / floor).ln() / (PRESS_MAX / floor).ln()
+    }
+    .clamp(0.0, 1.0)
+}
+
+/// The pressure (atmospheres) at a place on the Pressure tool's gauge (`press_place`'s inverse).
+pub fn press_atm(s: f32) -> f32 {
+    let (s, floor) = (s.clamp(0.0, 1.0), 0.1f32);
+    if s <= 0.1 {
+        floor * s / 0.1
+    } else {
+        floor * (PRESS_MAX / floor).powf((s - 0.1) / 0.9)
+    }
 }
 
 /// `felt` (the pressure the particles feel, with `FELT_MIN` taken off either way) in
@@ -346,7 +415,8 @@ impl Gas {
 
     /// The push the air's pressure gives what fills cell `k`: from each open cell beside it,
     /// its pressure, inwards.
-    pub fn push_on(&self, k: usize) -> Vec2 {
+    /// (High pressure's push times `press`, low pressure's pull times `lift`.)
+    pub fn push_on(&self, k: usize, press: f32, lift: f32) -> Vec2 {
         let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32);
         let mut f = Vec2::ZERO;
         for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
@@ -356,7 +426,8 @@ impl Gas {
             }
             let j = b as usize * self.nx + a as usize;
             if self.solid[j][0] < 0.5 {
-                f -= Vec2::new(dx as f32, dy as f32) * self.felt[j];
+                let p = self.felt[j];
+                f -= Vec2::new(dx as f32, dy as f32) * p * if p < 0.0 { lift } else { press };
             }
         }
         f
@@ -517,6 +588,39 @@ impl Gas {
         }
     }
 
+    /// What the air inside `area` is made of: each gas's share (0..1, the most first, any
+    /// under half a percent left out) and the share that is plain air (the rest). Over its
+    /// open cells, each as full as `GAS_FULL` at its pressure; a cell packed fuller than that
+    /// has no air and its gases share it.
+    pub fn mix_in(&self, area: &crate::brush::Area) -> (Vec<(Material, f32)>, f32) {
+        let mut sum = [0.0f32; GASES.len()];
+        let mut cells = 0.0f32;
+        self.each_in_area(area, |k, _| {
+            if self.solid[k][0] > 0.5 {
+                return;
+            }
+            let full = GAS_FULL * atmospheres(self.b[k][3]).max(0.01);
+            let mut here = [0.0f32; GASES.len()];
+            for (n, &(_, f, ch)) in GASES.iter().enumerate() {
+                here[n] = self.field(f)[k][ch].max(0.0) / full;
+            }
+            let total: f32 = here.iter().sum();
+            let scale = if total > 1.0 { 1.0 / total } else { 1.0 };
+            for n in 0..GASES.len() {
+                sum[n] += here[n] * scale;
+            }
+            cells += 1.0;
+        });
+        if cells == 0.0 {
+            return (Vec::new(), 1.0);
+        }
+        let mut gases: Vec<(Material, f32)> = GASES.iter().zip(sum).map(|(&(m, _, _), s)| (m, s / cells)).collect();
+        let air = (1.0 - gases.iter().map(|g| g.1).sum::<f32>()).max(0.0);
+        gases.retain(|g| g.1 >= 0.005);
+        gases.sort_by(|a, b| b.1.total_cmp(&a.1));
+        (gases, air)
+    }
+
     /// The temperature tool on the air under it: `share` (0..1, at full brush strength) of the
     /// way to `target` deg C this frame, mixed in as the air takes heat (see gas.wgsl).
     pub fn temper_in(&mut self, area: &crate::brush::Area, target: f32, rate: f32, instant: bool) {
@@ -527,6 +631,25 @@ impl Gas {
             let weight = AIR_MASS * share / (1.0 - share);
             self.src_b[k][0] += target * weight;
             self.src_b[k][3] += weight;
+        }
+        self.active = true;
+    }
+
+    /// The Pressure tool on the air under it, held for `held` seconds: its open cells brought
+    /// toward `atm` atmospheres (air put in or taken out, as a pump does), `PRESS_RATE` of the
+    /// way a second at the brush's middle.
+    pub fn press_in(&mut self, area: &crate::brush::Area, atm: f32, held: f32) {
+        let target = pressure_of(atm);
+        let c2 = SOUND_SPEED * SOUND_SPEED;
+        let rate = crate::pressure::knob("PRESS_RATE", PRESS_RATE);
+        let mut cells = Vec::new();
+        self.each_in_area(area, |k, w| cells.push((k, w)));
+        for (k, w) in cells {
+            if self.solid[k][0] > 0.5 {
+                continue;
+            }
+            let share = 1.0 - (-rate * w * held).exp();
+            self.src_v[k][2] += (target - self.b[k][3]) / c2 * share;
         }
         self.active = true;
     }
@@ -555,6 +678,24 @@ impl Gas {
             let d = (v - self.v[k]) * ((w - 0.3) / 0.7).max(0.0);
             self.src_v[k][0] += d.x;
             self.src_v[k][1] += d.y;
+        }
+        self.active = true;
+    }
+
+    /// The open air in the box `a`..`b` nudged towards velocity `v`, `rate` of the way.
+    pub fn steer(&mut self, a: Vec2, b: Vec2, v: Vec2, rate: f32) {
+        let (x0, x1) = ((a.x / CELL).floor().max(0.0) as usize, ((b.x / CELL).ceil().max(0.0) as usize).min(self.nx));
+        let (y0, y1) = ((a.y / CELL).floor().max(0.0) as usize, ((b.y / CELL).ceil().max(0.0) as usize).min(self.ny));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let k = y * self.nx + x;
+                if self.solid[k][0] > 0.5 {
+                    continue;
+                }
+                let d = (v - self.v[k]) * rate;
+                self.src_v[k][0] += d.x;
+                self.src_v[k][1] += d.y;
+            }
         }
         self.active = true;
     }
@@ -690,10 +831,19 @@ impl World {
         // water's spacing leaves some cells empty, and the air mustn't seep through it).
         let mut count = vec![0u32; g.len()];
         let mut fill = vec![[0.0f32; 4]; g.len()];
+        // (Cells holding a solid that leaks air with leaky walls on: what walls are built of,
+        // stone, brick, glass, metal, wood, ceramic, but not the Wall material, which never
+        // does, nor ice (squeezed into pressure ice it would let its own pressure out), liquids
+        // or powders. Marked 2.)
+        let mut leaks = vec![false; g.len()];
+        let mut wall = vec![false; g.len()];
         let mut hot = false;
         for i in 0..self.pos.len() {
             let Some(k) = g.cell(self.pos[i]) else { continue };
             count[k] += 1;
+            let m = self.mat[i];
+            wall[k] |= m == crate::sim::Material::Wall;
+            leaks[k] |= !matches!(m, crate::sim::Material::Wall | crate::sim::Material::Ice) && crate::mesh::roughness(m).is_some();
             let t = crate::thermal::felt(self.mat[i], self.temp[i]);
             fill[k][1] += self.vel[i].x;
             fill[k][2] += self.vel[i].y;
@@ -717,7 +867,7 @@ impl World {
         for k in 0..g.len() {
             if massed[k] {
                 let c = count[k] as f32;
-                g.solid[k] = [1.0, fill[k][1] / c, fill[k][2] / c, fill[k][3] / c];
+                g.solid[k] = [if leaks[k] && !wall[k] { 2.0 } else { 1.0 }, fill[k][1] / c, fill[k][2] / c, fill[k][3] / c];
                 continue;
             }
             g.solid[k] = [0.0; 4];
@@ -729,7 +879,7 @@ impl World {
             let filled: Vec<usize> = around.iter().copied().filter(|&j| massed[j]).collect();
             if filled.len() >= 3 {
                 let c = filled.len() as f32;
-                let mut s = [1.0, 0.0, 0.0, 0.0];
+                let mut s = [if filled.iter().all(|&j| leaks[j] && !wall[j]) { 2.0 } else { 1.0 }, 0.0, 0.0, 0.0];
                 for &j in &filled {
                     let cj = count[j] as f32;
                     s[1] += fill[j][1] / cj / c;
@@ -883,7 +1033,8 @@ impl World {
             return Vec2::ZERO;
         }
         let share = g.count.get(k).copied().unwrap_or(1).max(1) as f32;
-        g.push_on(k) * (PRESSURE_PUSH * inv / share)
+        let (press, lift) = if self.mat[i].is_fluid() { (crate::pressure::knob("WAVE_PRESS", WAVE_PRESS), crate::pressure::knob("WAVE_LIFT", WAVE_LIFT)) } else { (1.0, 1.0) };
+        g.push_on(k, press, lift) * (PRESSURE_PUSH * inv / share)
     }
 
     /// The push (acceleration) the air's pressure gives particle `i` over a frame of `dt`.
@@ -895,8 +1046,10 @@ impl World {
         }
         let Some(k) = g.cell(self.pos[i]) else { return Vec2::ZERO };
         if g.solid[k][0] < 0.5 {
-            // A loose bit: pushed down the pressure's slope where it is.
-            return g.slope(k) * (-PRESSURE_PUSH * inv);
+            // A loose bit: pushed down the pressure's slope where it is. (A drop of liquid as
+            // its surface would be, so wind doesn't hurl spray about.)
+            let press = if self.mat[i].is_fluid() { crate::pressure::knob("WAVE_PRESS", WAVE_PRESS) } else { 1.0 };
+            return g.slope(k) * (-PRESSURE_PUSH * inv * press);
         }
         // What walls the air in: pushed by the pressure on each open side.
         let _ = dt;
@@ -925,14 +1078,19 @@ impl World {
             }
         }
         // Heat and wind: each particle beside open air.
+        let (shear, face) = (crate::pressure::knob("WAVE_SHEAR", WAVE_SHEAR), crate::pressure::knob("WAVE_FACE", WAVE_FACE));
+        let reach = crate::pressure::knob("WAVE_REACH", WAVE_REACH);
         for i in 0..self.pos.len() {
             let Some(k) = self.gas.cell(self.pos[i]) else { continue };
             let (mut t, mut v, mut fire, mut c) = (0.0f32, Vec2::ZERO, 0.0f32, 0.0f32);
+            // (Which way the open air lies: out of the surface.)
+            let mut out = Vec2::ZERO;
             for j in self.gas.open_beside(k) {
                 t += self.gas.b[j][0];
                 v += self.gas.v[j];
                 fire += self.gas.a[j][2];
                 c += 1.0;
+                out += self.gas.centre(j) - self.gas.centre(k);
             }
             if c == 0.0 {
                 continue;
@@ -944,9 +1102,29 @@ impl World {
             // (Cold helium takes the room's warmth slowly, so a cup of it lasts a while.)
             let share = if matches!(self.mat[i], Material::LiquidHelium | Material::SuperfluidHelium | Material::SolidHelium) { HELIUM_AIR_HEAT } else { 1.0 };
             self.temp[i] += (t - felt) * heat * share / p.heat_capacity.max(0.05);
-            if v.length() > WIND_MIN {
+            let vi = self.vel[i];
+            let n = out.normalize_or_zero();
+            if p.liquid.is_some() && !p.gas && n != Vec2::ZERO {
+                // The wind a little way out (if that's open air).
+                let v = match self.gas.cell(self.gas.centre(k) + n * reach * CELL) {
+                    Some(j) if self.gas.solid[j][0] < 0.5 => self.gas.v[j],
+                    _ => v,
+                };
+                if v.length() > WIND_MIN {
+                    // Along the surface: dragged towards the wind's speed that way.
+                    let rel = v - vi;
+                    let along = rel - n * rel.dot(n);
+                    let mut dv = along * (1.0 - (-p.air_drag * WIND * shear * dt).exp());
+                    // Into it: a face the wind blows into is pushed in (never pulled out).
+                    let into = (-v.dot(n)).max(0.0);
+                    let sinking = -vi.dot(n);
+                    if into > sinking {
+                        dv -= n * (into - sinking) * (1.0 - (-p.air_drag * WIND * face * dt).exp());
+                    }
+                    self.vel[i] = vi + dv;
+                }
+            } else if v.length() > WIND_MIN {
                 let push = 1.0 - (-p.air_drag * WIND * dt).exp();
-                let vi = self.vel[i];
                 self.vel[i] = vi + (v - vi) * push;
             }
         }
@@ -957,6 +1135,9 @@ impl World {
         let bx = g.nx.div_ceil(DROP_BLOCK);
         // Per block and gas: the open cell with the most of it (where a drop forms).
         let mut best = vec![[(0.0f32, usize::MAX); NC]; g.budget.len()];
+        let steam_rate = crate::pressure::knob("STEAM_CONDENSE", STEAM_CONDENSE_RATE);
+        let dense = crate::pressure::knob("CLOUD_DENSE", CLOUD_DENSE).max(1e-4);
+        let drizzle = crate::pressure::knob("CLOUD_DRIZZLE", CLOUD_DRIZZLE);
         for k in 0..g.len() {
             let t = g.b[k][0];
             let blk = (k / g.nx / DROP_BLOCK) * bx + (k % g.nx) / DROP_BLOCK;
@@ -974,7 +1155,14 @@ impl World {
                     continue;
                 }
                 let under = ((at - t) / CONDENSE_SPAN).clamp(0.0, 1.0);
-                let c = amount * (1.0 - (-CONDENSE_RATE * under * dt).exp());
+                let rate = if m == Material::Steam {
+                    // (Thin cloud drizzles; thick cloud rains.)
+                    let x = ((amount - dense) / dense).clamp(0.0, 1.0);
+                    drizzle + (steam_rate - drizzle) * x * x * (3.0 - 2.0 * x)
+                } else {
+                    CONDENSE_RATE
+                };
+                let c = amount * (1.0 - (-rate * under * dt).exp());
                 g.field_src_mut(field)[k][ch] -= c;
                 // (The room it took up goes with it: a sealed box of steam loses its pressure
                 // as it cools.)
@@ -1012,5 +1200,43 @@ impl World {
         if g.total() < 1e-3 && !warm && !hot && !pressed && !moving {
             self.gas.active = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brush::{Area, Shape};
+
+    #[test]
+    fn the_mix_under_the_brush_is_each_gas_share_with_air_the_rest() {
+        let mut g = Gas::new(60.0, 60.0);
+        let area = Area::Brush { c: Vec2::new(30.0, 30.0), r: 6.0, shape: Shape::Circle };
+        // Half a full cell of steam and a tenth of carbon dioxide everywhere, at 1 atm.
+        for k in 0..g.len() {
+            g.a[k][0] = 0.5 * GAS_FULL;
+            g.d[k][2] = 0.1 * GAS_FULL;
+        }
+        let (gases, air) = g.mix_in(&area);
+        assert_eq!(gases[0].0, Material::Steam, "the most first ({gases:?})");
+        assert!((gases[0].1 - 0.5).abs() < 0.01, "half steam ({gases:?})");
+        assert_eq!(gases[1].0, Material::CarbonDioxide);
+        assert!((gases[1].1 - 0.1).abs() < 0.01, "a tenth carbon dioxide ({gases:?})");
+        assert!((air - 0.4).abs() < 0.01, "the rest air ({air})");
+        // Packed past full: no air, and the shares still add to one.
+        for k in 0..g.len() {
+            g.a[k][0] = 3.0 * GAS_FULL;
+        }
+        let (gases, air) = g.mix_in(&area);
+        let sum: f32 = gases.iter().map(|x| x.1).sum();
+        assert!(air.abs() < 1e-3 && (sum - 1.0).abs() < 1e-3, "air {air}, gases {gases:?}");
+        // Squeezed to 2 atm, a cell holds twice as much.
+        for k in 0..g.len() {
+            g.a[k][0] = 0.5 * GAS_FULL;
+            g.d[k][2] = 0.0;
+            g.b[k][3] = SOUND_SPEED * SOUND_SPEED;
+        }
+        let (gases, _) = g.mix_in(&area);
+        assert!((gases[0].1 - 0.25).abs() < 0.01, "a quarter steam at 2 atm ({gases:?})");
     }
 }

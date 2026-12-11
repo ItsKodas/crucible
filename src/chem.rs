@@ -113,6 +113,12 @@ pub const DISSOLVE: f32 = 2.0;
 pub const SODIUM_CHLORINE: f32 = 5.0;
 pub const SODIUM_CHLORINE_HEAT: f32 = 150.0;
 pub const CHLORINE_TAKEN: f32 = 0.5;
+/// Strong acid meeting water gets hot: how fast (chance a second), the heat (deg C, into both,
+/// on top of the hotter one's), and how many bits of water one bit of acid heats before it is
+/// diluted into plain water. Three bites at 120 boil the water it keeps hitting.
+pub const ACID_DILUTE: f32 = 4.0;
+pub const ACID_DILUTE_HEAT: f32 = 120.0;
+pub const ACID_DILUTE_BITES: u8 = 3;
 
 const fn rust() -> Reaction {
     Reaction { a: Iron, b: With::Touch(Water), rate: 1.0 / RUST_SECONDS, steady: true, a_to: Out::Into(Rust), ..BASE }
@@ -171,6 +177,9 @@ pub const REACTIONS: &[Reaction] = &[
     acid_chars(Fabric),
     acid_chars(String),
     acid_chars(Coal),
+    // Acid meeting water: heat (it boils), and the acid is diluted away. (After what it eats:
+    // acid on metal under water still eats it.) The water is "into water" only so it takes the heat.
+    Reaction { a: Acid, b: With::Touch(Water), rate: ACID_DILUTE, a_to: Out::Into(Water), b_to: Out::Into(Water), heat: ACID_DILUTE_HEAT, uses: ACID_DILUTE_BITES, ..BASE },
     // Lye and acid: salt water.
     Reaction { a: Lye, b: With::Touch(Acid), rate: NEUTRALISE, a_to: Out::Into(SaltWater), b_to: Out::Into(SaltWater), heat: NEUTRALISE_HEAT, ..BASE },
     // Sodium in water: lye, hydrogen, and a bang.
@@ -231,6 +240,20 @@ mod tests {
         assert_eq!(ate, ACID_BITES as usize, "ate {ate} of {plate}: a drop's worth");
         assert_eq!(w.count(Acid), 0, "spent");
         assert_eq!(w.count(SaltWater), 1, "into salt water");
+    }
+
+    #[test]
+    fn acid_meeting_water_boils_it_and_is_diluted() {
+        let mut w = World::new(60.0, 60.0);
+        row(&mut w, 18.0, 21.0, 30.0, Water);
+        row(&mut w, 23.0, 26.0, 30.0, Water);
+        w.add(Vec2::new(22.0, 30.0), Acid, Vec2::ZERO);
+        react(&mut w, 600);
+        assert_eq!(w.count(Acid), 0, "diluted");
+        assert_eq!(w.count(Water), 9, "into water");
+        let hottest = (0..w.len()).map(|i| w.temp[i]).fold(f32::MIN, f32::max);
+        // Past boiling and its latent heat: it goes to steam.
+        assert!(hottest > 100.0 + Water.props().latent, "hottest {hottest}");
     }
 
     #[test]

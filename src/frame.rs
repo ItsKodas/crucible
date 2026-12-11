@@ -78,7 +78,17 @@ mod win {
         pub fn GetWindowRect(h: Hwnd, r: *mut Rect) -> i32;
         pub fn MonitorFromWindow(h: Hwnd, flags: u32) -> isize;
         pub fn GetMonitorInfoA(monitor: isize, info: *mut MonitorInfo) -> i32;
+        pub fn IsIconic(h: Hwnd) -> i32;
+        pub fn GetForegroundWindow() -> Hwnd;
+        pub fn GetShellWindow() -> Hwnd;
+        pub fn GetWindowThreadProcessId(h: Hwnd, pid: *mut u32) -> u32;
+        pub fn GetClassNameA(h: Hwnd, name: *mut u8, len: i32) -> i32;
     }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetCurrentProcessId() -> u32;
+    }
+    pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
     #[repr(C)]
     pub struct MonitorInfo {
         pub size: u32,
@@ -233,6 +243,51 @@ unsafe fn centre(h: win::Hwnd) {
         let y = a.top + ((a.bottom - a.top - ht) / 2).max(0);
         SetWindowPos(h, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     }
+}
+
+/// Whether Crucible should idle (stop simulating, draw rarely): its window is minimised, or
+/// another program fills a whole screen in front of it (a full-screen game). Running flat out
+/// behind a game starved it of frames, and a game that keeps the mouse in the middle by putting
+/// it back each frame let it slip off the screen between them.
+pub fn idle() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use win::*;
+        let mut h = WINDOW.load(Ordering::Relaxed);
+        if h == 0 {
+            EnumThreadWindows(GetCurrentThreadId(), find_window, &mut h as *mut isize as isize);
+            if h == 0 {
+                return false;
+            }
+        }
+        if IsIconic(h) != 0 {
+            return true;
+        }
+        let fg = GetForegroundWindow();
+        if fg == 0 || fg == h || fg == GetShellWindow() {
+            return false;
+        }
+        // (One of Crucible's own, or the desktop itself, doesn't count.)
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        if pid == GetCurrentProcessId() {
+            return false;
+        }
+        let mut class = [0u8; 32];
+        let n = GetClassNameA(fg, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+        if matches!(&class[..n], b"WorkerW" | b"Progman") {
+            return false;
+        }
+        let mut r = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut info = MonitorInfo { size: std::mem::size_of::<MonitorInfo>() as u32, monitor: r, work: r, flags: 0 };
+        if GetWindowRect(fg, &mut r) == 0 || GetMonitorInfoA(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+            return false;
+        }
+        let m = info.monitor;
+        return r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+    }
+    #[allow(unreachable_code)]
+    false
 }
 
 /// The window buttons.

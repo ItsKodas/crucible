@@ -43,39 +43,53 @@ pub(super) fn top() -> f32 {
 }
 pub(super) const RAIL: f32 = 48.0;
 
-/// The tools, with their keys and icons (always showing, down the left rail).
-const TOOLS: [(Tool, &str, &str, Icon); 9] = [
+/// The tools, with their keys and icons (always showing, down the left rail). (The microphone
+/// is hidden for now, as is the sound view.)
+const TOOLS: [(Tool, &str, &str, Icon); 8] = [
     (Tool::Temperature, "Temperature", "H", Icon::Heat),
     (Tool::Erase, "Erase", "E", Icon::Erase),
     (Tool::Fling, "Fling", "G", Icon::Fling),
     (Tool::Drag, "Drag", "D", Icon::Drag),
     (Tool::Wind, "Wind", "W", Icon::Wind),
-    (Tool::Blast, "Blast", "B", Icon::Blast),
-    (Tool::Mic, "Mic", "M", Icon::Mic),
+    (Tool::Pressure, "Pressure", "P", Icon::Pressure),
     (Tool::Spark, "Spark", "K", Icon::Spark),
     (Tool::Lightning, "Lightning", "L", Icon::Lightning),
 ];
 
-/// The views, in key order (1..7).
-pub(super) const VIEWS: [(Style, &str); 7] =
-    [(Style::Smooth, "Shaders"), (Style::Squares, "Pixel"), (Style::Heat, "Heat"), (Style::Stress, "Stress"), (Style::Air, "Air"), (Style::Sound, "Sound"), (Style::Flow, "Flow")];
+/// The views, in key order (the readouts from 3).
+pub(super) const VIEWS: [(Style, &str, Icon); 5] = [
+    (Style::Smooth, "Normal: no readout", Icon::ViewNormal),
+    (Style::Heat, "Heat   3", Icon::ViewHeat),
+    (Style::Stress, "Stress: how hard each bond pulls or pushes   4", Icon::ViewStress),
+    (Style::Air, "Air: pressure and wind   5", Icon::ViewAir),
+    (Style::Flow, "Flow: how everything moves   6", Icon::ViewFlow),
+];
+/// The looks: shaded, or a flat square per particle.
+const LOOKS: [&str; 2] = ["Shaders", "Pixel"];
+/// Width of each look's half of the switch.
+const LOOK_W: f32 = 64.0;
 
 /// The right rail's icons: the material categories.
-const RAIL_ICONS: [Icon; 8] = [Icon::Powder, Icon::Liquids, Icon::Solid, Icon::Fire, Icon::Gas, Icon::Electricity, Icon::Radiation, Icon::Special];
+/// How often (seconds) the frame rate readout changes.
+const FPS_EVERY: f32 = 0.5;
+
+const RAIL_ICONS: [Icon; 9] = [Icon::Powder, Icon::Liquids, Icon::Solid, Icon::Flexible, Icon::Fire, Icon::Gas, Icon::Electricity, Icon::Radiation, Icon::Special];
 
 /// Whether a tool (or material) can be used now: on the GPU engine, only what it does so far
 /// (see gpu.rs); the rest show greyed out.
 pub(super) fn tool_ok(t: Tool) -> bool {
     match t {
         Tool::Paint(m) => crate::gpu::usable(m),
-        Tool::Erase | Tool::Fling | Tool::Drag | Tool::Temperature | Tool::Wind | Tool::Blast | Tool::Spark | Tool::Lightning => true,
+        Tool::Erase | Tool::Fling | Tool::Drag | Tool::Temperature | Tool::Wind | Tool::Spark | Tool::Lightning => true,
+        // (Only the GPU engine's air holds a pressure to set.)
+        Tool::Pressure => crate::gpu::active(),
         _ => !crate::gpu::active(),
     }
 }
 
 /// Dims a button that can't be used yet.
 fn dim(r: Rect) {
-    draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.05, 0.06, 0.08, 0.72));
+    ui::fill(r, Color::new(ui::th().bg.r, ui::th().bg.g, ui::th().bg.b, 0.72));
 }
 
 /// The mouse button whose material Alt + scroll steps through the states of (and the key
@@ -131,6 +145,13 @@ pub(super) struct Hud {
     pub creation_name: String,
     /// Typing a world size in Settings: which box (0 width, 1 height), and what's in them.
     size_edit: Option<usize>,
+    /// A world size box being dragged left or right: which, where the mouse went down, and
+    /// the number it started at.
+    size_scrub: Option<(usize, f32, i32)>,
+    /// The frame rate shown, and the frames and time counted toward the next reading (it
+    /// changes every `FPS_EVERY` seconds, the average over that time, so it can be read).
+    fps_shown: i32,
+    fps_count: (u32, f32),
     size_text: [String; 2],
     size_apply: bool,
     save_now: bool,
@@ -142,8 +163,14 @@ pub(super) struct Hud {
     gauge_seen: f32,
     /// The Spark tool's settings, while they show (the tool is on a button).
     spark_panel: Option<Rect>,
+    /// The pressure gauge's panel, while it shows (the Pressure tool is on a button), and how
+    /// much it shows (as `gauge_seen`).
+    press_gauge: Option<Rect>,
+    press_seen: f32,
     /// The wave machine's controls, while they show (the world has a wave paddle).
     wave_panel: Option<Rect>,
+    /// The hover card's opacity slider was moved: remember it once it's let go.
+    card_dirty: bool,
 }
 
 /// One cell of a Makes or Eats row.
@@ -203,6 +230,9 @@ impl Hud {
             r.push(g);
         }
         if let Some(g) = self.spark_panel {
+            r.push(g);
+        }
+        if let Some(g) = self.press_gauge {
             r.push(g);
         }
         if let Some(g) = self.wave_panel {
@@ -425,13 +455,14 @@ const KIT_HEAD: f32 = 22.0;
 const PANEL_W: f32 = 236.0;
 const MAX_RESULTS: usize = 8;
 /// Settings pop-up width and height, and the scenes pop-up's grid.
-const SETTINGS_W: f32 = 300.0;
-const SETTINGS_H: f32 = 628.0;
+const SETTINGS_W: f32 = 340.0;
+const SETTINGS_H: f32 = 756.0;
 const SCENE_W: f32 = 96.0;
 
 /// Where the top bar's controls sit (shared by drawing and by hit-testing).
 struct TopLayout {
     search: Rect,
+    looks: [Rect; 2],
     views: [Rect; VIEWS.len()],
     gear: Rect,
     scenes: Rect,
@@ -450,15 +481,18 @@ fn top_layout() -> TopLayout {
     let window = crate::frame::custom().then(|| std::array::from_fn(|k| Rect::new(w - WINDOW_BUTTON * (3 - k) as f32, 0.0, WINDOW_BUTTON, TITLE)));
     // The views at the left; the settings at the far right, with Creations and Scenes left
     // of it; the search in the middle of the bar (or of the room left between them).
-    let vw = 64.0;
-    let views = std::array::from_fn(|k| b(8.0 + k as f32 * (vw + 3.0), vw));
+    // (The look switch, then the readouts as one joined row of icons.)
+    let looks = std::array::from_fn(|k| b(8.0 + k as f32 * LOOK_W, LOOK_W));
+    let vx = 8.0 + 2.0 * LOOK_W + 12.0;
+    let vw = bh + 6.0;
+    let views = std::array::from_fn(|k| b(vx + k as f32 * vw, vw));
     let gear = b(w - 8.0 - 34.0, 34.0);
     let scenes = b(gear.x - 6.0 - 88.0, 88.0);
     let creations = b(scenes.x - 6.0 - 106.0, 106.0);
-    let (left, right) = (8.0 + VIEWS.len() as f32 * (vw + 3.0) + 16.0, creations.x - 16.0);
+    let (left, right) = (vx + VIEWS.len() as f32 * vw + 16.0, creations.x - 16.0);
     let sw = (right - left).min(280.0).max(120.0);
     let search = b((w * 0.5 - sw * 0.5).clamp(left, (right - sw).max(left)), sw);
-    TopLayout { search, views, gear, scenes, creations, window }
+    TopLayout { search, looks, views, gear, scenes, creations, window }
 }
 
 /// Where the playback controls sit, at the right of the bottom bar: right to left from the
@@ -506,7 +540,7 @@ fn scenes_rect() -> Rect {
 /// A button showing an icon (and its name when hovered). True when clicked.
 fn icon_button(ui: &mut Ui, hud: &mut Hud, r: Rect, icon: Icon, name: &str, active: bool, enabled: bool) -> bool {
     let clicked = if enabled { ui.button(r, "", active) } else { ui.button_if(r, "", false) };
-    let col = if enabled { ui::TEXT } else { Color::new(ui::MUTED.r, ui::MUTED.g, ui::MUTED.b, 0.5) };
+    let col = if !enabled { Color::new(ui::th().muted.r, ui::th().muted.g, ui::th().muted.b, 0.5) } else if active { ui::th().lit } else { ui::th().text };
     icons::draw(icon, vec2(r.x + r.w * 0.5, r.y + r.h * 0.5), r.h * 0.62, col);
     if ui.over(r) {
         hud.tip_under(name, r);
@@ -516,9 +550,7 @@ fn icon_button(ui: &mut Ui, hud: &mut Hud, r: Rect, icon: Icon, name: &str, acti
 
 /// A panel's background.
 fn panel(r: Rect) {
-    draw_rectangle(r.x + 3.0, r.y + 4.0, r.w, r.h, Color::new(0.0, 0.0, 0.0, 0.35));
-    draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.12, 0.13, 0.165, 0.97));
-    draw_rectangle_lines(r.x, r.y, r.w, r.h, 1.0, Color::new(1.0, 1.0, 1.0, 0.08));
+    ui::window(r, 1.0);
 }
 
 /// What the hover card shows.
@@ -539,7 +571,7 @@ pub(super) struct Info {
 }
 
 /// Draw and handle the whole UI for this frame.
-pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Style, params: &mut Params, wave: &mut Option<crate::sim::WavePaddle>, history: &History, audio: AudioState, info: &Info) -> Actions {
+pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Style, pixel: &mut bool, params: &mut Params, wave: &mut Option<crate::sim::WavePaddle>, breeze: &mut Option<crate::sim::Breeze>, history: &History, audio: AudioState, info: &Info) -> Actions {
     let mut act = Actions::default();
     hud.tip = None;
     let (w, h) = (screen_width(), screen_height());
@@ -547,20 +579,22 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     // The hover card, beside the cursor (kept on screen).
     if !info.probe.is_empty() {
         let lines: Vec<&str> = info.probe.lines().collect();
-        let wide = lines.iter().map(|l| measure_text(l, None, 16, 1.0).width).fold(0.0, f32::max);
+        let wide = lines.iter().map(|l| ui::measure(l, (16) as f32).width).fold(0.0, f32::max);
         let (cw, ch) = (wide + 18.0, 8.0 + 20.0 * lines.len() as f32);
         let mut x = info.cursor.x + 18.0;
         let mut y = info.cursor.y + 18.0;
-        if x + cw > w - 4.0 {
+        // (Kept clear of the bars, which are drawn over it: past the strip it goes above the
+        // cursor instead, past the right rail to its left.)
+        if x + cw > w - RAIL - 4.0 {
             x = info.cursor.x - 18.0 - cw;
         }
-        if y + ch > h - 4.0 {
+        if y + ch > floor_y() - 4.0 {
             y = info.cursor.y - 18.0 - ch;
         }
-        let r = Rect::new(x.max(4.0), y.max(4.0), cw, ch);
-        panel(r);
+        let r = Rect::new(x.max(RAIL + 4.0), y.max(top() + 4.0), cw, ch);
+        ui::window(r, ui::card().opacity);
         for (n, l) in lines.iter().enumerate() {
-            draw_text(l, r.x + 9.0, r.y + 18.0 + 20.0 * n as f32, 16.0, if n == 0 { ui::TEXT } else { ui::MUTED });
+            ui::text(l, r.x + 9.0, r.y + 18.0 + 20.0 * n as f32, 16.0, if n == 0 { ui::th().text } else { ui::th().muted });
         }
     }
 
@@ -579,11 +613,11 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         // Each row grows towards full size the nearer the highlight is to it.
         let near = |i: usize| (1.0 - (i as f32 - hud.key_at).abs()).clamp(0.0, 1.0);
         let row_h = |i: usize| 20.0 + 14.0 * near(i);
-        let widest = fam.states.iter().map(|s| measure_text(s.name(), None, 20, 1.0).width).fold(0.0, f32::max);
+        let widest = fam.states.iter().map(|s| ui::measure(s.name(), (20) as f32).width).fold(0.0, f32::max);
         let hint = n > 1;
         let tall = (0..n).map(row_h).sum::<f32>() + 3.0 * (n - 1) as f32 + 12.0 + if hint { 18.0 } else { 0.0 };
         let back = Rect::new(info.world.x + 10.0, info.world.y + 10.0, widest + 58.0, tall);
-        draw_rectangle(back.x, back.y, back.w, back.h, Color::new(0.06, 0.07, 0.09, 0.4));
+        ui::fill(back, Color::new(ui::th().bg.r, ui::th().bg.g, ui::th().bg.b, 0.55));
         let mut y = back.y + 6.0;
         for (i, &s) in fam.states.iter().enumerate() {
             let (rh, t) = (row_h(i), near(i));
@@ -593,11 +627,11 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
             draw_rectangle(back.x + 8.0, y + 4.0, side, side, Color::new(col.r, col.g, col.b, a));
             draw_rectangle_lines(back.x + 8.0, y + 4.0, side, side, 1.0, Color::new(0.0, 0.0, 0.0, 0.4 * a));
             let size = 14.0 + 6.0 * t;
-            draw_text(s.name(), back.x + 16.0 + side, y + rh * 0.5 + size * 0.32, size, Color::new(ui::TEXT.r, ui::TEXT.g, ui::TEXT.b, a));
+            ui::text(s.name(), back.x + 16.0 + side, y + rh * 0.5 + size * 0.32, size, Color::new(ui::th().text.r, ui::th().text.g, ui::th().text.b, a));
             y += rh + 3.0;
         }
         if hint {
-            draw_text("Alt + scroll", back.x + 10.0, back.y + back.h - 8.0, 14.0, Color::new(ui::MUTED.r, ui::MUTED.g, ui::MUTED.b, 0.6));
+            ui::text("Alt + scroll", back.x + 10.0, back.y + back.h - 8.0, 14.0, Color::new(ui::th().muted.r, ui::th().muted.g, ui::th().muted.b, 0.6));
         }
     } else {
         hud.key_family = None;
@@ -611,22 +645,40 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         hud.wave_panel = Some(r);
         panel(r);
         let mid = r.y + r.h * 0.5;
-        draw_text("WAVE MACHINE", r.x + 12.0, mid + 5.0, 15.0, ui::MUTED);
+        ui::text("WAVE MACHINE", r.x + 12.0, mid + 5.0, 15.0, ui::th().muted);
         if ui.button(Rect::new(r.x + 124.0, r.y + 5.0, 56.0, r.h - 10.0), if p.on { "On" } else { "Off" }, p.on) {
             p.on = !p.on;
         }
-        draw_text(&format!("Push {:2.0}", p.reach), r.x + 196.0, mid + 5.0, 16.0, ui::TEXT);
+        ui::text(&format!("Push {:2.0}", p.reach), r.x + 196.0, mid + 5.0, 16.0, ui::th().text);
         ui.slider(9, Rect::new(r.x + 266.0, mid - 9.0, 130.0, 18.0), &mut p.reach, 2.0, 40.0);
-        draw_text(&format!("Swing {:.1} s", p.period), r.x + 416.0, mid + 5.0, 16.0, ui::TEXT);
+        ui::text(&format!("Swing {:.1} s", p.period), r.x + 416.0, mid + 5.0, 16.0, ui::th().text);
         ui.slider_log(10, Rect::new(r.x + 512.0, mid - 9.0, 134.0, 18.0), &mut p.period, 0.8, 8.0);
         if ui.over(r) {
             hud.tip("Push: how far the paddle moves (taller waves). Swing: seconds per push and back (longer: longer waves)", vec2(r.x, r.y + r.h + 4.0));
         }
     }
+    // (Or the steady wind's: on or off, how fast, and how close to the water it's driven.)
+    if let Some(b) = breeze.as_mut() {
+        let r = Rect::new(info.world.x + info.world.w * 0.5 - 330.0, info.world.y + 8.0, 660.0, 34.0);
+        hud.wave_panel = Some(r);
+        panel(r);
+        let mid = r.y + r.h * 0.5;
+        ui::text("WIND MACHINE", r.x + 12.0, mid + 5.0, 15.0, ui::th().muted);
+        if ui.button(Rect::new(r.x + 124.0, r.y + 5.0, 56.0, r.h - 10.0), if b.on { "On" } else { "Off" }, b.on) {
+            b.on = !b.on;
+        }
+        ui::text(&format!("Speed {:3.0}", b.speed), r.x + 196.0, mid + 5.0, 16.0, ui::th().text);
+        ui.slider(9, Rect::new(r.x + 276.0, mid - 9.0, 120.0, 18.0), &mut b.speed, 0.0, 400.0);
+        ui::text(&format!("Clear {:2.0}", b.gap), r.x + 416.0, mid + 5.0, 16.0, ui::th().text);
+        ui.slider(10, Rect::new(r.x + 496.0, mid - 9.0, 150.0, 18.0), &mut b.gap, 1.0, 60.0);
+        if ui.over(r) {
+            hud.tip("Speed: the wind's speed, left to right. Clear: how far above the still water it is driven (the air below is left to the water)", vec2(r.x, r.y + r.h + 4.0));
+        }
+    }
 
     // --- Top bar ---
-    draw_rectangle(0.0, 0.0, w, top(), ui::PANEL);
-    draw_line(0.0, top(), w, top(), 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
+    draw_rectangle(0.0, 0.0, w, top(), ui::th().panel);
+    draw_rectangle(0.0, top() - 2.0, w, 2.0, ui::th().button);
     // The title strip: Crucible's mark and name (the window's buttons come later), on a
     // darker band; all of it but the buttons drags the window.
     if title() > 0.0 {
@@ -641,39 +693,51 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         });
         let ms = title() - 8.0;
         draw_texture_ex(mark, 12.0, 4.0, WHITE, DrawTextureParams { dest_size: Some(vec2(ms, ms)), ..Default::default() });
-        draw_text("Crucible", 12.0 + ms + 8.0, title() * 0.5 + 5.0, 17.0, ui::MUTED);
+        ui::text("Crucible", 12.0 + ms + 8.0, title() * 0.5 + 5.0, 17.0, ui::th().muted);
     }
     let t = top_layout();
     // Search box.
     {
         let s = t.search;
         let hot = ui.over(s);
-        draw_rectangle(s.x, s.y, s.w, s.h, Color::new(0.06, 0.065, 0.085, 1.0));
-        draw_rectangle_lines(s.x, s.y, s.w, s.h, 1.0, if hud.searching { ui::ACCENT } else if hot { ui::HOVER } else { ui::BUTTON });
-        icons::draw(Icon::Search, vec2(s.x + 14.0, s.y + s.h * 0.5), 14.0, ui::MUTED);
+        ui::fill(s, ui::th().bg);
+        ui::outline(s, 2.0, if hud.searching { ui::th().accent } else if hot { ui::th().border } else { ui::th().button });
+        icons::draw(Icon::Search, vec2(s.x + 14.0, s.y + s.h * 0.5), 14.0, ui::th().muted);
         let (text, col) = if hud.searching {
             let blink = if (get_time() * 2.0) as i64 % 2 == 0 { "|" } else { "" };
-            (format!("{}{}", hud.query, blink), ui::TEXT)
+            (format!("{}{}", hud.query, blink), ui::th().text)
         } else {
-            ("Search materials and tools   /".to_owned(), ui::MUTED)
+            ("Search materials and tools   /".to_owned(), ui::th().muted)
         };
-        draw_text(&text, s.x + 28.0, s.y + s.h * 0.5 + 5.0, 16.0, col);
+        ui::text(&text, s.x + 28.0, s.y + s.h * 0.5 + 5.0, 16.0, col);
         if hot && is_mouse_button_pressed(MouseButton::Left) && !hud.searching {
             hud.open_search();
         }
     }
-    // Views.
-    for (k, (s, name)) in VIEWS.iter().enumerate() {
-        if ui.button(t.views[k], &format!("{} {name}", k + 1), *style == *s) {
-            *style = *s;
+    // The look: a switch between shaders and pixels.
+    for (k, name) in LOOKS.iter().enumerate() {
+        if ui.button(t.looks[k], name, *pixel == (k == 1)) {
+            *pixel = k == 1;
         }
+        if ui.over(t.looks[k]) {
+            hud.tip_under(format!("{name}   {}", k + 1), t.looks[k]);
+        }
+    }
+    // The readouts over it, as icons (picked again: off).
+    for (k, (s, name, icon)) in VIEWS.iter().enumerate() {
+        if icon_button(ui, hud, t.views[k], *icon, name, *style == *s, true) {
+            *style = if *style == *s { Style::Smooth } else { *s };
+        }
+    }
+    if *style != Style::Smooth {
+        legend(*style);
     }
     if icon_button(ui, hud, t.gear, Icon::Gear, "World and sound settings", hud.popover == Popover::Settings, true) {
         hud.popover = if hud.popover == Popover::Settings { Popover::None } else { Popover::Settings };
     }
     // An update waiting: a dot on the settings button (it is offered in there).
     if matches!(info.update, crate::update::State::Available { .. }) {
-        draw_circle(t.gear.x + t.gear.w - 5.0, t.gear.y + 5.0, 4.0, Color::new(0.95, 0.48, 0.06, 1.0));
+        draw_rectangle(t.gear.x + t.gear.w - 9.0, t.gear.y + 2.0, 7.0, 7.0, Color::new(0.95, 0.48, 0.06, 1.0));
         if ui.over(t.gear) {
             hud.tip("A newer Crucible is out: see Settings", vec2(t.gear.x - 120.0, t.gear.y + t.gear.h + 26.0));
         }
@@ -681,7 +745,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     if ui.button(t.scenes, "     Scenes", hud.popover == Popover::Scenes) {
         hud.popover = if hud.popover == Popover::Scenes { Popover::None } else { Popover::Scenes };
     }
-    icons::draw(Icon::Scenes, vec2(t.scenes.x + 16.0, t.scenes.y + t.scenes.h * 0.5), 14.0, ui::TEXT);
+    icons::draw(Icon::Scenes, vec2(t.scenes.x + 16.0, t.scenes.y + t.scenes.h * 0.5), 14.0, ui::th().text);
     if ui.over(t.scenes) {
         hud.tip("Load a test scene", vec2(t.scenes.x - 60.0, t.scenes.y + t.scenes.h + 4.0));
     }
@@ -695,7 +759,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     // The window's own buttons (Crucible draws its own frame), and where the bar's controls
     // are, so the rest of it drags the window.
     if let Some([min, max, close]) = t.window {
-        let line = Color::new(0.85, 0.88, 0.92, 1.0);
+        let line = ui::th().text;
         for (k, r) in [min, max, close].into_iter().enumerate() {
             let hot = ui.over(r);
             if hot {
@@ -726,6 +790,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         let controls: Vec<[f32; 4]> = [t.search, t.gear, t.scenes, t.creations, min, max, close]
             .iter()
             .chain(t.views.iter())
+            .chain(t.looks.iter())
             .map(|r| [r.x, r.y, r.w, r.h])
             .collect();
         crate::frame::set_bar(top(), controls);
@@ -733,8 +798,8 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
 
     // --- The left rail: the tools, stacked up from the bottom (smaller if the window is
     // short), each picked by whichever mouse button clicks it ---
-    draw_rectangle(0.0, top(), RAIL, h - top() - BOTTOM, ui::PANEL);
-    draw_line(RAIL, top(), RAIL, h - BOTTOM, 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
+    draw_rectangle(0.0, top(), RAIL, h - top() - BOTTOM, ui::th().panel);
+    draw_rectangle(RAIL - 2.0, top(), 2.0, h - top() - BOTTOM, ui::th().button);
     let pitch = ((h - top() - BOTTOM - 14.0) / TOOLS.len() as f32).clamp(22.0, 42.0);
     for (k, (tool, name, key, icon)) in TOOLS.into_iter().enumerate() {
         let r = Rect::new(7.0, h - BOTTOM - 2.0 - (TOOLS.len() - k) as f32 * pitch, RAIL - 14.0, pitch - 6.0);
@@ -746,7 +811,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
             }
         }
         let lit = held.iter().any(|&b| b);
-        icons::draw(icon, vec2(r.x + r.w * 0.5, r.y + r.h * 0.5), (r.h * 0.6).min(20.0), if lit { Color::new(1.0, 1.0, 1.0, 1.0) } else { ui::TEXT });
+        icons::draw(icon, vec2(r.x + r.w * 0.5, r.y + r.h * 0.5), (r.h * 0.6).min(20.0), if lit { ui::th().lit } else { ui::th().text });
         if !ok {
             dim(r);
         }
@@ -759,8 +824,8 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     // --- The right rail: the material categories, stacked up from the bottom; the one picked
     // shows its materials on the strip ---
     let rx = w - RAIL;
-    draw_rectangle(rx, top(), RAIL, h - top() - BOTTOM, ui::PANEL);
-    draw_line(rx, top(), rx, h - BOTTOM, 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
+    draw_rectangle(rx, top(), RAIL, h - top() - BOTTOM, ui::th().panel);
+    draw_rectangle(rx, top(), 2.0, h - top() - BOTTOM, ui::th().button);
     for k in 0..RAIL_ICONS.len() {
         let r = Rect::new(rx + 7.0, h - BOTTOM - 2.0 - (RAIL_ICONS.len() - k) as f32 * 42.0, RAIL - 14.0, 36.0);
         let (icon, name) = (RAIL_ICONS[k], Category::ALL[k].name());
@@ -770,12 +835,12 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         if ui.button(r, "", open) {
             hud.open = Some(k);
         }
-        icons::draw(icon, vec2(r.x + r.w * 0.5, r.y + r.h * 0.5), 22.0, if open { Color::new(1.0, 1.0, 1.0, 1.0) } else { ui::TEXT });
+        icons::draw(icon, vec2(r.x + r.w * 0.5, r.y + r.h * 0.5), 22.0, if open { ui::th().lit } else { ui::th().text });
         if holds && !open {
-            draw_circle(r.x + 4.0, r.y + 4.0, 3.0, ui::ACCENT);
+            draw_rectangle(r.x + 2.0, r.y + 2.0, 5.0, 5.0, ui::th().accent);
         }
         if ui.over(r) {
-            let tw = measure_text(name, None, 15, 1.0).width;
+            let tw = ui::measure(name, (15) as f32).width;
             hud.tip(name, vec2(r.x - tw - 20.0, r.y + 8.0));
         }
     }
@@ -784,8 +849,8 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     // code (as in Powder Toy), picked by whichever mouse button clicks it. When they don't all
     // fit, moving the mouse along the strip scrolls it. ---
     let strip = strip_rect();
-    draw_rectangle(strip.x, strip.y, strip.w, strip.h, ui::PANEL);
-    draw_line(strip.x, strip.y, strip.x + strip.w, strip.y, 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
+    draw_rectangle(strip.x, strip.y, strip.w, strip.h, ui::th().panel);
+    draw_rectangle(strip.x, strip.y, strip.w, 2.0, ui::th().button);
     // Each entry shows the state of it a mouse button holds (glass on sand's block, once
     // Alt + scroll has stepped sand to glass), else itself.
     let entries = Category::ALL[hud.open.unwrap_or(0).min(Category::ALL.len() - 1)].entries();
@@ -843,10 +908,12 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     let named = hovered.or(hud.shown.filter(|&(_, at)| get_time() - at < 3.0).map(|(m, _)| m));
     if let Some(m) = named {
         let text = if crate::gpu::usable(m) { format!("{}: {}", m.name(), m.about()) } else { format!("{}: coming to the GPU engine soon", m.name()) };
-        let tw = measure_text(&text, None, 16, 1.0).width;
+        let tw = ui::measure(&text, (16) as f32).width;
         let (tx, ty) = (strip.x + strip.w - 10.0 - tw, strip.y - 9.0);
-        draw_rectangle(tx - 8.0, ty - 17.0, tw + 16.0, 24.0, Color::new(0.0, 0.0, 0.0, 0.6));
-        draw_text(&text, tx, ty, 16.0, ui::TEXT);
+        let back = Rect::new(tx - 8.0, ty - 17.0, tw + 16.0, 24.0);
+        ui::fill(back, Color::new(ui::th().bg.r, ui::th().bg.g, ui::th().bg.b, 0.85));
+        ui::outline(back, 2.0, ui::th().border);
+        ui::text(&text, tx, ty, 16.0, ui::th().text);
     }
 
     // --- Clone's and Void's settings, while one of them is on a mouse button: what it makes
@@ -872,7 +939,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
                 let cr = Rect::new(x + (j % KIT_COLS) as f32 * (cw + 3.0), y + (j / KIT_COLS) as f32 * (CHIP_H + 3.0), cw, CHIP_H);
                 match *cell {
                     KitCell::Label => {
-                        draw_text(if void { "Eats" } else { "Makes" }, cr.x + 2.0, cr.y + 16.0, 15.0, ui::MUTED);
+                        ui::text(if void { "Eats" } else { "Makes" }, cr.x + 2.0, cr.y + 16.0, 15.0, ui::th().muted);
                     }
                     KitCell::All => {
                         ui.button(cr, "All", false);
@@ -904,10 +971,10 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
             y += cells.len().div_ceil(KIT_COLS) as f32 * (CHIP_H + 3.0);
             // Clone: how fast it makes them (an ooze to a jet).
             if !void {
-                draw_text("Flow", x + 2.0, y + 16.0, 15.0, ui::MUTED);
+                ui::text("Flow", x + 2.0, y + 16.0, 15.0, ui::th().muted);
                 let sr = Rect::new(x + cw + 3.0, y + 3.0, inner - cw - 3.0 - 44.0, CHIP_H - 6.0);
                 ui.slider_log(5, sr, &mut c.flow, machines::FLOW_MIN, machines::FLOW_MAX);
-                draw_text(&format!("{:.0}/s", c.flow), sr.x + sr.w + 6.0, y + 16.0, 15.0, ui::TEXT);
+                ui::text(&format!("{:.0}/s", c.flow), sr.x + sr.w + 6.0, y + 16.0, 15.0, ui::th().text);
                 if ui.over(Rect::new(x, y, inner, CHIP_H)) {
                     hud.tip("Particles a second from each open side: low oozes, high jets out", vec2(x - 300.0, y + CHIP_H + 4.0));
                 }
@@ -922,7 +989,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         let void = m0 == Material::Void;
         panel(r);
         let (x, y0) = (r.x + 8.0, r.y + 8.0);
-        draw_text(if void { "Void eats" } else { "Clone makes" }, x, y0 + 14.0, 16.0, ui::MUTED);
+        ui::text(if void { "Void eats" } else { "Clone makes" }, x, y0 + 14.0, 16.0, ui::th().muted);
         let kit = if void { c.eats } else { c.makes };
         let mut cells: Vec<Option<Material>> = Vec::new();
         if void {
@@ -961,10 +1028,10 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         let bar = Rect::new(RAIL + 22.0, floor_y() - 46.0 - bar_h, 22.0, bar_h);
         // As wide as what it shows: the marks beside the bar, and the temperature above it.
         let value = crate::scene::temperature_short(c.temperature);
-        let marks_right = bar.x + bar.w + 8.0 + measure_text("100k", None, 14, 1.0).width;
-        let value_right = bar.x + bar.w * 0.5 + 13.0 + measure_text(&value, None, 15, 1.0).width;
+        let marks_right = bar.x + bar.w + 8.0 + ui::measure("100k", (14) as f32).width;
+        let value_right = bar.x + bar.w * 0.5 + 13.0 + ui::measure(&value, (15) as f32).width;
         let left = bar.x - 12.0;
-        let switch_right = left + 6.0 + measure_text("Gradual", None, 14, 1.0).width + 18.0;
+        let switch_right = left + 6.0 + ui::measure("Gradual", (14) as f32).width + 18.0;
         let back = Rect::new(left, bar.y - 40.0, marks_right.max(value_right).max(switch_right) + 10.0 - left, bar_h + 80.0);
         // Faint (to see the world behind it) unless the mouse is on it.
         let near = ui.over(back) || ui.drag == Some(6);
@@ -972,9 +1039,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         hud.gauge_seen += (goal - hud.gauge_seen) * (1.0 - (-12.0 * get_frame_time()).exp());
         let a = hud.gauge_seen;
         let fade = |c: Color| Color::new(c.r, c.g, c.b, c.a * a);
-        draw_rectangle(back.x + 3.0, back.y + 4.0, back.w, back.h, fade(Color::new(0.0, 0.0, 0.0, 0.35)));
-        draw_rectangle(back.x, back.y, back.w, back.h, fade(Color::new(0.12, 0.13, 0.165, 0.97)));
-        draw_rectangle_lines(back.x, back.y, back.w, back.h, 1.0, fade(Color::new(1.0, 1.0, 1.0, 0.08)));
+        ui::window(back, a);
         hud.gauge = Some(back);
         let mut place = crate::sim::gauge_place(c.temperature);
         let grab = Rect::new(bar.x - 10.0, bar.y - 6.0, bar.w + 20.0, bar.h + 12.0);
@@ -995,28 +1060,28 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
             let (y0, y1) = (bar.y + bar.h * (1.0 - s1), bar.y + bar.h * (1.0 - s0));
             draw_rectangle(bar.x, y0, bar.w, y1 - y0 + 0.5, Color::new(r, g, b, a));
         }
-        draw_rectangle_lines(bar.x, bar.y, bar.w, bar.h, 1.0, fade(Color::new(1.0, 1.0, 1.0, 0.25)));
+        ui::outline(Rect::new(bar.x - 2.0, bar.y - 2.0, bar.w + 4.0, bar.h + 4.0), 2.0, fade(ui::th().border));
         // Marks along it.
         for (t, label) in [(crate::sim::ABSOLUTE_ZERO, "0 K"), (0.0, "0 C"), (100.0, "100"), (1000.0, "1k"), (100_000.0, "100k"), (crate::sim::HOTTEST, "15M")] {
             let y = bar.y + bar.h * (1.0 - crate::sim::gauge_place(t));
-            draw_line(bar.x + bar.w, y, bar.x + bar.w + 5.0, y, 1.0, fade(ui::MUTED));
-            draw_text(label, bar.x + bar.w + 8.0, y + 5.0, 14.0, fade(ui::MUTED));
+            draw_line(bar.x + bar.w, y, bar.x + bar.w + 5.0, y, 1.0, fade(ui::th().muted));
+            ui::text(label, bar.x + bar.w + 8.0, y + 5.0, 14.0, fade(ui::th().muted));
         }
         // Where it is set: a handle across it, and the temperature above.
         let y = bar.y + bar.h * (1.0 - place);
         draw_rectangle(bar.x - 5.0, y - 2.0, bar.w + 10.0, 4.0, fade(WHITE));
         draw_triangle(vec2(bar.x - 11.0, y - 6.0), vec2(bar.x - 11.0, y + 6.0), vec2(bar.x - 4.0, y), fade(WHITE));
         let [r, g, b] = crate::scene::heat_color(c.temperature);
-        draw_circle(bar.x + bar.w * 0.5, back.y + 16.0, 7.0, Color::new(r, g, b, a));
-        draw_text(&value, bar.x + bar.w * 0.5 + 13.0, back.y + 21.0, 15.0, fade(ui::TEXT));
+        ui::fill(Rect::new(bar.x + bar.w * 0.5 - 7.0, back.y + 9.0, 14.0, 14.0), Color::new(r, g, b, a));
+        ui::text(&value, bar.x + bar.w * 0.5 + 13.0, back.y + 21.0, 15.0, fade(ui::th().text));
         // Instant (straight to the temperature) or gradual (there over a few seconds).
         let switch = Rect::new(back.x + 6.0, bar.y + bar.h + 12.0, back.w - 12.0, 22.0);
         let hot = ui.over(switch);
-        let fill = if c.instant { ui::ACTIVE } else if hot { ui::HOVER } else { ui::BUTTON };
-        draw_rectangle(switch.x, switch.y, switch.w, switch.h, fade(fill));
+        let fill = if c.instant { ui::th().active } else if hot { ui::th().hover } else { ui::th().button };
+        ui::fill(switch, fade(fill));
         let label = if c.instant { "Instant" } else { "Gradual" };
-        let lw = measure_text(label, None, 14, 1.0).width;
-        draw_text(label, switch.x + (switch.w - lw) * 0.5, switch.y + 15.0, 14.0, fade(ui::TEXT));
+        let lw = ui::measure(label, (14) as f32).width;
+        ui::text(label, switch.x + (switch.w - lw) * 0.5, switch.y + 15.0, 14.0, fade(ui::th().text));
         if hot && ui.pressed {
             c.instant = !c.instant;
         }
@@ -1028,12 +1093,66 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         }
     }
 
+    // --- The pressure gauge: shown while the Pressure tool is on a button, at the bottom left
+    // (beside the temperature gauge, if that shows too). Drag it (or scroll over it) to set
+    // the pressure the tool brings the air to, from no air at all to `gas::PRESS_MAX`.
+    hud.press_gauge = None;
+    if c.tools.contains(&Tool::Pressure) && crate::gpu::active() {
+        let bar_h = (floor_y() - top() - 140.0).clamp(140.0, 320.0);
+        let x0 = hud.gauge.map_or(RAIL + 10.0, |g| g.x + g.w + 10.0);
+        let bar = Rect::new(x0 + 12.0, floor_y() - 18.0 - bar_h, 22.0, bar_h);
+        let value = press_text(c.pressure);
+        let marks_right = bar.x + bar.w + 8.0 + ui::measure("100 atm", (14) as f32).width;
+        let value_right = bar.x + bar.w * 0.5 + 13.0 + ui::measure(&value, (15) as f32).width;
+        let back = Rect::new(x0, bar.y - 40.0, marks_right.max(value_right) + 10.0 - x0, bar_h + 52.0);
+        let near = ui.over(back) || ui.drag == Some(11);
+        let goal = if near { 1.0 } else { 0.2 };
+        hud.press_seen += (goal - hud.press_seen) * (1.0 - (-12.0 * get_frame_time()).exp());
+        let a = hud.press_seen;
+        let fade = |c: Color| Color::new(c.r, c.g, c.b, c.a * a);
+        ui::window(back, a);
+        hud.press_gauge = Some(back);
+        let mut place = crate::gas::press_place(c.pressure);
+        let grab = Rect::new(bar.x - 10.0, bar.y - 6.0, bar.w + 20.0, bar.h + 12.0);
+        if ui.slider_vertical(11, grab, &mut place) {
+            c.pressure = snap_atm(crate::gas::press_atm(place));
+        }
+        if ui.over(back) {
+            let wheel = mouse_wheel().1;
+            if wheel != 0.0 {
+                c.pressure = snap_atm(crate::gas::press_atm(place + wheel.signum() * 0.01));
+            }
+        }
+        const SLICES: usize = 64;
+        for k in 0..SLICES {
+            let (s0, s1) = (k as f32 / SLICES as f32, (k + 1) as f32 / SLICES as f32);
+            let [r, g, b] = press_color(crate::gas::press_atm((s0 + s1) * 0.5));
+            let (y0, y1) = (bar.y + bar.h * (1.0 - s1), bar.y + bar.h * (1.0 - s0));
+            draw_rectangle(bar.x, y0, bar.w, y1 - y0 + 0.5, Color::new(r, g, b, a));
+        }
+        ui::outline(Rect::new(bar.x - 2.0, bar.y - 2.0, bar.w + 4.0, bar.h + 4.0), 2.0, fade(ui::th().border));
+        for (atm, label) in [(0.0, "vacuum"), (0.1, "0.1"), (1.0, "1 atm"), (10.0, "10"), (20.0, "20"), (100.0, "100 atm")] {
+            let y = bar.y + bar.h * (1.0 - crate::gas::press_place(atm));
+            draw_line(bar.x + bar.w, y, bar.x + bar.w + 5.0, y, 1.0, fade(ui::th().muted));
+            ui::text(label, bar.x + bar.w + 8.0, y + 5.0, 14.0, fade(ui::th().muted));
+        }
+        let y = bar.y + bar.h * (1.0 - place);
+        draw_rectangle(bar.x - 5.0, y - 2.0, bar.w + 10.0, 4.0, fade(WHITE));
+        draw_triangle(vec2(bar.x - 11.0, y - 6.0), vec2(bar.x - 11.0, y + 6.0), vec2(bar.x - 4.0, y), fade(WHITE));
+        let [r, g, b] = press_color(c.pressure);
+        ui::fill(Rect::new(bar.x + bar.w * 0.5 - 7.0, back.y + 9.0, 14.0, 14.0), Color::new(r, g, b, a));
+        ui::text(&value, bar.x + bar.w * 0.5 + 13.0, back.y + 21.0, 15.0, fade(ui::th().text));
+        if ui.over(back) {
+            hud.tip("What the Pressure tool brings the air to: drag, or scroll here (ice forms past 20 atm)", vec2(back.x + back.w + 8.0, back.y + 10.0));
+        }
+    }
+
     // --- The Spark tool's settings: shown while it is on a button, at the bottom left (beside
     // the temperature gauge, if that shows too): one spark per click or all the time, and the
     // voltage (which batteries use too).
     hud.spark_panel = None;
     if c.tools.contains(&Tool::Spark) {
-        let x0 = hud.gauge.map_or(RAIL + 10.0, |g| g.x + g.w + 10.0);
+        let x0 = hud.press_gauge.or(hud.gauge).map_or(RAIL + 10.0, |g| g.x + g.w + 10.0);
         let back = Rect::new(x0, floor_y() - 18.0 - 86.0, 196.0, 86.0);
         panel(back);
         hud.spark_panel = Some(back);
@@ -1049,7 +1168,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
                 hud.tip(tip, vec2(back.x + back.w + 8.0, r.y));
             }
         }
-        draw_text(&format!("Voltage {:.0}", params.voltage), back.x + 10.0, back.y + 72.0, 15.0, ui::MUTED);
+        ui::text(&format!("Voltage {:.0}", params.voltage), back.x + 10.0, back.y + 72.0, 15.0, ui::th().muted);
         let slider = Rect::new(back.x + 92.0, back.y + 60.0, back.w - 102.0, 18.0);
         ui.slider(8, slider, &mut params.voltage, crate::electric::MIN_VOLTS, crate::electric::MAX_VOLTS);
         params.voltage = params.voltage.round();
@@ -1059,21 +1178,21 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     }
 
     // --- Bottom bar ---
-    draw_rectangle(0.0, h - BOTTOM, w, BOTTOM, ui::PANEL);
-    draw_line(0.0, h - BOTTOM, w, h - BOTTOM, 1.0, Color::new(0.0, 0.0, 0.0, 0.6));
+    draw_rectangle(0.0, h - BOTTOM, w, BOTTOM, ui::th().panel);
+    draw_rectangle(0.0, h - BOTTOM, w, 2.0, ui::th().button);
     let by = h - BOTTOM + 7.0;
     let bh = BOTTOM - 14.0;
     let mut x = 10.0;
     for (k, label) in ["L", "R", "M"].iter().enumerate() {
         let text = format!("{label}  {}", tool_name(c.tools[k]));
-        let m = measure_text(&text, None, 16, 1.0);
+        let m = ui::measure(&text, (16) as f32);
         let r = Rect::new(x, by, m.width + 20.0, bh);
-        draw_rectangle(r.x, r.y, r.w, r.h, ui::BUTTON);
-        draw_rectangle_lines(r.x, r.y, r.w, r.h, 2.0, ui::SLOT_COLORS[k]);
+        ui::fill(r, ui::th().button);
+        ui::outline(r, 2.0, ui::SLOT_COLORS[k]);
         if let Tool::Paint(mat) = c.tools[k] {
             draw_rectangle(r.x + 4.0, r.y + 4.0, 4.0, r.h - 8.0, material_color(mat));
         }
-        draw_text(&text, r.x + 11.0, r.y + r.h * 0.5 + 5.0, 16.0, ui::TEXT);
+        ui::text(&text, r.x + 11.0, r.y + r.h * 0.5 + 5.0, 16.0, ui::th().text);
         x += r.w + 6.0;
     }
     if ui.over(Rect::new(10.0, by, x - 10.0, bh)) {
@@ -1088,9 +1207,9 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         }
         let (cx, cy, q) = (r.x + r.w * 0.5, r.y + r.h * 0.5, 6.0);
         match s {
-            Shape::Circle => draw_circle(cx, cy, q, ui::TEXT),
-            Shape::Square => draw_rectangle(cx - q, cy - q, 2.0 * q, 2.0 * q, ui::TEXT),
-            Shape::Triangle => draw_triangle(vec2(cx, cy - q), vec2(cx - q, cy + q), vec2(cx + q, cy + q), ui::TEXT),
+            Shape::Circle => draw_circle(cx, cy, q, ui::th().text),
+            Shape::Square => draw_rectangle(cx - q, cy - q, 2.0 * q, 2.0 * q, ui::th().text),
+            Shape::Triangle => draw_triangle(vec2(cx, cy - q), vec2(cx - q, cy + q), vec2(cx + q, cy + q), ui::th().text),
         }
         if ui.over(r) {
             hud.tip(format!("{} brush  (Tab)", s.name()), vec2(r.x, by - 26.0));
@@ -1099,8 +1218,8 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     }
     x += 10.0;
     let size = format!("Size {:.0}", c.brush);
-    draw_text(&size, x, by + bh * 0.5 + 5.0, 16.0, ui::MUTED);
-    x += measure_text(&size, None, 16, 1.0).width + 10.0;
+    ui::text(&size, x, by + bh * 0.5 + 5.0, 16.0, ui::th().muted);
+    x += ui::measure(&size, (16) as f32).width + 10.0;
     ui.slider_log(1, Rect::new(x, by, 140.0, bh), &mut c.brush, 1.0, 60.0);
     let brush_end = x + 140.0;
     // The playback controls, at the right (see `play_layout`), and the stats left of them
@@ -1113,7 +1232,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         c.paused = true;
         act.step = true;
     }
-    draw_text(&format!("Time {:.2}x", c.time_scale), t.time_label.x, t.time_label.y, 16.0, ui::MUTED);
+    ui::text(&format!("Time {:.2}x", c.time_scale), t.time_label.x, t.time_label.y, 16.0, ui::th().muted);
     ui.slider_log(3, t.time, &mut c.time_scale, 0.05, 2.0);
     // The wheel over it: 0.01x a notch, for fine settings.
     let wheel = mouse_wheel().1;
@@ -1138,11 +1257,17 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
     }
     // (When the steps can't keep up, everything moves in slow motion: say so.)
     let behind = if info.speed < 0.9 { format!("   {:.0}% speed", info.speed * 100.0) } else { String::new() };
-    let stats = format!("{} fps   {} particles{behind}", info.fps, info.particles);
-    let m = measure_text(&stats, None, 15, 1.0);
+    hud.fps_count.0 += 1;
+    hud.fps_count.1 += get_frame_time();
+    if hud.fps_count.1 >= FPS_EVERY || hud.fps_shown == 0 {
+        hud.fps_shown = if hud.fps_count.1 > 0.0 { (hud.fps_count.0 as f32 / hud.fps_count.1).round() as i32 } else { info.fps };
+        hud.fps_count = (0, 0.0);
+    }
+    let stats = format!("{} fps   {} particles{behind}", hud.fps_shown, info.particles);
+    let m = ui::measure(&stats, (15) as f32);
     let sx = t.clear.x - m.width - 18.0;
     if sx > brush_end + 12.0 {
-        draw_text(&stats, sx, by + bh * 0.5 + 5.0, 15.0, ui::MUTED);
+        ui::text(&stats, sx, by + bh * 0.5 + 5.0, 15.0, ui::th().muted);
     }
 
     // --- Pop-ups ---
@@ -1164,7 +1289,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
             panel(r);
             let (x, inner) = (r.x + 8.0, r.w - 16.0);
             let mut y = r.y + 8.0;
-            draw_text("Click one to place it", x, y + 14.0, 15.0, ui::MUTED);
+            ui::text("Click one to place it", x, y + 14.0, 15.0, ui::th().muted);
             y += 24.0;
             let names = hud.creations.clone();
             for (k, (name, builtin)) in names.iter().enumerate() {
@@ -1186,7 +1311,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
                 y += ROW + 3.0;
             }
             y += 6.0;
-            draw_text(if hud.has_clip { "Save what you copied as:" } else { "Copy something (Ctrl+C) to save it" }, x, y + 14.0, 15.0, ui::MUTED);
+            ui::text(if hud.has_clip { "Save what you copied as:" } else { "Copy something (Ctrl+C) to save it" }, x, y + 14.0, 15.0, ui::th().muted);
             y += 22.0;
             let field = Rect::new(x, y, inner - 74.0, ROW);
             if ui.button(field, "", hud.naming) {
@@ -1195,7 +1320,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
             }
             let shown = if hud.creation_name.is_empty() && !hud.naming { "name".to_owned() } else { hud.creation_name.clone() };
             let caret = if hud.naming && (get_time() * 2.0) as i64 % 2 == 0 { "|" } else { "" };
-            draw_text(&format!("{shown}{caret}"), field.x + 8.0, field.y + field.h * 0.5 + 5.0, 16.0, if hud.creation_name.is_empty() { ui::MUTED } else { ui::TEXT });
+            ui::text(&format!("{shown}{caret}"), field.x + 8.0, field.y + field.h * 0.5 + 5.0, 16.0, if hud.creation_name.is_empty() { ui::th().muted } else { ui::th().text });
             let can = hud.has_clip && !hud.creation_name.trim().is_empty();
             let save = Rect::new(x + inner - 68.0, y, 68.0, ROW);
             if (ui.button_if(save, "Save", can) || hud.save_now) && can {
@@ -1213,7 +1338,7 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
         let found = hud.results();
         if found.is_empty() {
             let text = if hud.query.trim().is_empty() { "Type a name: sand, steam, copper, erase..." } else { "Nothing by that name" };
-            draw_text(text, r.x + 10.0, r.y + 22.0, 16.0, ui::MUTED);
+            ui::text(text, r.x + 10.0, r.y + 22.0, 16.0, ui::th().muted);
         }
         for (k, f) in found.iter().enumerate() {
             let b = Rect::new(r.x + 4.0, r.y + 4.0 + k as f32 * (ROW + 3.0), r.w - 8.0, ROW);
@@ -1235,11 +1360,13 @@ pub(super) fn draw(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, style: &mut Sty
 
     // --- Hover help, over everything ---
     if let Some((text, at, above)) = hud.tip.take() {
-        let m = measure_text(&text, None, 15, 1.0);
+        let m = ui::measure(&text, (15) as f32);
         let x = at.x.min(w - m.width - 16.0).max(2.0);
         let y = if at.y + 24.0 > h { above } else { at.y };
-        draw_rectangle(x, y, m.width + 12.0, 22.0, Color::new(0.0, 0.0, 0.0, 0.88));
-        draw_text(&text, x + 6.0, y + 16.0, 15.0, ui::TEXT);
+        let back = Rect::new(x, y, m.width + 12.0, 22.0);
+        ui::fill(back, Color::new(ui::th().bg.r, ui::th().bg.g, ui::th().bg.b, 0.94));
+        ui::outline(back, 2.0, ui::th().border);
+        ui::text(&text, x + 6.0, y + 16.0, 15.0, ui::th().text);
     }
     act
 }
@@ -1252,6 +1379,22 @@ fn settings(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, params: &mut Params, a
     let (row, gap) = (26.0, 4.0);
     let third = (w - 2.0 * gap) / 3.0;
     let mut y = r.y + 10.0;
+    // The UI's colours: step through the themes (remembered for next time).
+    ui.heading(x, y + 12.0, "COLOUR THEME");
+    y += 18.0;
+    {
+        let (n, k) = (ui::THEMES.len(), ui::theme_index());
+        if ui.button(Rect::new(x, y, row, row), "<", false) {
+            ui::set_theme((k + n - 1) % n);
+        }
+        if ui.button(Rect::new(x + row + gap, y, w - 2.0 * (row + gap), row), ui::th().name, true) {
+            ui::set_theme((k + 1) % n);
+        }
+        if ui.button(Rect::new(x + w - row, y, row, row), ">", false) {
+            ui::set_theme((k + 1) % n);
+        }
+    }
+    y += row + 10.0;
     ui.heading(x, y + 12.0, "EDGES");
     y += 18.0;
     for (k, (e, label)) in [(Edges::Walls, "Walls"), (Edges::Void, "No edge"), (Edges::Loop, "Loop")].iter().enumerate() {
@@ -1270,7 +1413,8 @@ fn settings(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, params: &mut Params, a
         }
     }
     y += row + 10.0;
-    // Any world size, typed in (in particles across and down): the world takes its shape.
+    // Any world size, typed in (in particles across and down), or dragged left and right on
+    // a box (a particle a pixel; Apply or Enter makes it so): the world takes its shape.
     ui.heading(x, y + 12.0, &format!("WORLD SIZE  (now {} x {} particles)", c.size_now.0, c.size_now.1));
     y += 18.0;
     let bw = 90.0;
@@ -1281,15 +1425,30 @@ fn settings(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, params: &mut Params, a
                 hud.size_text = [c.size_now.0.to_string(), c.size_now.1.to_string()];
             }
             hud.size_edit = Some(k);
+            let from = hud.size_text[k].parse::<i32>().unwrap_or([c.size_now.0, c.size_now.1][k] as i32);
+            hud.size_scrub = Some((k, ui.mx, from));
+            ui.drag = Some(30 + k as u32);
+        }
+        if let Some((sk, x0, from)) = hud.size_scrub {
+            if sk == k {
+                if ui.drag != Some(30 + k as u32) {
+                    hud.size_scrub = None;
+                } else if (ui.mx - x0).abs() > 3.0 {
+                    hud.size_text[k] = (from + (ui.mx - x0).round() as i32).clamp(32, 1280).to_string();
+                }
+            }
+        }
+        if ui.over(b) && hud.size_edit.is_none() {
+            hud.tip("Type a size, or drag left or right on it", vec2(b.x, b.y + b.h + 4.0));
         }
         let typing = hud.size_edit == Some(k);
-        draw_rectangle(b.x, b.y, b.w, b.h, ui::BUTTON);
-        draw_rectangle_lines(b.x, b.y, b.w, b.h, if typing { 2.0 } else { 1.0 }, if typing { ui::ACCENT } else { ui::MUTED });
+        draw_rectangle(b.x, b.y, b.w, b.h, ui::th().button);
+        ui::outline(b, 2.0, if typing { ui::th().accent } else { ui::th().border });
         let shown = if hud.size_edit.is_some() { hud.size_text[k].clone() } else { [c.size_now.0, c.size_now.1][k].to_string() };
         let caret = if typing && (get_time() * 2.0) as i64 % 2 == 0 { "|" } else { "" };
-        draw_text(&format!("{shown}{caret}"), b.x + 8.0, b.y + 18.0, 18.0, ui::TEXT);
+        ui::text(&format!("{shown}{caret}"), b.x + 8.0, b.y + 18.0, 18.0, ui::th().text);
         if k == 0 {
-            draw_text("x", b.x + bw + 11.0, b.y + 18.0, 18.0, ui::MUTED);
+            ui::text("x", b.x + bw + 11.0, b.y + 18.0, 18.0, ui::th().muted);
         }
     }
     let apply = Rect::new(x + 2.0 * (bw + 30.0), y, w - 2.0 * (bw + 30.0), row);
@@ -1352,7 +1511,7 @@ fn settings(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, params: &mut Params, a
     y += row + 12.0;
     // The environment's temperature: what everything drifts to and new things start at.
     let label = format!("Environment {:.0} C", params.ambient);
-    draw_text(&label, x, y + 14.0, 16.0, ui::MUTED);
+    ui::text(&label, x, y + 14.0, 16.0, ui::th().muted);
     let reset = Rect::new(x + w - 40.0, y - 2.0, 40.0, 22.0);
     ui.slider(7, Rect::new(x + 150.0, y + 2.0, w - 150.0 - 48.0, 18.0), &mut params.ambient, crate::sim::ABSOLUTE_ZERO, 400.0);
     params.ambient = params.ambient.round();
@@ -1361,19 +1520,51 @@ fn settings(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, params: &mut Params, a
     }
     y += 26.0;
     let label = format!("Pump power x{:.1}", params.pump_power);
-    draw_text(&label, x, y + 14.0, 16.0, ui::MUTED);
+    ui::text(&label, x, y + 14.0, 16.0, ui::th().muted);
     ui.slider_log(2, Rect::new(x + 130.0, y + 2.0, w - 136.0, 18.0), &mut params.pump_power, 0.1, 10.0);
     y += 26.0;
     if ui.button(Rect::new(x, y, row, row), "-", false) {
         params.substeps = params.substeps.saturating_sub(1).max(1);
     }
     let q = format!("Quality {}  (Up/Down)", params.substeps);
-    let m = measure_text(&q, None, 16, 1.0);
-    draw_text(&q, x + (w - m.width) * 0.5, y + 18.0, 16.0, ui::TEXT);
+    let m = ui::measure(&q, (16) as f32);
+    ui::text(&q, x + (w - m.width) * 0.5, y + 18.0, 16.0, ui::th().text);
     if ui.button(Rect::new(x + w - row, y, row, row), "+", false) {
         params.substeps = (params.substeps + 1).min(32);
     }
     y += row + 12.0;
+    // The cursor's hover card: which lines it shows, and how see-through its box is.
+    ui.heading(x, y + 12.0, "CURSOR INFO");
+    y += 18.0;
+    {
+        let mut card = ui::card();
+        let before = card;
+        for (k, (label, on)) in [("Particle", &mut card.particle), ("Air", &mut card.air), ("Gas mix", &mut card.mix)].into_iter().enumerate() {
+            let b = Rect::new(x + k as f32 * (third + gap), y, third, row);
+            if ui.button(b, label, *on) {
+                *on = !*on;
+            }
+            if ui.over(b) {
+                let tip = ["What's under the cursor, and how hot", "The air's temperature and pressure", "What the air under the brush is made of: 90% air, 10% steam"][k];
+                hud.tip(tip, vec2(b.x, b.y + b.h + 4.0));
+            }
+        }
+        y += row + 8.0;
+        let label = format!("Box opacity {:.0}%", card.opacity * 100.0);
+        ui::text(&label, x, y + 14.0, 16.0, ui::th().muted);
+        ui.slider(11, Rect::new(x + 150.0, y + 2.0, w - 150.0, 18.0), &mut card.opacity, 0.0, 1.0);
+        card.opacity = (card.opacity * 20.0).round() / 20.0;
+        let toggled = card.particle != before.particle || card.air != before.air || card.mix != before.mix;
+        hud.card_dirty |= card.opacity != before.opacity;
+        let save = toggled || (hud.card_dirty && ui.drag != Some(11));
+        if save {
+            hud.card_dirty = false;
+        }
+        if card != before || save {
+            ui::set_card(card, save);
+        }
+        y += 26.0;
+    }
     ui.heading(x, y + 12.0, "SOUND  (place a mic with the Mic tool)");
     y += 18.0;
     let label = match (audio, c.sound_on) {
@@ -1388,8 +1579,8 @@ fn settings(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, params: &mut Params, a
     ui.slider(4, Rect::new(sx, y + 4.0, x + w - 16.0 - sx, 18.0), &mut c.volume, 0.0, 2.0);
     let level = if let AudioState::Playing(l) = audio { l.clamp(0.0, 1.0) } else { 0.0 };
     let (mx, mh) = (x + w - 6.0, row);
-    draw_rectangle(mx, y, 6.0, mh, ui::BUTTON);
-    let col = if level > 0.9 { Color::new(1.0, 0.45, 0.3, 1.0) } else { ui::ACCENT };
+    draw_rectangle(mx, y, 6.0, mh, ui::th().button);
+    let col = if level > 0.9 { Color::new(1.0, 0.45, 0.3, 1.0) } else { ui::th().accent };
     draw_rectangle(mx, y + mh * (1.0 - level), 6.0, mh * level, col);
     y += row + 14.0;
     if ui.button(Rect::new(x, y, w, row), "Stats  (F3)", c.debug) {
@@ -1400,21 +1591,21 @@ fn settings(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, params: &mut Params, a
     use crate::update::State;
     ui.heading(x, y + 12.0, &format!("CRUCIBLE v{}", crate::update::VERSION));
     y += 18.0;
-    let note = |text: &str, col: Color| draw_text(text, x, y + 18.0, 15.0, col);
+    let note = |text: &str, col: Color| ui::text(text, x, y + 18.0, 15.0, col);
     let half = (w - gap) * 0.5;
     let button = Rect::new(x + w - half, y, half, row);
     match update {
         State::Idle => {
-            note("Updates", ui::MUTED);
+            note("Updates", ui::th().muted);
             if ui.button(button, "Check now", false) {
                 act.update_check = true;
             }
         }
         State::Checking => {
-            note("Checking for updates...", ui::MUTED);
+            note("Checking for updates...", ui::th().muted);
         }
         State::UpToDate => {
-            note("Up to date", ui::TEXT);
+            note("Up to date", ui::th().text);
             if ui.button(button, "Check again", false) {
                 act.update_check = true;
             }
@@ -1431,5 +1622,121 @@ fn settings(ui: &mut Ui, hud: &mut Hud, c: &mut Controls, params: &mut Params, a
                 act.update_check = true;
             }
         }
+    }
+}
+
+/// A Pressure tool setting, as shown: "vacuum", "0.35 atm", "4.2 atm", "65 atm".
+fn press_text(atm: f32) -> String {
+    if atm <= 0.0 {
+        "vacuum".to_string()
+    } else if atm < 1.0 {
+        format!("{atm:.2} atm")
+    } else if atm < 10.0 {
+        format!("{atm:.1} atm")
+    } else {
+        format!("{atm:.0} atm")
+    }
+}
+
+/// A gauge setting rounded as `press_text` shows it (so what is set is what it says).
+fn snap_atm(atm: f32) -> f32 {
+    if atm < 0.005 {
+        0.0
+    } else if atm < 1.0 {
+        (atm * 100.0).round() / 100.0
+    } else if atm < 10.0 {
+        (atm * 10.0).round() / 10.0
+    } else {
+        atm.round()
+    }
+}
+
+/// The pressure gauge's colours: deep blue at no air, grey at the open air's, through orange
+/// to white-hot red at the top.
+fn press_color(atm: f32) -> [f32; 3] {
+    let s = crate::gas::press_place(atm);
+    let one = crate::gas::press_place(1.0);
+    let mix = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    if s <= one {
+        mix([0.05, 0.08, 0.35], [0.55, 0.58, 0.62], s / one)
+    } else {
+        let t = (s - one) / (1.0 - one);
+        if t < 0.5 { mix([0.55, 0.58, 0.62], [0.95, 0.55, 0.15], t / 0.5) } else { mix([0.95, 0.55, 0.15], [1.0, 0.9, 0.85], (t - 0.5) / 0.5) }
+    }
+}
+
+/// What a readout's colours mean: a small key in the screen's lower left corner (beside the
+/// tool rail, above the bottom bars, wherever the world happens to sit).
+fn legend(style: Style) {
+    let t = ui::th();
+    let (title, foot): (&str, &str) = match style {
+        Style::Heat => ("Temperature", ""),
+        Style::Stress => ("Bond load", "Brighter: closer to breaking"),
+        Style::Air => ("Air pressure", "Arrows: the wind, brighter the faster"),
+        Style::Sound => ("Sound", "Brighter: louder"),
+        Style::Flow => ("Movement", "Streaks run the way things move"),
+        Style::Smooth => return,
+    };
+    let (w, h) = (280.0, if foot.is_empty() { 54.0 } else { 70.0 });
+    let r = Rect::new(RAIL + 10.0, floor_y() - h - 10.0, w, h);
+    ui::window(r, 0.92);
+    ui::text(title, r.x + 10.0, r.y + 18.0, 15.0, t.muted);
+    let bar = Rect::new(r.x + 10.0, r.y + 25.0, w - 20.0, 10.0);
+    // The bar's colour at a place along it (0..1), and the labels under it.
+    let slice = |f: f32| -> Color {
+        match style {
+            Style::Heat => {
+                let [r, g, b] = crate::scene::heat_color(crate::sim::gauge_temperature(f));
+                Color::new(r, g, b, 1.0)
+            }
+            Style::Stress => {
+                // (As the stress view draws a bond: blue squeezed, red stretched.)
+                let load = f * 2.0 - 1.0;
+                let k = load.abs().min(1.0).sqrt();
+                let (r, g, b) = if load >= 0.0 { (1.0, 0.25 + 0.5 * (1.0 - k), 0.2) } else { (0.25, 0.55 + 0.3 * (1.0 - k), 1.0) };
+                let a = 0.2 + 0.8 * k;
+                Color::new(r * a, g * a, b * a, 1.0)
+            }
+            Style::Air => {
+                // (As the air view tints the air: blue low, orange high.)
+                let p = f * 2.0 - 1.0;
+                let k = p.abs();
+                let (r, g, b) = if p > 0.0 { (1.0, 0.25 + 0.55 * k * k, 0.15) } else { (0.25, 0.5, 1.0) };
+                let a = if k < 0.08 { 0.0 } else { 0.1 + 0.5 * k };
+                Color::new(0.05 + (r - 0.05) * a, 0.05 + (g - 0.05) * a, 0.06 + (b - 0.06) * a, 1.0)
+            }
+            Style::Sound => {
+                let k = f.sqrt() * 0.9;
+                Color::new(0.43 * k, 0.88 * k, 1.0 * k, 1.0)
+            }
+            _ => Color::new(f, f, f * 0.9 + 0.1, 1.0),
+        }
+    };
+    const SLICES: usize = 56;
+    for k in 0..SLICES {
+        let f = (k as f32 + 0.5) / SLICES as f32;
+        let x0 = bar.x + bar.w * k as f32 / SLICES as f32;
+        draw_rectangle(x0, bar.y, bar.w / SLICES as f32 + 0.5, bar.h, slice(f));
+    }
+    ui::outline(Rect::new(bar.x - 2.0, bar.y - 2.0, bar.w + 4.0, bar.h + 4.0), 2.0, t.border);
+    let marks: Vec<(f32, &str)> = match style {
+        Style::Heat => vec![
+            (crate::sim::gauge_place(crate::sim::ABSOLUTE_ZERO), "0 K"),
+            (crate::sim::gauge_place(0.0), "0 C"),
+            (crate::sim::gauge_place(1000.0), "1000 C"),
+            (crate::sim::gauge_place(crate::sim::HOTTEST), "15M"),
+        ],
+        Style::Stress => vec![(0.0, "Squeezed"), (0.5, "None"), (1.0, "Stretched")],
+        Style::Air => vec![(0.0, "Low"), (0.5, "Normal"), (1.0, "High")],
+        Style::Sound => vec![(0.0, "Quiet"), (1.0, "Loud")],
+        _ => vec![(0.0, "Still"), (1.0, "Fast")],
+    };
+    for (f, label) in marks {
+        let m = ui::measure(label, 14.0);
+        let x = (bar.x + bar.w * f - m.width * 0.5).clamp(bar.x, bar.x + bar.w - m.width);
+        ui::text(label, x, bar.y + bar.h + 14.0, 14.0, t.text);
+    }
+    if !foot.is_empty() {
+        ui::text(foot, r.x + 10.0, r.y + h - 8.0, 14.0, t.muted);
     }
 }

@@ -594,9 +594,27 @@ pub fn beach_height(width: f32, x: f32) -> f32 {
 /// tank and break on a sand beach at the far end.
 pub fn waves(w: &mut World) {
     w.clear();
-    let (width, floor) = (w.width, w.height);
     let base = 3.0;
     w.wave = Some(crate::sim::WavePaddle::new(base, WAVE_REACH, WAVE_PERIOD));
+    tank(w, base);
+}
+
+/// The wind's speed (units a second) in the wind wave tank, and how far above the still water
+/// it is held to that speed (the air nearer the water is left to itself).
+pub const BREEZE_SPEED: f32 = 150.0;
+pub const BREEZE_GAP: f32 = 12.0;
+
+/// The same tank with no paddle, and a steady wind blowing down it from left to right (see
+/// `Breeze`): for watching wind raise waves.
+pub fn wind_waves(w: &mut World) {
+    w.clear();
+    tank(w, 1.0);
+    w.breeze = Some(crate::sim::Breeze::new(w.height - WAVE_DEPTH, crate::pressure::knob("BREEZE_SPEED", BREEZE_SPEED), crate::pressure::knob("BREEZE_GAP", BREEZE_GAP)));
+}
+
+/// The wave tank's water and beach, from `base` along.
+fn tank(w: &mut World, base: f32) {
+    let (width, floor) = (w.width, w.height);
     let sea = floor - WAVE_DEPTH;
     let beach = |x: f32| floor - beach_height(width, x);
     for p in World::lattice_points_pub(Vec2::new(base, sea.min(floor - BEACH_TOP)), Vec2::new(width, floor)) {

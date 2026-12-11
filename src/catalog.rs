@@ -17,6 +17,7 @@ pub enum Category {
     Powder,
     Liquids,
     Solid,
+    Flexible,
     Fire,
     Gas,
     Electricity,
@@ -25,14 +26,15 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 8] =
-        [Category::Powder, Category::Liquids, Category::Solid, Category::Fire, Category::Gas, Category::Electricity, Category::Radiation, Category::Special];
+    pub const ALL: [Category; 9] =
+        [Category::Powder, Category::Liquids, Category::Solid, Category::Flexible, Category::Fire, Category::Gas, Category::Electricity, Category::Radiation, Category::Special];
 
     pub fn name(self) -> &'static str {
         match self {
             Category::Powder => "Powder",
             Category::Liquids => "Liquids",
             Category::Solid => "Solid",
+            Category::Flexible => "Flexible",
             Category::Fire => "Fire",
             Category::Gas => "Gas",
             Category::Electricity => "Electricity",
@@ -48,7 +50,8 @@ impl Category {
         match self {
             Category::Powder => &[Sand, Gravel, Ash, CoalDust, Rust, Mortar, Salt],
             Category::Liquids => &[Water, Oil, Acid, Lye, SaltWater],
-            Category::Solid => &[Iron, Steel, Copper, Tin, Bronze, Sodium, Stone, Wood, Wax, Coal, Rubber, Brick, Ceramic, Glass, String, Fabric, PressedIce],
+            Category::Solid => &[Iron, Steel, Copper, Tin, Bronze, Sodium, Stone, Wood, Wax, Coal, Ceramic, Glass, PressedIce],
+            Category::Flexible => &[String, Fabric, Rubber, Brick],
             Category::Fire => &[Fire, Plasma, Gunpowder, Tnt],
             Category::Gas => &[CarbonDioxide, Steam, Oxygen, Hydrogen, Helium, Chlorine, Smoke],
             Category::Electricity => &[Battery],

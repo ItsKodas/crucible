@@ -16,7 +16,8 @@ struct GasParams {
     gx: u32,
     gy: u32,
     reset: u32,
-    // Walls leak air: the share of a cell's pressure seeping out a second per solid side.
+    // Walls leak air: how open to the air outside a solid side is (1: as open air, so pressure
+    // and waves pass out through it; 0: airtight, they reflect).
     leak: f32,
     cell: f32,
     dt: f32,
@@ -52,7 +53,8 @@ struct GasParams {
     edge: f32,
     // How much the air in a filled cell moves with what fills it (1: fully; 0: held still).
     follow: f32,
-    // 1: the world loops round (what leaves one side comes in the other), so the air does too.
+    // 1: the world loops round (what leaves one side comes in the other), so the air does too;
+    // 2: it has no edge (open to the air outside, so waves pass out); 0: walls.
     looped: f32,
     fix_c: vec4f,
     fix_d: vec4f,
@@ -110,7 +112,11 @@ fn src_of(i: u32, f: u32) -> vec4f {
 const AIR_MASS: f32 = 0.25;
 
 fn looped() -> bool {
-    return G.looped > 0.5;
+    return G.looped > 0.5 && G.looped < 1.5;
+}
+
+fn open_edge() -> bool {
+    return G.looped > 1.5;
 }
 
 fn idx(x: i32, y: i32) -> u32 {
@@ -373,7 +379,13 @@ fn carry(@builtin(global_invocation_id) id: vec3u) {
 // walls slamming into the air would squeeze up pressure from nothing, which would shove them
 // harder still.
 fn ghost_flow(x: i32, y: i32, here: vec2f) -> vec2f {
-    if (!inside(x, y) || is_solid(x, y)) {
+    // (Past an edge that lets air through, the flow carries straight on across it, so wind
+    // can blow in at one side and out at the other; part open, partly so.)
+    if (!inside(x, y)) {
+        let through = select(G.leak, 1.0, open_edge());
+        return here * (2.0 * through - 1.0);
+    }
+    if (is_solid(x, y)) {
         return -here;
     }
     return vel[idx(x, y)];
@@ -401,18 +413,7 @@ fn spread(@builtin(global_invocation_id) id: vec3u) {
     let from_edge = f32(min(min(c.x, i32(G.gx) - 1 - c.x), min(c.y, i32(G.gy) - 1 - c.y)));
     // (A looped world has no edge to the air outside.)
     let near = select(clamp(1.0 - from_edge / max(G.edge, 1.0), 0.0, 1.0), 0.0, looped());
-    // (Walls that leak air let pressure held against them seep away through them.)
-    var walls = 0.0;
-    if (G.leak > 0.0) {
-        let sides = array<vec2i, 4>(vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1));
-        for (var s = 0; s < 4; s++) {
-            let n = c + sides[s];
-            if (inside(n.x, n.y) && is_solid(n.x, n.y)) {
-                walls += 1.0;
-            }
-        }
-    }
-    let held = gb[i].w * exp(-(G.fade + G.edge_fade * near + G.leak * walls) * G.dt);
+    let held = gb[i].w * exp(-(G.fade + G.edge_fade * near) * G.dt);
     div[i] = held - G.dt * c2 * out + c2 * srcv[i].z;
     // (Starting from it: each pass keeps the total, so none of what came in is lost however
     // few passes there are; they spread it out.)
@@ -420,7 +421,10 @@ fn spread(@builtin(global_invocation_id) id: vec3u) {
 }
 
 // One Jacobi pass of (1 + 4k) p - k (sum of the four beside) = div, k = (dt c / cell)^2; walls
-// and the world's edge reflect (they take the cell's own pressure).
+// and the world's edge reflect (they take the cell's own pressure). A side open to the air
+// outside (a leaky wall, a world with no edge) lets air out through it at the speed a wave
+// carries it (pressure over c), which is what lets a wave pass on out rather than reflect:
+// dt c / cell of the cell's pressure, in place of that side's k.
 fn settle(i: u32, from_a: bool) {
     let c = cell_xy(i);
     if (is_solid(c.x, c.y)) {
@@ -430,22 +434,36 @@ fn settle(i: u32, from_a: bool) {
     var here = 0.0;
     if (from_a) { here = pa[i]; } else { here = pb[i]; }
     var sum = 0.0;
+    var open = 0.0;
     var offs = array<vec2i, 4>(vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1));
     for (var k = 0; k < 4; k++) {
         let o = offs[k];
         let n = c + o;
-        if (!inside(n.x, n.y) || is_solid(n.x, n.y)) {
-            sum += here;
+        if (!inside(n.x, n.y)) {
+            if (open_edge()) {
+                open += 1.0;
+            } else {
+                // (The world's walls: with leaky walls, they leak as any other wall does.)
+                open += G.leak;
+                sum += here * (1.0 - G.leak);
+            }
+        } else if (is_solid(n.x, n.y)) {
+            // (A leaky side: part open, part wall. Only solids marked 2 leak: not the Wall
+            // material, liquids or powders.)
+            let leak = select(0.0, G.leak, solid[idx(n.x, n.y)].x > 1.5);
+            open += leak;
+            sum += here * (1.0 - leak);
         } else if (from_a) {
             sum += pa[idx(n.x, n.y)];
         } else {
             sum += pb[idx(n.x, n.y)];
         }
     }
-    let k = pow(G.dt * G.sound / G.cell, 2.0);
+    let a = G.dt * G.sound / G.cell;
+    let k = a * a;
     let c2 = G.sound * G.sound;
     // (No less than no air at all.)
-    let next = max((div[i] + k * sum) / (1.0 + 4.0 * k), -c2);
+    let next = max((div[i] + k * sum) / (1.0 + (4.0 - open) * k + open * a), -c2);
     if (from_a) { pb[i] = next; } else { pa[i] = next; }
 }
 

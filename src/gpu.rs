@@ -473,6 +473,11 @@ impl Gpu {
             }
             None => (0.0, 0.0),
         };
+        // The steady wind, if there is one.
+        if let Some(b) = world.breeze {
+            let open = world.params.leaky || world.params.edges != crate::sim::Edges::Walls;
+            b.blow(&mut world.gas, world.width, open);
+        }
         let p = &world.params;
         let (rho0, grad_sum) = world.gpu_rest();
         let r = CELL;
@@ -1308,7 +1313,7 @@ impl GasGpu {
             gx: g.nx as u32,
             gy: g.ny as u32,
             reset: (g.reset || self.fresh) as u32,
-            leak: if p.leaky { crate::pressure::knob("WALL_LEAK", crate::gas::WALL_LEAK) } else { 0.0 },
+            leak: if p.leaky { crate::pressure::knob("WALL_OPEN", crate::gas::WALL_OPEN).clamp(0.0, 1.0) } else { 0.0 },
             cell: CELL,
             dt,
             ambient: p.ambient,
@@ -1344,7 +1349,11 @@ impl GasGpu {
             edge: EDGE_CELLS,
             _p1: [
                 std::env::var("AIR_FOLLOW").ok().and_then(|v| v.parse().ok()).unwrap_or(AIR_FOLLOW),
-                if p.edges == crate::sim::Edges::Loop { 1.0 } else { 0.0 },
+                match p.edges {
+                    crate::sim::Edges::Walls => 0.0,
+                    crate::sim::Edges::Loop => 1.0,
+                    crate::sim::Edges::Void => 2.0,
+                },
             ],
         };
         let b = self.bufs.as_ref().unwrap();

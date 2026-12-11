@@ -72,8 +72,8 @@ enum Tool {
     Drag,
     /// Blow air along the stroke (see air.rs).
     Wind,
-    /// A burst of air outward from the cursor, on each click.
-    Blast,
+    /// Bring the air under it to the pressure set on its gauge (GPU engine).
+    Pressure,
     /// Place (or move) the microphone.
     Mic,
     /// Spark the conductors under it (see electric.rs): once per click, or all the time it is
@@ -100,7 +100,7 @@ enum ClipMode {
 }
 
 /// Apply a tool once over a whole line or rectangle (when a Shift or Ctrl stroke ends).
-fn apply_once(world: &mut World, tool: Tool, area: &Area, target: f32, instant: bool) {
+fn apply_once(world: &mut World, tool: Tool, area: &Area, target: f32, instant: bool, atm: f32) {
     match tool {
         Tool::Paint(m) => {
             world.spawn_in(area, m);
@@ -128,7 +128,13 @@ fn apply_once(world: &mut World, tool: Tool, area: &Area, target: f32, instant: 
             let volts = world.params.voltage;
             world.spark_in(area, volts);
         }
-        Tool::Fling | Tool::Drag | Tool::Wind | Tool::Blast | Tool::Mic | Tool::Lightning => {}
+        // A third of a second of it held.
+        Tool::Pressure => {
+            if crate::gpu::active() {
+                world.gas.press_in(area, atm, 0.33);
+            }
+        }
+        Tool::Fling | Tool::Drag | Tool::Wind | Tool::Mic | Tool::Lightning => {}
     }
 }
 
@@ -164,7 +170,7 @@ fn draw_mic(p: Vec2, scale: f32, on: bool) {
 /// A starting scene: its button label, how to build it, and the world size it is built at
 /// (None: laid out for the normal size, and fitted to whatever size the world is).
 type Scene = (&'static str, fn(&mut World), Option<(u32, u32)>);
-pub(crate) const SCENES: [Scene; 19] = [
+pub(crate) const SCENES: [Scene; 20] = [
     ("Demo", scene::demo, None),
     ("Empty", World::clear, None),
     ("Smash", scene::ice_smash, None),
@@ -184,6 +190,7 @@ pub(crate) const SCENES: [Scene; 19] = [
     ("Demolition", scene::demolition, None),
     ("Harbour", scene::harbour, None),
     ("Waves", scene::waves, Some(scene::WAVES_SIZE)),
+    ("Wind waves", scene::wind_waves, Some(scene::WAVES_SIZE)),
 ];
 
 /// How finely the world is made: how many particles across the same screen (a share of the
@@ -262,6 +269,8 @@ struct Controls {
     flow: f32,
     /// What the temperature tool heats or cools things to (deg C; set on its gauge).
     temperature: f32,
+    /// What the pressure tool brings the air to (atmospheres; set on its gauge).
+    pressure: f32,
     /// The temperature tool sets things to its temperature at once (rather than bringing them
     /// there over a few seconds).
     instant: bool,
@@ -302,7 +311,7 @@ fn tool_name(t: Tool) -> &'static str {
         Tool::Fling => "Fling",
         Tool::Drag => "Drag",
         Tool::Wind => "Wind",
-        Tool::Blast => "Blast",
+        Tool::Pressure => "Pressure",
         Tool::Mic => "Mic",
         Tool::Spark => "Spark",
         Tool::Lightning => "Lightning",
@@ -324,6 +333,8 @@ enum AudioState {
 }
 
 pub async fn run() {
+    ui::load_font();
+    ui::load_settings();
     let mut world = World::new(WORLD_W, WORLD_H);
     scene::demo(&mut world);
 
@@ -342,6 +353,7 @@ pub async fn run() {
         eats: crate::machines::ALL,
         flow: crate::machines::FLOW,
         temperature: 1000.0,
+        pressure: 10.0,
         instant: false,
         constant: false,
         density: 1,
@@ -398,7 +410,7 @@ pub async fn run() {
         renderer.style = Style::Stress;
     }
     if args.iter().any(|a| a == "--squares") {
-        renderer.style = Style::Squares;
+        renderer.pixel = true;
     }
     if args.iter().any(|a| a == "--air") {
         renderer.style = Style::Air;
@@ -445,6 +457,7 @@ pub async fn run() {
             Some("empty") => "Empty",
             Some("harbour") => "Harbour",
             Some("waves") => "Waves",
+            Some("windwaves") => "Wind waves",
             _ => "Demo",
         };
         c.scene = SCENES.iter().position(|s| s.0 == name).unwrap_or(0);
@@ -489,7 +502,7 @@ pub async fn run() {
             "fling" => Some(Tool::Fling),
             "drag" => Some(Tool::Drag),
             "wind" => Some(Tool::Wind),
-            "blast" => Some(Tool::Blast),
+            "pressure" | "blast" => Some(Tool::Pressure),
             "mic" => Some(Tool::Mic),
             "spark" => Some(Tool::Spark),
             "lightning" => Some(Tool::Lightning),
@@ -573,6 +586,13 @@ pub async fn run() {
     }
 
     loop {
+        // Minimised, or behind a full-screen game: idle, so as not to take the computer from it
+        // (see `frame::idle`). (Screenshots never idle.)
+        if shot.is_none() && crate::frame::idle() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            next_frame().await;
+            continue;
+        }
         // The GPU engine ready: run on it (or, if no graphics card would do, on the CPU, with
         // everything back on offer). Screenshots wait for it.
         if gpu_loading.as_ref().is_some_and(|t| t.is_finished() || shot.is_some()) {
@@ -599,11 +619,16 @@ pub async fn run() {
         let mut undo = ctrl && !shift_held && is_key_pressed(KeyCode::Z);
         let mut redo = ctrl && (is_key_pressed(KeyCode::Y) || (shift_held && is_key_pressed(KeyCode::Z)));
         let hit = |k: KeyCode| !ctrl && !typing && is_key_pressed(k);
-        // 1-7: the views (as in Powder Toy).
-        let number_keys = [KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5, KeyCode::Key6, KeyCode::Key7];
-        for (k, key) in number_keys.iter().enumerate() {
-            if hit(*key) {
-                renderer.style = hud::VIEWS[k].0;
+        // 1 and 2: the look (shaders, pixels); 3-7: the readouts over it (again: off).
+        if hit(KeyCode::Key1) {
+            renderer.pixel = false;
+        }
+        if hit(KeyCode::Key2) {
+            renderer.pixel = true;
+        }
+        for (key, view) in [KeyCode::Key3, KeyCode::Key4, KeyCode::Key5, KeyCode::Key6].into_iter().zip(&hud::VIEWS[1..]) {
+            if hit(key) {
+                renderer.style = if renderer.style == view.0 { Style::Smooth } else { view.0 };
             }
         }
         if show_ui && hit(KeyCode::Slash) {
@@ -624,7 +649,7 @@ pub async fn run() {
         if hit(KeyCode::Tab) {
             c.shape = c.shape.next();
         }
-        for (key, tool) in [(KeyCode::H, Tool::Temperature), (KeyCode::E, Tool::Erase), (KeyCode::G, Tool::Fling), (KeyCode::D, Tool::Drag), (KeyCode::W, Tool::Wind), (KeyCode::B, Tool::Blast), (KeyCode::M, Tool::Mic), (KeyCode::K, Tool::Spark), (KeyCode::L, Tool::Lightning)] {
+        for (key, tool) in [(KeyCode::H, Tool::Temperature), (KeyCode::E, Tool::Erase), (KeyCode::G, Tool::Fling), (KeyCode::D, Tool::Drag), (KeyCode::W, Tool::Wind), (KeyCode::P, Tool::Pressure), (KeyCode::K, Tool::Spark), (KeyCode::L, Tool::Lightning)] {
             if hit(key) {
                 c.tools[0] = tool;
             }
@@ -646,7 +671,7 @@ pub async fn run() {
             world.params.substeps = world.params.substeps.saturating_sub(1).max(1);
         }
         if hit(KeyCode::V) {
-            renderer.style = if renderer.style == Style::Squares { Style::Smooth } else { Style::Squares };
+            renderer.pixel = !renderer.pixel;
         }
         if hit(KeyCode::S) {
             renderer.style = if renderer.style == Style::Stress { Style::Smooth } else { Style::Stress };
@@ -758,7 +783,7 @@ pub async fn run() {
         // Shift + drag draws a straight line, Ctrl + drag fills a rectangle, with whichever
         // button's tool: shown as an outline while held, applied once on release. Works for
         // painting, heat, freeze and erasing.
-        let shapeable = |t: Tool| matches!(t, Tool::Paint(_) | Tool::Temperature | Tool::Erase | Tool::Spark);
+        let shapeable = |t: Tool| matches!(t, Tool::Paint(_) | Tool::Temperature | Tool::Erase | Tool::Spark | Tool::Pressure);
         if shaped.is_none() && !over_ui && (shift_held || ctrl) {
             if let Some(k) = (0..3).find(|&k| pressed[k] && shapeable(c.tools[k])) {
                 let kind = if ctrl { StrokeKind::Rect } else { StrokeKind::Line };
@@ -777,7 +802,7 @@ pub async fn run() {
         if let (Some((_, _, k)), Some(area)) = (shaped, &shaped_area) {
             if !down[k] {
                 if hud::tool_ok(c.tools[k]) {
-                    apply_once(&mut world, c.tools[k], area, c.temperature, c.instant);
+                    apply_once(&mut world, c.tools[k], area, c.temperature, c.instant, c.pressure);
                 }
                 shaped = None;
             }
@@ -845,10 +870,10 @@ pub async fn run() {
                             world.lightning(mouse);
                         }
                     }
-                    // A burst of pressure on each click: it spreads out as a blast wave.
-                    Tool::Blast => {
-                        if pressed[k] {
-                            world.blast(mouse, c.brush.max(3.0), 40000.0);
+                    // The air under it brought to the gauge's pressure while held.
+                    Tool::Pressure => {
+                        if crate::gpu::active() {
+                            world.gas.press_in(&here, c.pressure, frame_dt);
                         }
                     }
                     // Click on the microphone to take it away; anywhere else puts it there
@@ -895,7 +920,7 @@ pub async fn run() {
             world.refresh_neighbors();
         }
         let t_render = Instant::now();
-        clear_background(ui::BG);
+        clear_background(ui::th().bg);
         draw_rectangle(view.ox, view.oy, world.width * view.scale, world.height * view.scale, Color::from_rgba(14, 16, 22, 255));
         // In slow motion steps come less often than frames: draw everything where it is
         // between the last step's start and end.
@@ -978,42 +1003,8 @@ pub async fn run() {
                 draw_poly_lines(x, y, sides, size, rot, (0.08 * view.scale).max(1.0), Color::new(1.0, 1.0, 1.0, 0.25));
             }
         }
-        // Cracks that haven't opened: one dark line along each (the stone is drawn solid
-        // across them; see mesh.rs), each touching pair's share a short stroke across its gap.
-        {
-            let w = (0.3 * view.scale).max(1.5);
-            let ink = Color::new(0.08, 0.07, 0.06, 0.85);
-            // Strong where the crack is a clean narrow break, fading out where it crumbles into
-            // debris. Each stroke is the shared edge of the two particles' cells, so
-            // neighbouring strokes link up into one line.
-            let half = crate::sim::DIAMETER / (2.0 * 3f32.sqrt());
-            let (pairs, damage) = crate::mesh::cracks(&world);
-            let mut strokes = Vec::new();
-            for (a, b) in pairs {
-                let d = damage[a].max(damage[b]);
-                let strength = ((crate::mesh::CLEAN_CRACK - d) / 0.2).clamp(0.0, 1.0);
-                if strength <= 0.0 {
-                    continue;
-                }
-                let (pa, pb) = (world.pos[a], world.pos[b]);
-                let mid = (pa + pb) * 0.5;
-                let across = (pb - pa).perp().normalize_or_zero() * half;
-                let (s, e) = (mid - across, mid + across);
-                strokes.push((Vec2::new(view.ox + s.x * view.scale, view.oy + s.y * view.scale), Vec2::new(view.ox + e.x * view.scale, view.oy + e.y * view.scale), strength));
-            }
-            // Drawn as a groove, in layers so strokes don't overlap each other's: a soft shadow
-            // spilling around it, the dark core, and the lower lip catching the light.
-            let lip = Vec2::new(0.0, w * 0.9);
-            for &(s, e, k) in &strokes {
-                draw_line(s.x, s.y, e.x, e.y, w * 2.6, Color::new(0.0, 0.0, 0.0, 0.18 * k));
-            }
-            for &(s, e, k) in &strokes {
-                draw_line(s.x + lip.x, s.y + lip.y, e.x + lip.x, e.y + lip.y, w * 0.6, Color::new(1.0, 0.96, 0.9, 0.16 * k));
-            }
-            for &(s, e, k) in &strokes {
-                draw_line(s.x, s.y, e.x, e.y, w, Color::new(ink.r, ink.g, ink.b, ink.a * k));
-            }
-        }
+        // Cracks, as lines (see cracks.rs).
+        crate::cracks::draw(&world, view.ox, view.oy, view.scale);
         for p in world.pins.values() {
             let (x, y) = (view.ox + p.x * view.scale, view.oy + p.y * view.scale);
             let r = (view.scale * 0.8).clamp(3.0, 7.0);
@@ -1061,11 +1052,11 @@ pub async fn run() {
             }
         };
         if let Some(text) = hint {
-            let m = measure_text(text, None, 16, 1.0);
+            let m = ui::measure(text, (16) as f32);
             let x = view.ox + world.width * view.scale * 0.5 - m.width * 0.5;
             let y = view.oy + 22.0;
             draw_rectangle(x - 10.0, y - 16.0, m.width + 20.0, 24.0, Color::new(0.08, 0.09, 0.11, 0.85));
-            draw_text(text, x, y, 16.0, Color::new(0.85, 0.9, 1.0, 1.0));
+            ui::text(text, x, y, 16.0, Color::new(0.85, 0.9, 1.0, 1.0));
         }        // The microphone (dimmed while sound is off).
         if let Some(m) = c.mic {
             draw_mic(vec2(view.ox + m.x * view.scale, view.oy + m.y * view.scale), view.scale, c.sound_on);
@@ -1073,8 +1064,9 @@ pub async fn run() {
         render_ms.add(t_render.elapsed().as_secs_f32() * 1000.0);
 
         // --- The UI ------------------------------------------------------------------------
+        let card = ui::card();
         let probe = (0..world.len())
-            .filter(|_| !over_ui)
+            .filter(|_| !over_ui && card.particle)
             .min_by(|&a, &b| world.pos[a].distance_squared(mouse).total_cmp(&world.pos[b].distance_squared(mouse)))
             .filter(|&i| world.pos[i].distance(mouse) < 2.0)
             .map(|i| match world.mat[i] {
@@ -1087,24 +1079,25 @@ pub async fn run() {
                 }
             })
             .unwrap_or_default();
-        // The air under the cursor: its temperature, pressure and what gas is in it (GPU engine).
-        let air = (!over_ui && crate::gpu::active()).then(|| world.gas.cell(mouse)).flatten().map(|k| {
+        // The air under the cursor: its temperature and pressure, and what it is made of over
+        // the brush (GPU engine): "90% air, 10% steam".
+        let air = (!over_ui && crate::gpu::active() && (card.air || card.mix)).then(|| world.gas.cell(mouse)).flatten().map(|k| {
             let g = &world.gas;
             let atm = crate::gas::atmospheres(g.b[k][3]);
-            let gas = crate::gas::GASES
-                .iter()
-                .map(|&(m, f, ch)| (m, g.field(f)[k][ch]))
-                .filter(|&(_, a)| a > 0.02)
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(m, _)| format!(", {}", m.name().to_lowercase()))
-                .unwrap_or_default();
-            format!("air {}, {atm:.2} atm{gas}", scene::temperature_text(g.b[k][0]))
+            let (gases, rest) = g.mix_in(&Area::Brush { c: mouse, r: c.brush, shape: c.shape });
+            let pct = |s: f32| if s < 0.01 { "<1%".to_string() } else { format!("{:.0}%", s * 100.0) };
+            let mut mix: Vec<(f32, std::string::String)> = gases.iter().map(|&(m, s)| (s, m.name().to_lowercase())).collect();
+            mix.push((rest, "air".to_string()));
+            mix.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mix: Vec<std::string::String> = mix.iter().filter(|x| x.0 >= 0.005).take(5).map(|(s, n)| format!("{} {n}", pct(*s))).collect();
+            let lines = [card.air.then(|| format!("air {}, {atm:.2} atm", scene::temperature_text(g.b[k][0]))), card.mix.then(|| mix.join(", "))];
+            lines.into_iter().flatten().collect::<Vec<_>>().join("\n")
         });
         let pressure = world.air.pressure_at(mouse);
         let probe = if let Some(air) = air {
             if probe.is_empty() { air } else { format!("{probe}
 {air}") }
-        } else if over_ui || pressure.abs() < 20.0 {
+        } else if over_ui || !card.air || pressure.abs() < 20.0 {
             probe
         } else if probe.is_empty() {
             format!("air pressure {pressure:+.0}")
@@ -1128,7 +1121,7 @@ pub async fn run() {
             };
             hud.creations = library.items.iter().map(|k| (k.name.clone(), k.builtin)).collect();
             hud.has_clip = clipboard.as_ref().is_some_and(|k| !k.is_empty());
-            let act = hud::draw(&mut ui, &mut hud, &mut c, &mut renderer.style, &mut world.params, &mut world.wave, &history, audio, &info);
+            let act = hud::draw(&mut ui, &mut hud, &mut c, &mut renderer.style, &mut renderer.pixel, &mut world.params, &mut world.wave, &mut world.breeze, &history, audio, &info);
             step_once |= act.step;
             undo |= act.undo;
             redo |= act.redo;
@@ -1253,7 +1246,7 @@ pub async fn run() {
             let x0 = view.ox + 8.0;
             draw_rectangle(x0, view.oy + 8.0, 900.0, 22.0 * lines.len() as f32 + 10.0, Color::new(0.0, 0.0, 0.0, 0.55));
             for (k, line) in lines.iter().enumerate() {
-                draw_text(line, x0 + 8.0, view.oy + 30.0 + 22.0 * k as f32, 20.0, ui::TEXT);
+                ui::text(line, x0 + 8.0, view.oy + 30.0 + 22.0 * k as f32, 20.0, ui::th().text);
             }
         } else {
             frame_ms.add(frame_dt * 1000.0);
@@ -1280,8 +1273,8 @@ pub async fn run() {
         }
         if c.paused && shot.is_none() {
             let t = "PAUSED";
-            let m = measure_text(t, None, 22, 1.0);
-            draw_text(t, view.ox + world.width * view.scale - m.width - 14.0, view.oy + 28.0, 22.0, ui::ACCENT);
+            let m = ui::measure(t, (22) as f32);
+            ui::text(t, view.ox + world.width * view.scale - m.width - 14.0, view.oy + 28.0, 22.0, ui::th().accent);
         }
 
         // --- Simulation: fixed 60 Hz steps ----------------------------------------------

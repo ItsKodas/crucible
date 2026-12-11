@@ -18,6 +18,17 @@ use macroquad::material::Material as Shader;
 const WATER_SPLAT: f32 = 2.6;
 const WALL_SPLAT: f32 = 3.0;
 const SAND_SPLAT: f32 = 3.0;
+/// Spray: a loose particle (water, sand, ash...) with few others near it isn't drawn as part of
+/// the body (as a blob, it read as a big drop, and a few together as froth): it is drawn as a
+/// fine fleck, streaked the way it's flying. All spray with `SPRAY_ALONE` or fewer others within
+/// a couple of diameters, none by `SPRAY_JOINED` (a body of water's surface has a dozen or
+/// more), part of each between. (Env SPRAY_ALONE, SPRAY_JOINED.)
+const SPRAY_ALONE: f32 = 3.0;
+const SPRAY_JOINED: f32 = 9.0;
+/// A spray fleck: how thick (diameters), and how long a streak it leaves (seconds of its
+/// flight; at least a dot). (Env SPRAY_WIDTH, SPRAY_STREAK.)
+const SPRAY_WIDTH: f32 = 0.45;
+const SPRAY_STREAK: f32 = 0.025;
 /// Field strength of one splat at its centre. The shaders cut the field at `T` (0.35), so a
 /// lone droplet still shows as a small drop, while a body of water saturates.
 const SPLAT_INTENSITY: f32 = 0.5;
@@ -801,12 +812,20 @@ void main() {
     if (steam < 0.004 && vap < 0.004) discard;
     vec2 wp = world_pos();
     float puff = vnoise(wp * 0.12 + vec2(0.0, time * 0.25)) * 0.6 + vnoise(wp * 0.31 - vec2(time * 0.15, 0.0)) * 0.4;
-    // Hot steam is clear vapour, faint; cooled it turns to cloud, thick and white.
-    float a_s = smoothstep(0.01, 0.6, steam) * (0.3 + 0.45 * puff) * mix(0.3, 1.15, f.a);
+    // Hot steam is clear vapour, faint; cooled it turns to cloud, thick and white, with puffy
+    // edges (a cloud hangs at about a sixth of a drop's worth in each cell before it rains, so
+    // it is full white well before that). (Thin steam still shows: a wisp spread over many
+    // cells is little in each.)
+    float full = mix(0.45, 0.18, f.a);
+    float body = pow(smoothstep(0.003, full, steam), mix(0.6, 0.8, f.a));
+    float edge = smoothstep(0.25, 0.75, body + (puff - 0.5) * 0.6 * f.a);
+    float haze = body * (0.3 + 0.35 * puff);
+    float a_s = mix(haze * 0.8, max(haze, min(edge * (0.75 + 0.25 * puff), 0.95)), f.a);
     float a_v = smoothstep(0.01, 0.6, vap) * (0.45 + 0.35 * puff);
     vec3 vc = mix(vec3(1.0, 0.42, 0.10), vec3(1.0, 0.86, 0.45), f.b / max(vap, 0.001));
     float a = max(a_s, a_v);
-    vec3 col = (vec3(0.90, 0.92, 0.95) * a_s + vc * a_v) / max(a_s + a_v, 0.001);
+    vec3 sc = mix(vec3(0.82, 0.85, 0.90), vec3(0.97, 0.98, 1.0) * (0.86 + 0.14 * puff), f.a);
+    vec3 col = (sc * a_s + vc * a_v) / max(a_s + a_v, 0.001);
     gl_FragColor = vec4(col, a);
 }
 "#;
@@ -915,8 +934,8 @@ fn glow(t: f32) -> f32 {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Style {
+    /// The plain look (shaders or pixels, see `Renderer::pixel`), no readout over it.
     Smooth,
-    Squares,
     /// Every particle coloured by its temperature.
     Heat,
     /// The normal look with every ice bond drawn on top, coloured by its load.
@@ -984,6 +1003,8 @@ pub struct Renderer {
     gas_tex: Option<(Texture2D, Image, Texture2D, Image, Texture2D, Image, Texture2D, Image)>,
     detail: Option<(RenderTarget, u32, u32)>,
     pub style: Style,
+    /// The look under any readout: shaded (false), or a flat square per particle (true).
+    pub pixel: bool,
     /// The flow view's patches: across, down, each one's velocity (eased over frames), and
     /// its fixed noise.
     flow: (usize, usize, Vec<Vec2>, Vec<f32>),
@@ -1225,6 +1246,7 @@ impl Renderer {
             gas_tex: None,
             detail: None,
             style: Style::Smooth,
+            pixel: false,
             flow: (0, 0, Vec::new(), Vec::new()),
             tracers: Vec::new(),
             dice: 0x1234_5678,
@@ -1236,28 +1258,34 @@ impl Renderer {
     /// Draw the world into the rectangle at (ox, oy), `scale` screen pixels per world unit.
     pub fn draw(&mut self, world: &World, ox: f32, oy: f32, scale: f32) {
         match self.style {
-            Style::Squares => {
-                self.draw_pixels(world, ox, oy, scale);
-                self.draw_gas(world, ox, oy, scale);
-            }
             Style::Heat => draw_squares(world, ox, oy, scale, |_| true, true),
+            Style::Smooth => self.draw_look(world, ox, oy, scale),
             Style::Stress => {
-                self.draw_smooth(world, ox, oy, scale);
+                self.draw_look(world, ox, oy, scale);
                 draw_stress(world, ox, oy, scale);
             }
-            Style::Smooth => self.draw_smooth(world, ox, oy, scale),
             Style::Air => {
-                self.draw_smooth(world, ox, oy, scale);
+                self.draw_look(world, ox, oy, scale);
                 draw_wind(world, ox, oy, scale);
             }
             Style::Sound => {
-                self.draw_smooth(world, ox, oy, scale);
+                self.draw_look(world, ox, oy, scale);
                 draw_sound(world, ox, oy, scale);
             }
             Style::Flow => {
-                self.draw_smooth(world, ox, oy, scale);
+                self.draw_look(world, ox, oy, scale);
                 self.draw_flow(world, ox, oy, scale);
             }
+        }
+    }
+
+    /// The world in the look picked: shaded, or a flat square per particle.
+    fn draw_look(&mut self, world: &World, ox: f32, oy: f32, scale: f32) {
+        if self.pixel {
+            self.draw_pixels(world, ox, oy, scale);
+            self.draw_gas(world, ox, oy, scale);
+        } else {
+            self.draw_smooth(world, ox, oy, scale);
         }
     }
 
@@ -1751,6 +1779,9 @@ impl Renderer {
             }
         };
         let k = SPLAT_INTENSITY;
+        let spray = spray_of(world);
+        // (A loose particle's stamp: less of it the more it's spray, none when it's all spray.)
+        let fleck = |size: f32, i: usize| size * (1.0 - spray[i]);
         // Whether a water particle is mostly among grains (sand): most of what it touches is.
         let in_sand = |i: usize| {
             let n = world.len();
@@ -1783,15 +1814,15 @@ impl Renderer {
                     let foam = (world.vel[i].length() / 160.0).clamp(0.0, 1.0);
                     // (A drop of water caught among grains is drawn small: drawn full size, a
                     // few of them looked like a pocket of water inside the sand.)
-                    let size = if in_sand(i) { WATER_SPLAT * 0.45 } else { WATER_SPLAT };
+                    let size = if in_sand(i) { WATER_SPLAT * 0.45 } else { fleck(WATER_SPLAT, i) };
                     stamp(size, Color::new(k, 0.0, 0.0, k * foam * foam), p);
                 }
-                Material::Sand => stamp(SAND_SPLAT, Color::new(0.0, 0.0, k, 0.0), p),
+                Material::Sand => stamp(fleck(SAND_SPLAT, i), Color::new(0.0, 0.0, k, 0.0), p),
                 // Glass grit turns sandy as it wears (see `wear_loose`).
                 Material::Glass => {
                     let w = world.wear(i);
                     if w > 0.0 {
-                        stamp(SAND_SPLAT, Color::new(0.0, 0.0, k * w, 0.0), p);
+                        stamp(fleck(SAND_SPLAT, i), Color::new(0.0, 0.0, k * w, 0.0), p);
                     }
                 }
                 _ => {}
@@ -1809,7 +1840,7 @@ impl Renderer {
             let hot = glow(world.temp[i]);
             match world.mat[i] {
                 Material::Ice if !snow[i] && !solid.meshed[i] => stamp(ICE_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
-                Material::Lava | Material::MoltenGlass => stamp(LAVA_SPLAT, Color::new(0.0, k, 0.0, k * hot), p),
+                Material::Lava | Material::MoltenGlass => stamp(fleck(LAVA_SPLAT, i), Color::new(0.0, k, 0.0, k * hot), p),
                 Material::Steam => stamp(STEAM_SPLAT, Color::new(0.0, 0.0, 0.6 * k, 0.0), p),
                 _ => {}
             }
@@ -1829,9 +1860,9 @@ impl Renderer {
             let p = vec2(world.pos[i].x, world.pos[i].y);
             let t = world.tint[i];
             match world.mat[i] {
-                _ if snow[i] => stamp(SNOW_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
+                _ if snow[i] => stamp(fleck(SNOW_SPLAT, i), Color::new(k, 0.0, 0.0, 0.0), p),
                 // Each lava and steam particle's own tone, for textures that move with them.
-                Material::Lava | Material::MoltenGlass => stamp(LAVA_SPLAT, Color::new(0.0, k * t, 0.0, 0.0), p),
+                Material::Lava | Material::MoltenGlass => stamp(fleck(LAVA_SPLAT, i), Color::new(0.0, k * t, 0.0, 0.0), p),
                 Material::Steam => stamp(STEAM_SPLAT, Color::new(0.0, 0.0, 0.6 * k * t, 0.0), p),
                 // Smoke thins out as it ages (its age is kept in `progress`).
                 Material::Smoke => {
@@ -1850,7 +1881,7 @@ impl Renderer {
         for i in 0..world.len() {
             let p = vec2(world.pos[i].x, world.pos[i].y);
             match world.mat[i] {
-                Material::MoltenGlass => stamp(LAVA_SPLAT, Color::new(0.0, 0.0, k, 0.0), p),
+                Material::MoltenGlass => stamp(fleck(LAVA_SPLAT, i), Color::new(0.0, 0.0, k, 0.0), p),
                 // (Rubble, loose stone, is drawn on top as separate pebbles: see `draw_rubble`.)
                 Material::Stone if !solid.meshed[i] && world.is_solid(i) => stamp(ROCK_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
                 Material::Glass if !solid.meshed[i] => stamp(GLASS_SPLAT, Color::new(0.0, k * (1.0 - world.wear(i)), 0.0, 0.0), p),
@@ -1872,8 +1903,8 @@ impl Renderer {
                     let charred = world.progress.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                     stamp(WOOD_SPLAT, Color::new(k, 0.0, 0.0, k * charred), p)
                 }
-                Material::Oil => stamp(OIL_SPLAT, Color::new(0.0, k, 0.0, 0.0), p),
-                Material::Ash => stamp(ASH_SPLAT, Color::new(0.0, 0.0, k, 0.0), p),
+                Material::Oil => stamp(fleck(OIL_SPLAT, i), Color::new(0.0, k, 0.0, 0.0), p),
+                Material::Ash => stamp(fleck(ASH_SPLAT, i), Color::new(0.0, 0.0, k, 0.0), p),
                 _ => {}
             }
         }
@@ -1890,7 +1921,7 @@ impl Renderer {
         for i in 0..world.len() {
             let p = vec2(world.pos[i].x, world.pos[i].y);
             match world.mat[i] {
-                Material::Gunpowder => stamp(ASH_SPLAT, Color::new(k, 0.0, 0.0, 0.0), p),
+                Material::Gunpowder => stamp(fleck(ASH_SPLAT, i), Color::new(k, 0.0, 0.0, 0.0), p),
                 Material::Tnt => stamp(WALL_SPLAT, Color::new(0.0, k, 0.0, 0.0), p),
                 Material::Pump => stamp(WALL_SPLAT, Color::new(0.0, 0.0, k, k), p),
                 Material::Vacuum => stamp(WALL_SPLAT, Color::new(0.0, 0.0, k, 0.0), p),
@@ -2056,11 +2087,11 @@ impl Renderer {
         composite(&self.snow_mat, &rt3);
         composite(&self.ice_mat, &rt2);
         composite(&self.glass_mat, &rt4);
-        draw_cracks(world, ox, oy, scale);
         self.lava_mat.set_texture("Extra", rt3.texture.clone());
         self.lava_mat.set_texture("Glassy", rt4.texture.clone());
         composite(&self.lava_mat, &rt2);
         composite(&self.water_mat, &rt);
+        draw_spray(world, &spray, ox, oy, scale);
         // Oil floats on water, so it is drawn over it.
         composite(&self.oil_mat, &rt5);
         self.steam_mat.set_texture("Extra", rt3.texture.clone());
@@ -2316,23 +2347,6 @@ fn draw_embers(world: &World, ox: f32, oy: f32, scale: f32) {
     }
 }
 
-/// Cracks in solid ice as thin pale lines (fractured ice scatters light, so a crack shows
-/// whiter than the clear ice around it).
-fn draw_cracks(world: &World, ox: f32, oy: f32, scale: f32) {
-    let width = (0.14 * DIAMETER * scale).max(1.0);
-    for (a, b, m) in world.crack_faces() {
-        // Ice and glass crack white; a crack in stone is a dark seam.
-        let color = match m {
-            Material::Stone => Color::new(0.08, 0.08, 0.09, 0.8),
-            Material::Glass => Color::new(0.95, 1.0, 0.98, 0.9),
-            Material::Wood => Color::new(0.12, 0.07, 0.03, 0.85),
-            Material::Brick | Material::Mortar => Color::new(0.10, 0.06, 0.05, 0.8),
-            _ => Color::new(0.90, 0.96, 1.0, 0.85),
-        };
-        draw_line(ox + a.x * scale, oy + a.y * scale, ox + b.x * scale, oy + b.y * scale, width, color);
-    }
-}
-
 /// Sound spreading out: the world dimmed, and every air cell its sound has reached right now
 /// lit, cyan for knocks and cracks and orange for blasts, brighter for louder.
 fn draw_sound(world: &World, ox: f32, oy: f32, scale: f32) {
@@ -2571,3 +2585,134 @@ const PIXEL_FOAM_SPEED: f32 = 250.0;
 /// An empty pixel with at least this many of its 8 neighbours filled is filled in (higher
 /// leaves more gaps; 8 fills only pinholes).
 const PIXEL_FILL: usize = 5;
+
+/// Whether a material breaks into spray or dust when it flies loose (see `SPRAY_ALONE`).
+fn sprays(m: Material) -> bool {
+    matches!(m, Material::Water | Material::Sand | Material::Lava | Material::MoltenGlass | Material::Oil | Material::Ash | Material::Gunpowder)
+}
+
+/// How much each particle is spray (0: part of a body, 1: a loose fleck): by how many others
+/// are within a couple of diameters (counted on a grid of cells two diameters across, over the
+/// 3 x 3 cells round each). Snow, worn glass grit and the like count by what they're drawn as.
+fn spray_of(world: &World) -> Vec<f32> {
+    let cell = 2.0 * DIAMETER;
+    let (nx, ny) = ((world.width / cell).ceil().max(1.0) as usize + 2, (world.height / cell).ceil().max(1.0) as usize + 2);
+    let at = |p: Vec2| -> usize {
+        // (One cell of margin all round, for things just past the edge.)
+        let x = ((p.x / cell).floor() as i64 + 1).clamp(0, nx as i64 - 1) as usize;
+        let y = ((p.y / cell).floor() as i64 + 1).clamp(0, ny as i64 - 1) as usize;
+        y * nx + x
+    };
+    let mut count = vec![0u16; nx * ny];
+    for &p in &world.pos {
+        let k = at(vec2(p.x, p.y));
+        count[k] = count[k].saturating_add(1);
+    }
+    let alone = crate::pressure::knob("SPRAY_ALONE", SPRAY_ALONE);
+    let joined = crate::pressure::knob("SPRAY_JOINED", SPRAY_JOINED).max(alone + 1.0);
+    (0..world.len())
+        .map(|i| {
+            if !sprays(world.mat[i]) {
+                return 0.0;
+            }
+            let k = at(vec2(world.pos[i].x, world.pos[i].y));
+            let (x, y) = (k % nx, k / nx);
+            let mut n = 0u32;
+            for yy in y.saturating_sub(1)..(y + 2).min(ny) {
+                for xx in x.saturating_sub(1)..(x + 2).min(nx) {
+                    n += count[yy * nx + xx] as u32;
+                }
+            }
+            let others = n.saturating_sub(1) as f32;
+            (1.0 - (others - alone) / (joined - alone)).clamp(0.0, 1.0)
+        })
+        .collect()
+}
+
+/// The spray: each loose fleck as a short streak back along its flight, thin, in its own
+/// colour (water's paler, as foam and droplets catch the light), faded by how much it's spray.
+/// Lone drops of water (rain, and spray thrown off waves): a thin see-through streak behind
+/// each, fading out towards its tail. Width in diameters, how opaque its head is, and how far
+/// back it reaches (seconds of its fall, at most `RAIN_MAX` diameters). Env vars RAIN_WIDTH,
+/// RAIN_ALPHA, RAIN_STREAK override.
+const RAIN_WIDTH: f32 = 0.22;
+const RAIN_ALPHA: f32 = 0.55;
+const RAIN_STREAK: f32 = 0.05;
+const RAIN_MAX: f32 = 7.0;
+/// How many pieces a streak's fade is drawn in.
+const RAIN_STEPS: usize = 4;
+
+struct Rain {
+    width: f32,
+    alpha: f32,
+    streak: f32,
+}
+
+impl Rain {
+    fn now(scale: f32) -> Self {
+        Rain {
+            width: (crate::pressure::knob("RAIN_WIDTH", RAIN_WIDTH) * DIAMETER * scale).max(1.0),
+            alpha: crate::pressure::knob("RAIN_ALPHA", RAIN_ALPHA),
+            streak: crate::pressure::knob("RAIN_STREAK", RAIN_STREAK),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rain(p: Vec2, v: Vec2, s: f32, [r, g, b]: [f32; 3], rain: &Rain, ox: f32, oy: f32, scale: f32) {
+    let back = v * rain.streak;
+    let len = back.length().min(RAIN_MAX * DIAMETER);
+    let a = rain.alpha * s;
+    let (hx, hy) = (ox + p.x * scale, oy + p.y * scale);
+    if len * scale < rain.width * 2.0 {
+        let w = rain.width * 1.5;
+        draw_rectangle(hx - w * 0.5, hy - w * 0.5, w, w, Color::new(r, g, b, a));
+        return;
+    }
+    let dir = back / len.max(1e-6);
+    // Head to tail, each piece fainter.
+    for k in 0..RAIN_STEPS {
+        let (t0, t1) = (k as f32 / RAIN_STEPS as f32, (k + 1) as f32 / RAIN_STEPS as f32);
+        let p0 = p - dir * len * t0;
+        let p1 = p - dir * len * t1;
+        let fade = 1.0 - t0;
+        draw_line(ox + p0.x * scale, oy + p0.y * scale, ox + p1.x * scale, oy + p1.y * scale, rain.width, Color::new(r, g, b, a * fade * fade));
+    }
+}
+
+fn draw_spray(world: &World, spray: &[f32], ox: f32, oy: f32, scale: f32) {
+    let width = (crate::pressure::knob("SPRAY_WIDTH", SPRAY_WIDTH) * DIAMETER * scale).max(1.0);
+    let streak = crate::pressure::knob("SPRAY_STREAK", SPRAY_STREAK);
+    let rain = Rain::now(scale);
+    for i in 0..world.len() {
+        let s = spray[i];
+        if s <= 0.0 {
+            continue;
+        }
+        let m = world.mat[i];
+        let [mut r, mut g, mut b] = crate::scene::color(m, world.tint[i], 0.0, world.temp[i]);
+        if m == Material::Water {
+            r += (0.92 - r) * 0.6;
+            g += (0.97 - g) * 0.6;
+            b += (1.0 - b) * 0.6;
+        }
+        let p = world.pos[i];
+        let v = world.vel[i];
+        if m == Material::Water {
+            draw_rain(p, v, s, [r, g, b], &rain, ox, oy, scale);
+            continue;
+        }
+        // (At least a dot's length; at most a few diameters, however fast.)
+        let back = v * streak;
+        let len = back.length().clamp(0.0, 4.0 * DIAMETER);
+        let back = if len > 0.0 { back.normalize() * len } else { back };
+        let (x1, y1) = (ox + p.x * scale, oy + p.y * scale);
+        let (x0, y0) = (x1 - back.x * scale, y1 - back.y * scale);
+        let col = Color::new(r, g, b, 0.9 * s);
+        if len * scale < width {
+            draw_rectangle(x1 - width * 0.5, y1 - width * 0.5, width, width, col);
+        } else {
+            draw_line(x0, y0, x1, y1, width, col);
+        }
+    }
+}

@@ -29,3 +29,8 @@ opt-level = 3
 
 [profile.release]
 debug = 1
+
+# miniquad, patched: it let go of the global cursor clip every frame, undoing full-screen
+# games' mouse locks (see vendor/miniquad/src/native/windows.rs, `set_cursor_grab`).
+[patch.crates-io]
+miniquad = { path = "vendor/miniquad" }

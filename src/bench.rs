@@ -60,7 +60,7 @@ pub fn gpu_check(args: &[String]) {
     let what = args.get(at + 1).map(|s| s.as_str()).unwrap_or("mix");
     let frames: usize = args.get(at + 2).and_then(|s| s.parse().ok()).unwrap_or(180);
     let out = args.get(at + 3).cloned().unwrap_or_else(|| format!("target/gpu_{what}.png"));
-    let mut w = if what == "waves" { World::new(crate::scene::WAVES_SIZE.0 as f32, crate::scene::WAVES_SIZE.1 as f32) } else { World::new(WORLD_W, WORLD_H) };
+    let mut w = if what == "waves" || what == "windwaves" { World::new(crate::scene::WAVES_SIZE.0 as f32, crate::scene::WAVES_SIZE.1 as f32) } else { World::new(WORLD_W, WORLD_H) };
     crate::gpu::set_active(true);
     let Some(mut gpu) = crate::gpu::Gpu::new(w.width, w.height) else {
         println!("no GPU");
@@ -544,6 +544,46 @@ pub fn gpu_check(args: &[String]) {
                 w.temp[i] = 400.0;
             }
         }
+        "presstool" => {
+            // The Pressure tool held in a sealed wall room with water in it (frames 30 to 210,
+            // at PRESS atm, 25 by default): the room should fill to that, and past 20 atm the
+            // water turn to pressure ice. (OPEN=1: no room, the tool in open air.)
+            if std::env::var("OPEN").is_err() {
+                let (x0, x1, y0, y1) = (ww * 0.5 - 30.0, ww * 0.5 + 30.0, wh - 50.0, wh);
+                w.fill_rect(Vec2::new(x0, y0), Vec2::new(x1, y0 + 4.0), Wall);
+                w.fill_rect(Vec2::new(x0, y0), Vec2::new(x0 + 4.0, y1), Wall);
+                w.fill_rect(Vec2::new(x1 - 4.0, y0), Vec2::new(x1, y1), Wall);
+                w.fill_rect(Vec2::new(x0, y1 - 4.0), Vec2::new(x1, y1), Wall);
+                w.fill_rect(Vec2::new(x0 + 5.0, y1 - 14.0), Vec2::new(x1 - 5.0, y1 - 5.0), Water);
+            }
+        }
+        "windwater" => {
+            // A pool, with a steady wind blown along just over its surface from frame 30
+            // (WIND_V, default 100): it should raise ripples that grow into waves, not spray.
+            w.fill_rect(Vec2::new(0.0, wh - 30.0), Vec2::new(ww, wh), Water);
+        }
+        "wavebox" => {
+            // A blast in a wall room (frame 30): with airtight walls its wave rings round the room;
+            // with leaky ones (LEAKY=1) it should pass out as at an open edge. (OPEN=1: no room,
+            // the blast in open air, for how the world's edge takes it.)
+            // (ROOM=stone: the room a stone box, which leaks with leaky walls; the Wall
+            // material never does.)
+            if std::env::var("OPEN").is_err() {
+                let (x0, x1, y0, y1) = (ww * 0.5 - 60.0, ww * 0.5 + 60.0, wh - 100.0, wh);
+                if std::env::var("ROOM").as_deref() == Ok("stone") {
+                    w.fill_rect(Vec2::new(x0, y0), Vec2::new(x1, y1), Stone);
+                    let keep: Vec<bool> = w.pos.iter().map(|p| !(p.x > x0 + 4.0 && p.x < x1 - 4.0 && p.y > y0 + 4.0 && p.y < y1 - 4.0)).collect();
+                    w.retain_particles(&keep);
+                } else {
+                    w.fill_rect(Vec2::new(x0, y0), Vec2::new(x1, y0 + 4.0), Wall);
+                    w.fill_rect(Vec2::new(x0, y0), Vec2::new(x0 + 4.0, y1), Wall);
+                    w.fill_rect(Vec2::new(x1 - 4.0, y0), Vec2::new(x1, y1), Wall);
+                }
+            }
+            if let Ok(e) = std::env::var("EDGES") {
+                w.params.edges = if e == "walls" { crate::sim::Edges::Walls } else { crate::sim::Edges::Void };
+            }
+        }
         "blast" => {
             // A sand pile, blasted beside it (frame 30): the sand should be thrown.
             use crate::brush::{Area, Shape};
@@ -619,6 +659,12 @@ pub fn gpu_check(args: &[String]) {
             w.fill_rect(Vec2::new(ww * 0.3, wh - 12.0), Vec2::new(ww * 0.7, wh), Lye);
             w.fill_rect(Vec2::new(ww * 0.45, wh - 40.0), Vec2::new(ww * 0.55, wh - 30.0), Acid);
         }
+        "acidwater" => {
+            // Acid poured into water: it should hiss and boil some of the water away, and be
+            // diluted.
+            w.fill_rect(Vec2::new(ww * 0.3, wh - 20.0), Vec2::new(ww * 0.7, wh), Water);
+            w.fill_rect(Vec2::new(ww * 0.45, wh - 40.0), Vec2::new(ww * 0.55, wh - 30.0), Acid);
+        }
         "saltwater" => {
             // Salt into water: it dissolves.
             w.fill_rect(Vec2::new(ww * 0.3, wh - 20.0), Vec2::new(ww * 0.7, wh), Water);
@@ -680,6 +726,7 @@ pub fn gpu_check(args: &[String]) {
             w.fill_rect(Vec2::new(ww * 0.55, wh - 110.0), Vec2::new(ww * 0.7, wh - 80.0), Stone);
         }
         "waves" => crate::scene::waves(&mut w),
+        "windwaves" => crate::scene::wind_waves(&mut w),
         "pool" => {
             // A still pool: how evenly the water's particles lie.
             w.fill_rect(Vec2::new(0.0, wh - 80.0), Vec2::new(ww, wh), Water);
@@ -840,7 +887,7 @@ pub fn gpu_check(args: &[String]) {
                 println!("    frame {f}: peak pressure {peak:.0}");
             }
         }
-        if matches!(what, "sodiumpool" | "acidplate" | "acidstone" | "lyeacid" | "saltwater" | "brine" | "sodiumchlorine") && (f % 30 == 0 || f == 10) {
+        if matches!(what, "sodiumpool" | "acidplate" | "acidstone" | "lyeacid" | "acidwater" | "saltwater" | "brine" | "sodiumchlorine") && (f % 30 == 0 || f == 10) {
             let names: Vec<std::string::String> = [Acid, Sodium, MoltenSodium, Lye, Salt, SaltWater, Water, Steel, Stone, Gravel, Glass, Steam]
                 .iter()
                 .filter(|&&m| w.count(m) > 0)
@@ -1040,6 +1087,143 @@ pub fn gpu_check(args: &[String]) {
         }
         if what == "co2fire" && f == 150 {
             w.fill_rect(Vec2::new(ww * 0.3, wh - 70.0), Vec2::new(ww * 0.7, wh - 25.0), CarbonDioxide);
+        }
+        if what == "presstool" && (30..210).contains(&f) {
+            let atm: f32 = std::env::var("PRESS").ok().and_then(|v| v.parse().ok()).unwrap_or(25.0);
+            let area = crate::brush::Area::Brush { c: Vec2::new(ww * 0.5, wh - 30.0), r: 8.0, shape: crate::brush::Shape::Circle };
+            w.gas.press_in(&area, atm, 1.0 / 60.0);
+        }
+        if what == "presstool" && f % 30 == 0 {
+            let g = &w.gas;
+            let (cx, cy) = ((ww * 0.5) as usize, (wh - 30.0) as usize);
+            let (mut sum, mut n) = (0.0f32, 0.0f32);
+            for y in cy - 10..cy + 10 {
+                for x in cx - 20..cx + 20 {
+                    let k = y * g.nx + x;
+                    if g.solid[k][0] < 0.5 {
+                        sum += g.b[k][3];
+                        n += 1.0;
+                    }
+                }
+            }
+            println!("    frame {f}: room {:.2} atm, pressure ice {}, water {}", crate::gas::atmospheres(sum / n.max(1.0)), w.count(PressedIce), w.count(Water));
+        }
+        if what == "boil" && f % 60 == 0 {
+            // Clouds: cool steam (below 90 C) in open cells, how many cells hold any, how many
+            // are thick (over CLOUD_DENSE), the thickest; and water drops up in the sky.
+            let g = &w.gas;
+            let dense = crate::pressure::knob("CLOUD_DENSE", crate::gas::CLOUD_DENSE);
+            let (mut any, mut thick, mut most, mut total) = (0, 0, 0.0f32, 0.0f32);
+            for k in 0..g.len() {
+                let s = g.a[k][0];
+                total += s;
+                if g.b[k][0] < 90.0 && s > 0.01 {
+                    any += 1;
+                    if s > dense {
+                        thick += 1;
+                    }
+                    most = most.max(s);
+                }
+            }
+            let sky = (0..w.len()).filter(|&i| w.mat[i] == Water && w.pos[i].y < wh - 60.0).count();
+            println!("    frame {f}: steam {total:.0}, cloud cells {any}, thick {thick}, thickest {most:.2}, drops in the sky {sky}, water {}", w.count(Water));
+        }
+        if what == "windwaves" && f % 30 == 0 {
+            // The air along the tank, 3 and 20 above the still water: pressure (off the room's)
+            // and wind speed.
+            let g = &w.gas;
+            let sea = wh - 40.0;
+            for up in [3.0f32, 20.0] {
+                let y = (sea - up) as usize;
+                let row: Vec<std::string::String> = [2usize, 10, 30, 60, 100, 160, 240, 320, 400].iter().map(|&x| {
+                    let k = y * g.nx + x;
+                    format!("{}:{:+.1}/{:.0}", x, g.felt[k], g.v[k].x)
+                }).collect();
+                println!("    frame {f} up {up}: {}", row.join(" "));
+            }
+        }
+        if what == "windwater" && f >= 30 {
+            let v: f32 = std::env::var("WIND_V").ok().and_then(|v| v.parse().ok()).unwrap_or(100.0);
+            // (BRUSH=r: instead one brush of radius r held still at the surface, as by hand,
+            // a third of the way along; UP: how far above the surface its middle is.)
+            if let Some(r) = std::env::var("BRUSH").ok().and_then(|v| v.parse::<f32>().ok()) {
+                let up: f32 = std::env::var("UP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                w.gas.blow(Vec2::new(ww / 3.0, wh - 30.0 - up), r, Vec2::new(v, 0.0));
+            } else {
+                let mut x = 4.0;
+                while x < ww - 4.0 {
+                    w.gas.blow(Vec2::new(x, wh - 36.0), 5.0, Vec2::new(v, 0.0));
+                    x += 8.0;
+                }
+            }
+        }
+        if what == "windwater" && f % 60 == 0 || what == "windwater" && f == 29 {
+            // Spray: water drops with open air all round them. Waves: how much the surface
+            // height varies along the pool (its spread, and its highest less its lowest).
+            // (Particles counted per unit square: a drop has no other water in the 3 x 3
+            // squares round it.)
+            let mut at: std::collections::HashMap<(i32, i32), u32> = std::collections::HashMap::new();
+            for i in 0..w.len() {
+                if w.mat[i] == Water {
+                    *at.entry((w.pos[i].x.floor() as i32, w.pos[i].y.floor() as i32)).or_default() += 1;
+                }
+            }
+            let near = |x: i32, y: i32| -> u32 { (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))).map(|(dx, dy)| at.get(&(x + dx, y + dy)).copied().unwrap_or(0)).sum() };
+            let mut top = vec![f32::MAX; ww as usize + 1];
+            let mut spray = 0;
+            for i in 0..w.len() {
+                if w.mat[i] != Water {
+                    continue;
+                }
+                let p = w.pos[i];
+                let (cx, cy) = (p.x as i32, p.y as i32);
+                let alone = near(cx, cy) <= 1;
+                if alone {
+                    spray += 1;
+                } else if let Some(t) = top.get_mut(p.x as usize) {
+                    *t = t.min(p.y);
+                }
+            }
+            let hs: Vec<f32> = top[10..top.len().saturating_sub(10)].iter().copied().filter(|t| *t < f32::MAX).collect();
+            let mean = hs.iter().sum::<f32>() / hs.len().max(1) as f32;
+            let spread = (hs.iter().map(|h| (h - mean).powi(2)).sum::<f32>() / hs.len().max(1) as f32).sqrt();
+            let (lo, hi) = hs.iter().fold((f32::MAX, f32::MIN), |(a, b), &h| (a.min(h), b.max(h)));
+            println!("    frame {f}: spray {spray}, surface spread {spread:.2}, highest to lowest {:.1}", hi - lo);
+            // (The wind just over the water: mean speed along, a row at a time going up.)
+            let g = &w.gas;
+            let rows: Vec<std::string::String> = (1..=8)
+                .map(|up| {
+                    let y = (mean - up as f32).max(0.0) as usize;
+                    let vx: f32 = (10..g.nx - 10).map(|x| g.v[y * g.nx + x].x).sum::<f32>() / (g.nx - 20) as f32;
+                    format!("{vx:.0}")
+                })
+                .collect();
+            println!("      wind over it, 1 to 8 up: {}", rows.join(" "));
+        }
+        if what == "wavebox" && f == 30 {
+            w.blast(Vec2::new(ww * 0.5, wh - 50.0), 6.0, 40000.0);
+        }
+        if what == "wavebox" && f % 6 == 0 && f >= 30 {
+            // How much the air still rings: the summed squared pressure (off from the room's
+            // mean) over the room, or over the world with OPEN.
+            let g = &w.gas;
+            let open = std::env::var("OPEN").is_ok();
+            let (x0, x1, y0, y1) = if open { (0, g.nx, 0, g.ny) } else { ((ww * 0.5 - 55.0) as usize, (ww * 0.5 + 55.0) as usize, (wh - 95.0) as usize, (wh - 5.0) as usize) };
+            let (mut sum, mut sq, mut cnt) = (0.0f64, 0.0f64, 0.0f64);
+            for y in y0..y1.min(g.ny) {
+                for x in x0..x1.min(g.nx) {
+                    let k = y * g.nx + x;
+                    if g.solid[k][0] < 0.5 {
+                        let p = g.b[k][3] as f64;
+                        sum += p;
+                        sq += p * p;
+                        cnt += 1.0;
+                    }
+                }
+            }
+            let mean = sum / cnt.max(1.0);
+            let ring = (sq / cnt.max(1.0) - mean * mean).max(0.0).sqrt();
+            println!("    frame {f}: ring {ring:.0} mean {mean:.0}");
         }
         if what == "blast" && f == 30 {
             w.blast(Vec2::new(ww * 0.5 - 40.0, wh - 10.0), 10.0, 40000.0);
@@ -1888,7 +2072,7 @@ pub fn thermal_tests() {
                 }
             }
         }
-        println!("  {:.1} ms/frame (air {:.2}), {} crack faces", total_ms / 600.0, air_ms / 600.0, w.crack_faces().len());
+        println!("  {:.1} ms/frame (air {:.2}), {} crack faces", total_ms / 600.0, air_ms / 600.0, w.crack_pairs().len());
         let slug = name.split(':').next().unwrap();
         write_png(&w, Path::new(&format!("target/snapshots/thermal_{slug}.png")), 4);
     }
@@ -2007,6 +2191,29 @@ pub fn write_png(w: &World, path: &Path, scale: usize) {
                 over([255.0, 170.0, 40.0], a[2]);
                 over([190.0, 120.0, 255.0], a[3]);
                 img[o..o + 3].copy_from_slice(&c.map(|v| v as u8));
+            }
+        }
+    }
+    // The cracks (as cracks.rs draws them, flat): each path's core, its width per point.
+    for p in crate::cracks::paths(w) {
+        for k in 0..p.pts.len().saturating_sub(1) {
+            let (a, b) = (p.pts[k] * s, p.pts[k + 1] * s);
+            let r = ((p.width[k] * s) * 0.5).max(0.5);
+            let steps = (a.distance(b) * 2.0).ceil().max(1.0) as usize;
+            for q in 0..=steps {
+                let c = a + (b - a) * (q as f32 / steps as f32);
+                for y in (c.y - r).floor() as isize..=(c.y + r).ceil() as isize {
+                    for x in (c.x - r).floor() as isize..=(c.x + r).ceil() as isize {
+                        if x < 0 || y < 0 || x as usize >= iw || y as usize >= ih || ((x as f32 + 0.5 - c.x).powi(2) + (y as f32 + 0.5 - c.y).powi(2)) > r * r {
+                            continue;
+                        }
+                        let o = (y as usize * iw + x as usize) * 3;
+                        let t = 0.9 * p.strength;
+                        for ch in 0..3 {
+                            img[o + ch] = (img[o + ch] as f32 * (1.0 - t) + 15.0 * t) as u8;
+                        }
+                    }
+                }
             }
         }
     }

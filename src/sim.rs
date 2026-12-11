@@ -1449,6 +1449,7 @@ pub struct Snapshot {
     torn: std::collections::HashSet<u32>,
     plasma_of: std::collections::HashMap<u32, Material>,
     wave: Option<WavePaddle>,
+    breeze: Option<Breeze>,
     rng: u64,
 }
 
@@ -1648,9 +1649,9 @@ pub struct Params {
     /// Air has weight, so a gas floats or sinks by how heavy it is beside it (its
     /// `gravity_scale`). Off: gases neither float nor sink, they just spread.
     pub air_density: bool,
-    /// Walls leak air (GPU engine): pressure held against a solid seeps away through it
-    /// (`gas::WALL_LEAK`), so a sealed box slowly evens out with the room. Off: walls are
-    /// airtight.
+    /// Walls leak air (GPU engine): solids are open to the air outside, as a world with no
+    /// edge is (`gas::WALL_OPEN`), so pressure passes out through them and a wave doesn't echo
+    /// off them. Off: walls are airtight.
     pub leaky: bool,
     /// The world is full of air (a fifth of it oxygen), so things burn where they touch it.
     /// Off: no air at all. Nothing burns unless oxygen is painted beside it (explosives, which
@@ -1776,9 +1777,59 @@ impl WavePaddle {
     }
 }
 
+/// A steady wind (the wind wave tank): while `on`, the air from `gap` above the still water's
+/// surface (`sea`, a y) up is kept blowing right at `speed` (the GPU engine only). Below that
+/// the air is left to itself, so the water drags on it as real wind over water does. Where the
+/// world's edges let air through (no edge, or leaky walls), all the air above is driven and it
+/// blows straight through; in an airtight world only a band `BAND` deep is, and the air above
+/// is left free to flow back, like a wind tunnel's (driving it all, there'd be nowhere for it to
+/// come from, and the low pressure left at the upwind end sucked the water up).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Breeze {
+    pub speed: f32,
+    pub gap: f32,
+    pub sea: f32,
+    pub on: bool,
+}
+
+impl Breeze {
+    /// How hard the air is held to the wind's speed (a share of the way each frame).
+    pub const GRIP: f32 = 0.2;
+    /// How far (units) from each end the wind eases up to full speed (where it turns). (Env
+    /// BREEZE_RAMP.)
+    pub const RAMP: f32 = 60.0;
+    /// How deep the driven band is (units). (Env BREEZE_BAND.)
+    pub const BAND: f32 = 30.0;
+
+    pub fn new(sea: f32, speed: f32, gap: f32) -> Self {
+        Self { speed, gap, sea, on: true }
+    }
+
+    /// Hold the air to it for a frame.
+    pub fn blow(&self, gas: &mut crate::gas::Gas, width: f32, open: bool) {
+        if !self.on || self.speed <= 0.0 {
+            return;
+        }
+        let ramp = crate::pressure::knob("BREEZE_RAMP", Self::RAMP).max(1.0);
+        let grip = crate::pressure::knob("BREEZE_GRIP", Self::GRIP);
+        let low = self.sea - self.gap;
+        let high = if open { 0.0 } else { (low - crate::pressure::knob("BREEZE_BAND", Self::BAND)).max(0.0) };
+        let mut x = 0.0;
+        while x < width {
+            // (Through open edges it needn't turn: full speed right across.)
+            let t = if open { 1.0 } else { ((x + 0.5).min(width - x - 0.5) / ramp).clamp(0.0, 1.0) };
+            let ease = t * t * (3.0 - 2.0 * t);
+            gas.steer(Vec2::new(x, high), Vec2::new(x + 1.0, low), Vec2::new(self.speed * ease, 0.0), grip);
+            x += 1.0;
+        }
+    }
+}
+
 pub struct World {
     /// The wave paddle, if this world has one.
     pub wave: Option<WavePaddle>,
+    /// The steady wind, if this world has one.
+    pub breeze: Option<Breeze>,
     pub width: f32,
     pub height: f32,
     pub params: Params,
@@ -2046,6 +2097,7 @@ impl World {
         let (rest_density, rest_grad_sum) = lattice_density(DIAMETER);
         Self {
             wave: None,
+            breeze: None,
             width,
             height,
             params: Params::default(),
@@ -2188,6 +2240,7 @@ impl World {
         self.glints.clear();
         self.pins.clear();
         self.wave = None;
+        self.breeze = None;
         self.bodies_dirty = true;
         self.grid_valid = false;
     }
@@ -2213,6 +2266,7 @@ impl World {
             torn: self.torn.clone(),
             plasma_of: self.plasma_of.clone(),
             wave: self.wave,
+            breeze: self.breeze,
             rng: self.rng,
         }
     }
@@ -2242,6 +2296,7 @@ impl World {
         self.torn.clone_from(&s.torn);
         self.plasma_of.clone_from(&s.plasma_of);
         self.wave = s.wave;
+        self.breeze = s.breeze;
         self.sparks.clear();
         self.potential.clear();
         self.current.clear();
@@ -3985,6 +4040,28 @@ mod tests {
                 assert!(m.props().melt.is_some_and(|p| p.to.is_gas()), "{} never boils", m.name());
             }
         }
+    }
+
+    #[test]
+    fn a_thin_cool_haze_rains_far_less_than_a_thick_cloud_of_the_same_steam() {
+        // The same 64 units of cool steam: spread thin over 1600 cells, or packed into 160.
+        let rain = |cells: usize, each: f32| {
+            let mut w = World::new(200.0, 200.0);
+            w.gas.active = true;
+            let nx = w.gas.nx;
+            for j in 0..cells {
+                let k = (5 + j / 40) * nx + 5 + j % 40;
+                w.gas.a[k][0] = each;
+            }
+            let before = w.len();
+            for _ in 0..600 {
+                w.gas_out(1.0 / 60.0);
+            }
+            w.len() - before
+        };
+        let (thin, thick) = (rain(1600, 0.04), rain(160, 0.4));
+        assert!(thick >= 8, "a thick cloud rains ({thick} drops)");
+        assert!(thin * 4 < thick, "a thin haze rains far less ({thin} drops against {thick})");
     }
 
     #[test]
